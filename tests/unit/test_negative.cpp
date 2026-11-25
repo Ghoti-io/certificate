@@ -356,8 +356,8 @@ TEST(Negative, DerShapesAStrictReaderRefuses) {
     const unsigned char nul[] = {0x05, 0x00};
     const unsigned char yes[] = {0x01, 0x01, 0xff};
     const unsigned char big[] = {0x04, 0x81, 0x80};
-    std::vector<unsigned char> octets(big, big + sizeof big);
-    octets.resize(sizeof big + 128u, 0x41);
+    std::vector<unsigned char> octets(sizeof big + 128u, 0x41);
+    std::memcpy(octets.data(), big, sizeof big);
     EXPECT_EQ(gcert_der_tlv(seq, sizeof seq, &view), GCERT_OK);
     EXPECT_EQ(gcert_der_tlv(sorted, sizeof sorted, &view), GCERT_OK);
     EXPECT_EQ(gcert_der_tlv(nul, sizeof nul, &view), GCERT_OK);
