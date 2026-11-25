@@ -202,6 +202,7 @@ GCERT_Result gcert_pbes2_decrypt(uint32_t iter_max, const GCERT_Der * alg,
   size_t salt_len = 0;
   const unsigned char * iv = NULL;
   size_t iv_len = 0;
+  GSEC_Limits limits;
   uint32_t iterations = 0;
   uint32_t hash = GSEC_PBKDF2_SHA1;
   uint32_t key_len = 0;
@@ -339,8 +340,12 @@ GCERT_Result gcert_pbes2_decrypt(uint32_t iter_max, const GCERT_Der * alg,
     return ct_len > out_cap || ct_len > 65536u ? GCERT_ERR_LIMIT
         : GCERT_ERR_CORRUPT;
   }
+  /* The count was checked against this library's own limit, which is the one
+   * the caller set, so it is not checked against another. */
+  gsec_limits_default(&limits);
+  limits.max_pbkdf2_iterations = UINT32_MAX;
   result = gcert_from_gsec(gsec_pbkdf2(hash, password, password_len, salt, salt_len, iterations,
-      key, key_len));
+      key, key_len, &limits));
   if (result != GCERT_OK) {
     gsec_wipe(key, sizeof key);
     return result;

@@ -54,7 +54,7 @@ typedef struct GCERT_Crl {
   int64_t this_update;            ///< thisUpdate, as seconds since 1970-01-01 UTC.
   int next_set;                   ///< 1 when the list carries nextUpdate.
   int64_t next_update;            ///< nextUpdate, in the same units; meaningful when @p next_set is 1.
-  uint32_t sig_key;               ///< Signature key kind, a ::GCERT_X509_RSA or other key constant.
+  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA or ::GCERT_X509_ED25519.
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
   const unsigned char * sig;      ///< The signature bits (for ECDSA, see @p ecdsa_raw).
   size_t sig_len;                 ///< Length of @p sig.

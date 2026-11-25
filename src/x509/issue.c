@@ -212,10 +212,6 @@ static const unsigned char ALG_RSA_SHA512[] = {
   0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
   0x0d, 0x05, 0x00
 };
-static const unsigned char ALG_RSA_SHA1[] = {
-  0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
-  0x05, 0x05, 0x00
-};
 static const unsigned char OID_EC[] = {
   0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01
 };
@@ -264,9 +260,6 @@ static int alg_for(const GCERT_X509_Signer * signer, const unsigned char ** alg,
   } else if (signer->hash == GSEC_RSA_SHA512) {
     *alg = ALG_RSA_SHA512;
     *alg_len = sizeof ALG_RSA_SHA512;
-  } else if (signer->hash == GSEC_RSA_SHA1) {
-    *alg = ALG_RSA_SHA1;
-    *alg_len = sizeof ALG_RSA_SHA1;
   } else {
     return 0;
   }

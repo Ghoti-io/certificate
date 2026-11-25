@@ -68,6 +68,12 @@ extern "C" {
 /** Ed25519 public key. */
 #define GCERT_X509_ED25519 4u
 
+/**
+ * ECDSA, as a signature and not as a key: the algorithm identifier names a
+ * hash, and the curve is the issuer's.
+ */
+#define GCERT_X509_ECDSA 5u
+
 /** extendedKeyUsage: anyExtendedKeyUsage. */
 #define GCERT_X509_EKU_ANY 0x01u
 
@@ -126,7 +132,7 @@ typedef struct GCERT_X509 {
   size_t e_len;                   ///< Length of @p e.
   const unsigned char * point;    ///< x then y for a curve key, or the 32-byte Ed25519 public key.
   size_t point_len;               ///< Length of @p point.
-  uint32_t sig_key;               ///< Signature key kind, a ::GCERT_X509_RSA or other key constant.
+  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA or ::GCERT_X509_ED25519.
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
   const unsigned char * sig;      ///< The signature bits (for ECDSA, see @p ecdsa_raw).
   size_t sig_len;                 ///< Length of @p sig.

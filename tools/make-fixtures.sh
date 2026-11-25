@@ -48,6 +48,15 @@ pair() {
 pair sha1 sha1 rsa:2048
 pair md5 md5 rsa:2048
 
+# 1b. ECDSA with a hash that is not the curve's own. The identifier names the
+#     hash alone, and roots in use pair them each way.
+for row in p256-sha384:sha384:prime256v1 p256-sha512:sha512:prime256v1 \
+    p384-sha256:sha256:secp384r1 p384-sha512:sha512:secp384r1; do
+  IFS=: read -r name digest curve <<< "$row"
+  openssl ecparam -name "$curve" -out "$TMP/$curve.pem"
+  pair "ec-$name" "$digest" "ec:$TMP/$curve.pem"
+done
+
 # 2. A key below GCERT_X509_RSA_MIN_BITS, signed with SHA-256 so the digest is
 #    not what the test is measuring.
 pair weakkey sha256 rsa:1024

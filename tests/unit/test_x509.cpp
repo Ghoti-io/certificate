@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -163,19 +164,64 @@ TEST(X509, SerialSpkiAndKeyBitsAreExposed) {
   EXPECT_EQ(std::memcmp(p.key_bits + 1, p.point, 64), 0);
 }
 
-TEST(X509, AnEcdsaDigestFromAnotherCurveIsUnsupportedNotCorrupt) {
+TEST(X509, EitherCurveSignsWithAnyOfTheHashes) {
+  struct {
+    const char * name;
+    uint32_t key;
+    uint32_t hash;
+  } rows[] = {
+    {"ec-p256-sha384", GCERT_X509_P256, GSEC_RSA_SHA384},
+    {"ec-p256-sha512", GCERT_X509_P256, GSEC_RSA_SHA512},
+    {"ec-p384-sha256", GCERT_X509_P384, GSEC_RSA_SHA256},
+    {"ec-p384-sha512", GCERT_X509_P384, GSEC_RSA_SHA512},
+  };
+  auto own256 = load("ca.der");
+  auto own384 = load("p384-ca.der");
+  for (const auto & row : rows) {
+    SCOPED_TRACE(row.name);
+    auto ca = load((std::string(row.name) + "-ca.der").c_str());
+    auto leaf = load((std::string(row.name) + "-leaf.der").c_str());
+    GCERT_X509 issuer;
+    GCERT_X509 parsed;
+    ASSERT_EQ(gcert_x509_parse(ca.data(), ca.size(), &issuer), GCERT_OK);
+    ASSERT_EQ(gcert_x509_parse(leaf.data(), leaf.size(), &parsed), GCERT_OK);
+    EXPECT_EQ(issuer.key, row.key);
+    EXPECT_EQ(parsed.sig_key, GCERT_X509_ECDSA);
+    EXPECT_EQ(parsed.sig_hash, row.hash);
+    EXPECT_EQ(gcert_x509_signed_by(&parsed, &issuer), GCERT_OK);
+    EXPECT_EQ(gcert_x509_path(leaf.data(), leaf.size(), nullptr, nullptr, 0,
+        ca.data(), ca.size(), parsed.not_before + 60, 0), GCERT_OK);
+    /* The hash is part of what is signed, and so is every byte. */
+    GCERT_X509 other = parsed;
+    other.sig_hash = row.hash == GSEC_RSA_SHA256 ? GSEC_RSA_SHA384 :
+        GSEC_RSA_SHA256;
+    EXPECT_EQ(gcert_x509_signed_by(&other, &issuer), GCERT_ERR_MISMATCH);
+    other.sig_hash = GSEC_RSA_SHA1;
+    EXPECT_EQ(gcert_x509_signed_by(&other, &issuer), GCERT_ERR_UNSUPPORTED);
+    leaf[leaf.size() - 1] ^= 1u;
+    ASSERT_EQ(gcert_x509_parse(leaf.data(), leaf.size(), &parsed), GCERT_OK);
+    EXPECT_EQ(gcert_x509_signed_by(&parsed, &issuer), GCERT_ERR_MISMATCH);
+    /* Another issuer, on each curve. A 48-byte r or s is not below P-256's
+     * order, and that is a mismatch and not a short read. */
+    for (const auto & der : {own256, own384}) {
+      ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &issuer), GCERT_OK);
+      EXPECT_EQ(gcert_x509_signed_by(&parsed, &issuer), GCERT_ERR_MISMATCH);
+    }
+  }
+}
+
+TEST(X509, ARootWhoseHashIsNotItsCurvesVerifies) {
   /* The SSL.com ECC root, which is public: a P-384 key whose own signature is
    * ecdsa-with-SHA256 (SHA-256 fingerprint 3417bb06 cc6007da 1b961c92 0b8ab4ce
    * 3fad820e 4aa30b9a cbc4a74e bdcebc65). ECDSA does not tie the curve to the
-   * digest, and this library verifies only the pairings P-256 with SHA-256
-   * and P-384 with SHA-384, so it cannot check this signature. What it must
-   * not do is call a well-formed certificate corrupt: a trust store loading
-   * the system bundle counts these as unsupported, and a person reading the
-   * result is told the true reason. 3 of the 150 roots in Debian's bundle
-   * are like this. */
+   * digest. 3 of the 150 roots in Debian's bundle are like this, and they were
+   * unsupported while a digest implied a curve. */
   auto der = load("ssl-com-ecc-root-p384-sha256.der");
   GCERT_X509 parsed;
-  EXPECT_EQ(gcert_x509_parse(der.data(), der.size(), &parsed), GCERT_ERR_UNSUPPORTED);
+  ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &parsed), GCERT_OK);
+  EXPECT_EQ(parsed.key, GCERT_X509_P384);
+  EXPECT_EQ(parsed.sig_hash, GSEC_RSA_SHA256);
+  EXPECT_EQ(gcert_x509_signed_by(&parsed, &parsed), GCERT_OK);
 }
 
 int main(int argc, char ** argv) {

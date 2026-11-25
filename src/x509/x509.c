@@ -1181,37 +1181,21 @@ GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert, const GCERT_X509 * is
   if (cert == NULL || issuer == NULL || cert->tbs == NULL || issuer->key == 0) {
     return GCERT_ERR_INVALID;
   }
-  /* Every mismatch this catches would also fail the verification it skips,
-   * because a signature for one key kind is never a valid signature for
+  /* x509_sig_verify refuses a certificate whose signature kind is not the
+   * issuer's. Every mismatch that catches would also fail the verification it
+   * skips, because a signature for one key kind is never a valid signature for
    * another, so no answer tells the check from its absence. What differs is
    * the read: the other kind's verifier is handed signature bytes it was not
    * sized for. test_x509_policy.cpp pairs a 3-byte "RSA signature" with an EC
-   * issuer, which `make test-asan` reports as an overflow without this.
+   * issuer, which `make test-asan` reports as an overflow without it.
    * Dispatching on the issuer's key while ignoring what the certificate says
    * it was signed with is the shape that algorithm-confusion bugs are made
-   * of. parse_tbs separately requires the inner and outer
-   * AlgorithmIdentifiers to agree. */
-  if (cert->sig_key != issuer->key) {
-    return GCERT_ERR_MISMATCH;
-  }
-  if (issuer->key == GCERT_X509_RSA) {
-    return gcert_from_gsec(gsec_rsa_pkcs1_v15_verify(cert->sig_hash, issuer->n, issuer->n_len,
-        issuer->e, issuer->e_len, cert->tbs, cert->tbs_len, cert->sig,
-        cert->sig_len));
-  }
-  if (issuer->key == GCERT_X509_P256) {
-    return gcert_from_gsec(gsec_ecdsa_p256_verify(issuer->point, cert->tbs, cert->tbs_len,
-        cert->sig));
-  }
-  if (issuer->key == GCERT_X509_P384) {
-    return gcert_from_gsec(gsec_ecdsa_p384_verify(issuer->point, cert->tbs, cert->tbs_len,
-        cert->sig));
-  }
-  if (issuer->key == GCERT_X509_ED25519) {
-    return gcert_from_gsec(gsec_ed25519_verify(issuer->point, cert->tbs, cert->tbs_len,
-        cert->sig));
-  }
-  return GCERT_ERR_UNSUPPORTED;
+   * of. An ECDSA identifier names a hash and no curve, so there it is the
+   * issuer's curve that is used, with the hash the certificate names.
+   * parse_tbs separately requires the inner and outer AlgorithmIdentifiers to
+   * agree. */
+  return x509_sig_verify(cert->sig_key, cert->sig_hash, cert->sig, cert->sig_len,
+      cert->tbs, cert->tbs_len, issuer);
 }
 
 static int names_eq(const GCERT_X509 * a_subject, const GCERT_X509 * b_issuer) {
