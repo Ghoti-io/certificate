@@ -541,12 +541,16 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
     return GCERT_ERR_INVALID;
   }
   if (!fits(s, k->kind, tls12)) {
+    if (out != NULL) {
+      (void)gsec_wipe(out, cap);
+    }
     return GCERT_ERR_UNSUPPORTED;
   }
   switch (k->kind) {
     case GCERT_X509_ED25519:
       if (cap < 64u) {
-        return GCERT_ERR_LIMIT;
+        result = GCERT_ERR_LIMIT;
+        break;
       }
       result = gcert_from_gsec(gsec_ed25519_sign(k->scalar, msg, msg_len, out));
       if (result == GCERT_OK) {
@@ -589,7 +593,8 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
       size_t sl = k->n_len;
       unsigned char salt[64];
       if (sl > cap) {
-        return GCERT_ERR_LIMIT;
+        result = GCERT_ERR_LIMIT;
+        break;
       }
       if (s->pss) {
         result = gcert_from_gsec(gsec_random_bytes(salt, s->digest, NULL));

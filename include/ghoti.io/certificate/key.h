@@ -164,7 +164,8 @@ GCERT_API int gcert_key_scheme_fits(GCERT_SigScheme scheme, uint32_t kind);
  * draws its salt from the kernel generator.
  *
  * @param out Signature. At most ::GCERT_SIG_MAX bytes; NULL only when
- *   @p cap is 0. Wiped on failure.
+ *   @p cap is 0. Wiped on every failure but
+ *   ::GCERT_ERR_INVALID.
  * @param out_len Receives the length. Not NULL.
  * @return ::GCERT_OK; ::GCERT_ERR_UNSUPPORTED when @p scheme does not fit
  *   the key; ::GCERT_ERR_LIMIT when @p cap is too small; ::GCERT_ERR_IO when

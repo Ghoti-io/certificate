@@ -369,6 +369,9 @@ TEST(Key, SigningBufferTooSmall) {
     EXPECT_EQ(gcert_key_sign(l.key, c.schemes[0].scheme, msg.data(), msg.size(), small.data(),
         small.size(), &m), GCERT_ERR_LIMIT) << c.name;
     EXPECT_EQ(m, 0u);
+    for (unsigned char b : small) {
+      ASSERT_EQ(b, 0u) << c.name << ": the output was not wiped";
+    }
   }
 }
 
@@ -800,6 +803,9 @@ TEST(KeyTls12, LegacyAndUnknownCodesAreRefused) {
       EXPECT_EQ(gcert_key_sign_tls12(l.key, sch(code), msg.data(), msg.size(), sig, sizeof sig,
           &n), GCERT_ERR_UNSUPPORTED) << c.name << " " << std::hex << code;
       EXPECT_EQ(n, 0u);
+      for (unsigned char b : sig) {
+        ASSERT_EQ(b, 0u) << c.name << " " << std::hex << code << ": the output was not wiped";
+      }
       Bytes junk(c.kind == GCERT_X509_RSA ? 256 : 64, 0x30);
       EXPECT_EQ(verify12(l, code, msg, junk), GCERT_ERR_UNSUPPORTED)
           << c.name << " " << std::hex << code;
@@ -855,12 +861,8 @@ TEST(KeyTls12, SigningArgumentsAndBufferTooSmall) {
       EXPECT_EQ(gcert_key_sign_tls12(l.key, sch(code), msg.data(), msg.size(), small.data(),
           small.size(), &m), GCERT_ERR_LIMIT) << c.name << " " << std::hex << code;
       EXPECT_EQ(m, 0u);
-      /* The DER signature was made before its length was known, so the
-       * buffer is wiped. (RSA and Ed25519 refuse before writing anything.) */
-      if (c.kind == GCERT_X509_P256 || c.kind == GCERT_X509_P384) {
-        for (unsigned char b : small) {
-          ASSERT_EQ(b, 0u) << c.name << " " << std::hex << code << ": the output was not wiped";
-        }
+      for (unsigned char b : small) {
+        ASSERT_EQ(b, 0u) << c.name << " " << std::hex << code << ": the output was not wiped";
       }
     }
     size_t m = 99;
