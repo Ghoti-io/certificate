@@ -7,9 +7,8 @@ commit `7c810c2` is the last state it was in there). The prefix is `GCERT_` /
 `gcert_`. The package is `ghoti.io-certificate-0`, the include path
 `<ghoti.io/certificate/...>`. It depends on `cutil` and on `security`.
 
-Why a library of its own, why now, and what comes next are in the workspace's
-`planning/tls.md`. In short: the code had no dependent outside `security`, so
-the extraction was as cheap as it would ever be; `archive`, `color` and `audio`
+It is a library of its own because the code had no dependent outside
+`security`, so the extraction was as cheap as it would ever be; `archive`, `color` and `audio`
 depend on `security` for hashes and AES and should not inherit X.509; and the
 TLS library is written against this API rather than against a primitives
 library that happens to hold a parser.
@@ -87,11 +86,21 @@ is `GCERT_ERR_UNSUPPORTED`:
 | 0x0804, 0x0805, 0x0806 | RSASSA-PSS (rsae) with SHA-256, SHA-384, SHA-512 | RSA |
 | 0x0807 | Ed25519 | Ed25519 |
 
-MD5 and SHA-1 are refused as TLS signature hashes in every family (0x0101,
-0x0201, 0x0203, 0x0303 and the rest), as RFC 9155 requires of TLS 1.2. This
-is about handshake signatures only: what a certificate chain may be signed
-with is `gcert_x509_path`'s decision and is not changed by it. The rsa_pss_pss
-schemes and Ed448 are refused because this library reads neither key.
+The refused code points fall in three groups:
+
+- **MD5 and SHA-1** in every family (0x0101, 0x0102, 0x0103, 0x0201, 0x0202,
+  0x0203), as RFC 9155 requires of TLS 1.2. This is about handshake
+  signatures only: what a certificate chain may be signed with is
+  `gcert_x509_path`'s decision and is not changed by it.
+- **SHA-224** (0x0301, 0x0302, 0x0303) and **DSA** (0x0402, 0x0502, 0x0602),
+  because no TLS profile this library serves allows them; RFC 8446 section
+  4.2.3 does not define them.
+- **rsa_pss_pss** and **Ed448**, because this library reads neither key.
+
+Whether the key's curve is one the peer offered in `supported_groups`
+(RFC 8422 section 5.1.3) is the caller's check, made when the handshake
+chooses a key. These functions sign or verify on whichever curve the key is
+on.
 
 ## 3. The stack an embedder has to have
 
@@ -119,14 +128,16 @@ declared in `tools/oracle/openssl_kat.py` and happens (see
 The fuzz targets under `tests/fuzz/` are libFuzzer with ASan and UBSan, one for
 each parser and one each for names, identities, the trust store, path building
 and key loading; the last two check properties (a built path is accepted by the
-path check; a loaded key signs with every scheme that fits it). The seeds of
+path check; a loaded key signs with every scheme that fits it, under both the
+TLS 1.3 and the TLS 1.2 reading, and is refused every scheme that does not). The seeds of
 the first seven moved with them. `make fuzz-run-<name>` hands that
 directory to libFuzzer as its corpus, so a campaign writes its own units there
 too.
 
 ## 5. Departures from the suite conventions
 
-Recorded in `CONVENTIONS.md` section 13.
+The suite's libraries share a set of conventions. This one departs from them
+in these ways:
 
 - No `GCERT_Stream`. A caller already holds the buffer.
 - No `_dump` of a secret.
@@ -141,25 +152,21 @@ there.
 
 ## 7. What is next
 
-Done since the move, in the order the workspace's `planning/tls.md` lists it
-(`notes/certificate/STATUS.md` has the measurements): the trust store, path
-building, names, identity extraction, the revocation checks, key loading, and
-the two audit items (`host_ok` was shadowed and is gone, with its comment; the
+Done since the move: the trust store, path building, names, identity
+extraction, the revocation checks, key loading, ECDSA certificate signatures
+with SHA-256, SHA-384 or SHA-512 on either curve (a P-384 root signed with
+SHA-256 used to be reported as unsupported), signing and verifying by the
+TLS 1.2 reading of the signature schemes, and the two audit items (`host_ok` was shadowed and is gone, with its comment; the
 `sig_key` check is tested by what it does read, under ASan).
 
 Open:
 
-1. **A digest of another size than the curve's.** ECDSA does not tie the
-   curve to the digest, and 2% of the roots in a real bundle (a P-384 key with
-   an ecdsa-with-SHA256 signature) are unreadable because `security` verifies
-   P-256 with SHA-256 and P-384 with SHA-384 only. They are reported as
-   unsupported. It wants an ECDSA verify over a caller's digest in `security`.
-2. **Revocation fetching and OCSP requests.** This library checks evidence and
+1. **Revocation fetching and OCSP requests.** This library checks evidence and
    does not build a request for a responder, because that is only useful to
    someone who also fetches.
-3. **The operating system's list on macOS** reads `/etc/ssl/cert.pem`, which
+2. **The operating system's list on macOS** reads `/etc/ssl/cert.pem`, which
    is the system roots as a file, and not the keychain; `TODO(macos)`.
-4. **A constant-time gate for `pbes2.c`.** The padding check there has a
+3. **A constant-time gate for `pbes2.c`.** The padding check there has a
    `GCERT_CT_TEST` branch that marks its result defined, and nothing drives it
    under memcheck: `security`'s `tools/ct/clean.c` calls `gsec_equal` and the
    primitives and none of the code that moved. A harness that decrypts a PBES2

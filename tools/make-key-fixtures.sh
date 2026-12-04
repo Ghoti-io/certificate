@@ -28,8 +28,9 @@ printf 'the quick brown fox' > "$OUT/message"
 printf 'hunter2' > "$OUT/password"
 q() { "$@" >/dev/null 2>&1; }
 
-# The certificate's own digest follows the curve (SHA-384 for P-384): this
-# library verifies P-256 with SHA-256 and P-384 with SHA-384 and no other pairing.
+# The certificate's own digest follows the curve (SHA-384 for P-384), as TLS 1.3
+# pairs them. This library verifies a certificate's ECDSA signature with any of
+# SHA-256, SHA-384 and SHA-512 on either curve; the pairing here is a choice.
 mk() { # name digest genpkey-args...
   local name=$1 digest=$2
   shift 2
@@ -71,6 +72,7 @@ sig p384 ecdsa-sha384 sha384
 sig p384 ecdsa-sha256 sha256
 sig p384 ecdsa-sha512 sha512
 sig p256 ecdsa-sha384 sha384
+sig p256 ecdsa-sha512 sha512
 q openssl pkeyutl -sign -inkey ed25519.key -rawin -in "$OUT/message" -out "$OUT/ed25519.ed25519.sig"
 
 echo "wrote $(ls "$OUT" | wc -l) key fixtures to $OUT"

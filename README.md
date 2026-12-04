@@ -34,7 +34,7 @@ next to the function.
 | CRL | Parse, check the signature, look up a serial, and check it for a certificate: the right issuer, allowed to sign, fresh. |
 | OCSP | A basic response, with `producedAt`, `thisUpdate` and `nextUpdate`. Checked for a certificate: the right issuer or a delegated responder that is authorised, fresh, and a status that is not unknown. |
 | Revocation decision | Several pieces of evidence, or none, reduced to go on or refuse. Hard fail by default; soft fail is the caller's choice. |
-| Keys | A private key from PKCS#8, or PEM (PKCS#8, encrypted, PKCS#1, SEC1), that signs with a named scheme and is wiped when freed; and the check of a signature against a certificate's key. |
+| Keys | A private key from PKCS#8, or PEM (PKCS#8, encrypted, PKCS#1, SEC1), that signs with a named scheme and is wiped when freed; and the check of a signature against a certificate's key. Schemes are read as TLS 1.3 reads them, or, through the `_tls12` functions, as TLS 1.2 does, where an ECDSA scheme names only its hash and the key may be on either curve. |
 | Identity | Every subjectAltName entry, and the attributes of a subject or issuer name. Reports; the policy is the caller's. |
 
 A critical extension the parser does not understand is rejected. The
@@ -47,7 +47,7 @@ pointers in a parsed result address the caller's buffer.
 - `gcert_x509_path` takes exactly one anchor and an ordered path, **anchor's side first**. A verifier has a store and a peer's chain in any order: that is `gcert_chain_build`, and its answer is `gcert_x509_path`'s.
 - A path says the chain is good. It does not say the certificate is for the host you meant: `gcert_x509_verify_host` does, and a client needs both. It does not say the certificate is not revoked: `gcert_crl_check` and `gcert_ocsp_check` look at evidence the caller fetched, and `gcert_revocation_verdict` is where "no usable evidence" becomes a decision, **refuse** unless the policy says otherwise.
 - Names compare ASCII, and a name that is not ASCII is `GCERT_ERR_INVALID`. Turning an internationalised name into its A-label is the caller's. `*.co.uk` is a wildcard that matches `a.co.uk`: there is no public-suffix list here.
-- Loading the operating system's roots only enumerates them. A bundle is read leniently (the entries this library cannot parse are counted, three of the 150 in Debian's, all ECDSA with a digest of another size than the curve's), and what the platform keeps beside its list is not carried over.
+- Loading the operating system's roots only enumerates them. A bundle is read leniently (the entries this library cannot parse are counted and skipped), and what the platform keeps beside its list is not carried over.
 - A zero in a `GCERT_Limits` field added since the first release means the default, so a struct filled field by field by older code stays valid.
 - `NULL` for an allocator is cutil's default. `NULL` for limits is `gcert_limits_default`, which caps a password-based derivation at `GCERT_PBE_ITERATIONS_DEFAULT` iterations. That is the cap to lower when the files come from outside: the iteration count is in the file, and the default ceiling is about nine seconds of CPU.
 - A successful `gcert_pkcs8_decrypt` is not an integrity check. PBES2 with a CBC cipher, and every PBES1 scheme, has no MAC.
@@ -172,7 +172,7 @@ umbrella.
 - **`trust.h`**, **`chain.h`** — a set of anchors, and a path from a peer's certificates to one.
 - **`names.h`**, **`identity.h`** — whether a certificate names what you were given, and who it names.
 - **`revocation.h`** — the checks that make a CRL or an OCSP response count, and the decision.
-- **`key.h`** — a private key that signs by scheme, and the matching check for a certificate.
+- **`key.h`** — a private key that signs by scheme, and the matching check for a certificate, under the TLS 1.3 or the TLS 1.2 reading of the scheme.
 - **`selftest.h`** — `gcert_selftest`.
 - **`allocator.h`** — `GCERT_Allocator`, which is cutil's `GCU_Allocator`.
 - **`core.h`** — the result codes and `GCERT_Limits`.
@@ -200,11 +200,12 @@ program that links `ghoti.io-certificate-0` links these too.
 
 On 2026-10-06 the code was `security`'s certificate code as it stood at
 `security` commit `7c810c2`, moved without a change in behaviour. The same day
-it gained the pieces a TLS verifier needs, in the order the workspace's
-`planning/tls.md` lists them: a trust store, path building, names as RFC 9525
-has them, identity extraction, the revocation checks and their decision, and
-keys that sign by scheme. The record, with what each step measured and found, is
-`notes/certificate/STATUS.md` in the workspace.
+it gained the pieces a TLS verifier needs: a trust store, path building, names
+as RFC 9525 has them, identity extraction, the revocation checks and their
+decision, and keys that sign by scheme. Since then, ECDSA certificate
+signatures are verified with SHA-256, SHA-384 or SHA-512 on either curve, and
+keys sign and verify by the TLS 1.2 reading of a scheme as well as the
+TLS 1.3 one.
 
 What is measured: `make test` is 162 tests in 19 binaries and nine gates;
 `make test-asan` and `make test-valgrind` are clean; `make check-oracle`
@@ -234,15 +235,13 @@ has a `GCERT_CT_TEST` branch around its padding check that nothing drives under
 memcheck, which was true in `security` too.
 
 Not here, and recorded as open in
-[documentation/design.md](documentation/design.md) section 7: ECDSA with a
-digest of another size than the curve's (it needs a verify over a caller's
-digest in `security`), building an OCSP request, the macOS keychain, and the
-constant-time gate.
+[documentation/design.md](documentation/design.md) section 7: building an OCSP
+request, the macOS keychain, and the constant-time gate.
 
-The Windows branches ran on 2026-10-06: the workspace's
-`suite/tools/xwin/certificate.sh` cross-builds this library's DLL and archive with its
-own Makefile and runs every test under wine, including the root-store
-enumeration, and requires a planted defect to fail the same run. That is not a
+The Windows branches ran on 2026-10-06: a cross-build with mingw-w64 built this
+library's DLL and archive with its own Makefile and ran every test under wine,
+including the root-store enumeration, and required a planted defect to fail the
+same run. That is not a
 Windows machine. It has not run `GCERT_API`'s dllimport arm, `make install`
 into `/mingw64`, or real MSYS2; the Makefile's `TODO(windows)` marker says which.
 

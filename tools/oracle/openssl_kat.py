@@ -898,10 +898,17 @@ def diff_signature():
               ("rsa-pkcs1-sha512", "sha512", []),
               ("rsa-pss-sha256", "sha256", "pss"), ("rsa-pss-sha384", "sha384", "pss"),
               ("rsa-pss-sha512", "sha512", "pss")]),
+            # TLS 1.2 reads an ECDSA scheme as a hash alone, so both curves
+            # sign with all three hashes; P-256 with SHA-384 or SHA-512 is
+            # the case where the digest is cut to the group order.
             ("p256", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"], "sha256",
-             [("ecdsa-p256-sha256", "sha256", [])]),
+             [("ecdsa-p256-sha256", "sha256", []),
+              ("tls12-ecdsa-sha256", "sha256", []), ("tls12-ecdsa-sha384", "sha384", []),
+              ("tls12-ecdsa-sha512", "sha512", [])]),
             ("p384", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"], "sha384",
-             [("ecdsa-p384-sha384", "sha384", [])]),
+             [("ecdsa-p384-sha384", "sha384", []),
+              ("tls12-ecdsa-sha256", "sha256", []), ("tls12-ecdsa-sha384", "sha384", []),
+              ("tls12-ecdsa-sha512", "sha512", [])]),
             ("ed25519", ["-algorithm", "ED25519"], "sha256", [("ed25519", None, [])]),
         )
 

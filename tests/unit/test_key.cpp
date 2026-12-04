@@ -66,7 +66,7 @@ void load_case(const Case & c, const std::string & pem_name, Loaded * l) {
 TEST(Key, LoadsEveryKindAndMatchesItsCertificate) {
   for (const Case & c : kCases) {
     Loaded l;
-    load_case(c, std::string(c.name) + ".pk8.pem", &l);
+    ASSERT_NO_FATAL_FAILURE(load_case(c, std::string(c.name) + ".pk8.pem", &l));
     EXPECT_EQ(gcert_key_kind(l.key), c.kind) << c.name;
     EXPECT_EQ(gcert_key_matches(l.key, &l.cert), GCERT_OK) << c.name;
   }
@@ -84,14 +84,14 @@ TEST(Key, ALegacyFileIsTheSameKey) {
     }
     ASSERT_NE(c, nullptr);
     Loaded l;
-    load_case(*c, std::string(name) + ".legacy.pem", &l);
+    ASSERT_NO_FATAL_FAILURE(load_case(*c, std::string(name) + ".legacy.pem", &l));
     EXPECT_EQ(gcert_key_matches(l.key, &l.cert), GCERT_OK) << name;
   }
 }
 
 TEST(Key, ACombinedFileYieldsTheKeyAfterTheCertificate) {
   Loaded l;
-  load_case(kCases[0], "combined.pem", &l);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[0], "combined.pem", &l));
   EXPECT_EQ(gcert_key_matches(l.key, &l.cert), GCERT_OK);
   /* A file with only a certificate has no key. */
   Bytes cert_only;
@@ -111,13 +111,13 @@ TEST(Key, ACombinedFileYieldsTheKeyAfterTheCertificate) {
 TEST(Key, AKeyDoesNotMatchAnotherCertificate) {
   Loaded rsa;
   Loaded p256;
-  load_case(kCases[0], "rsa.pk8.pem", &rsa);
-  load_case(kCases[1], "p256.pk8.pem", &p256);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[0], "rsa.pk8.pem", &rsa));
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[1], "p256.pk8.pem", &p256));
   EXPECT_EQ(gcert_key_matches(rsa.key, &p256.cert), GCERT_ERR_MISMATCH);   /* another kind */
   EXPECT_EQ(gcert_key_matches(p256.key, &rsa.cert), GCERT_ERR_MISMATCH);
   /* The same kind and another key: a P-256 certificate for a different key. */
   Loaded other;
-  load_case(kCases[1], "p384.pk8.pem", &other);  /* a P-384 key, to be paired with ... */
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[1], "p384.pk8.pem", &other));  /* a P-384 key, to be paired with ... */
   EXPECT_EQ(gcert_key_matches(other.key, &p256.cert), GCERT_ERR_MISMATCH);
   EXPECT_EQ(gcert_key_matches(nullptr, &p256.cert), GCERT_ERR_INVALID);
   EXPECT_EQ(gcert_key_matches(p256.key, nullptr), GCERT_ERR_INVALID);
@@ -125,7 +125,7 @@ TEST(Key, AKeyDoesNotMatchAnotherCertificate) {
 
 TEST(Key, RsaNeedsBothModulusAndExponent) {
   Loaded l;
-  load_case(kCases[0], "rsa.pk8.pem", &l);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[0], "rsa.pk8.pem", &l));
   /* The certificate's own fields, with one changed at a time. */
   static const unsigned char three[1] = {3};
   GCERT_X509 other_e = l.cert;
@@ -200,9 +200,10 @@ TEST(Key, EncryptedKeys) {
 
 TEST(Key, SignaturesFromOpenSslVerifyAndOursVerifyToo) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   for (const Case & c : kCases) {
     Loaded l;
-    load_case(c, std::string(c.name) + ".pk8.pem", &l);
+    ASSERT_NO_FATAL_FAILURE(load_case(c, std::string(c.name) + ".pk8.pem", &l));
     for (const auto & s : c.schemes) {
       if (s.file == nullptr) {
         continue;
@@ -231,8 +232,9 @@ TEST(Key, SignaturesFromOpenSslVerifyAndOursVerifyToo) {
 TEST(Key, TheRemainingRsaSchemes) {
   /* Only some RSA schemes have an OpenSSL file in the table above. */
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   Loaded l;
-  load_case(kCases[0], "rsa.pk8.pem", &l);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[0], "rsa.pk8.pem", &l));
   Bytes pss384 = load("rsa.pss-sha384.sig");
   Bytes pss512 = load("rsa.pss-sha512.sig");
   EXPECT_EQ(gcert_x509_verify_signature(&l.cert, GCERT_SIG_RSA_PSS_SHA384, msg.data(),
@@ -262,10 +264,11 @@ TEST(Key, TheRemainingRsaSchemes) {
 
 TEST(Key, ASchemeThatDoesNotFitTheKey) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   Loaded rsa;
   Loaded ec;
-  load_case(kCases[0], "rsa.pk8.pem", &rsa);
-  load_case(kCases[1], "p256.pk8.pem", &ec);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[0], "rsa.pk8.pem", &rsa));
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[1], "p256.pk8.pem", &ec));
   unsigned char sig[GCERT_SIG_MAX];
   size_t n = 99;
   EXPECT_EQ(gcert_key_sign(rsa.key, GCERT_SIG_ECDSA_P256_SHA256, msg.data(), msg.size(),
@@ -288,8 +291,9 @@ TEST(Key, ASchemeThatDoesNotFitTheKey) {
 
 TEST(Key, EcdsaSignaturesAreStrictDer) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   Loaded l;
-  load_case(kCases[1], "p256.pk8.pem", &l);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[1], "p256.pk8.pem", &l));
   unsigned char sig[GCERT_SIG_MAX];
   size_t n = 0;
   ASSERT_EQ(gcert_key_sign(l.key, GCERT_SIG_ECDSA_P256_SHA256, msg.data(), msg.size(), sig,
@@ -330,7 +334,7 @@ TEST(Key, EveryEcdsaSignatureIsDerForAnyScalarWidth) {
   /* Signatures whose r or s has a high bit, or is short, need a sign byte
    * or a shorter encoding; sign enough that each case turns up. */
   Loaded l;
-  load_case(kCases[2], "p384.pk8.pem", &l);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[2], "p384.pk8.pem", &l));
   unsigned lens[200] = {0};
   for (unsigned i = 0; i < 200; i++) {
     unsigned char msg[4] = {static_cast<unsigned char>(i), 1, 2, 3};
@@ -353,9 +357,10 @@ TEST(Key, EveryEcdsaSignatureIsDerForAnyScalarWidth) {
 
 TEST(Key, SigningBufferTooSmall) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   for (const Case & c : kCases) {
     Loaded l;
-    load_case(c, std::string(c.name) + ".pk8.pem", &l);
+    ASSERT_NO_FATAL_FAILURE(load_case(c, std::string(c.name) + ".pk8.pem", &l));
     unsigned char sig[GCERT_SIG_MAX];
     size_t n = 0;
     ASSERT_EQ(gcert_key_sign(l.key, c.schemes[0].scheme, msg.data(), msg.size(), sig,
@@ -595,13 +600,15 @@ TEST(Key, ALoadThatFailsWipesWhatItCopied) {
 namespace {
 
 /* Every code point the TLS 1.2 functions accept, and a spread of those they
- * refuse: MD5 and SHA-1 in every signature family (RFC 9155), SHA-224, the
- * rsa_pss_pss schemes, Ed448, and two that mean nothing. */
+ * refuse: MD5 and SHA-1 in every signature family (RFC 9155), SHA-224, DSA,
+ * the rsa_pss_pss schemes, Ed448, and two that mean nothing. The last is
+ * 0x0fff, not 0xffff: a C++ enum's values stop at the smallest bit width that
+ * holds its enumerators, and a cast past that is undefined. */
 const uint16_t kAccepted12[] = {
   0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0807};
 const uint16_t kRefused12[] = {
   0x0101, 0x0102, 0x0103, 0x0201, 0x0202, 0x0203, 0x0301, 0x0302, 0x0303,
-  0x0808, 0x0809, 0x080a, 0x080b, 0x0000, 0xffff};
+  0x0402, 0x0502, 0x0602, 0x0808, 0x0809, 0x080a, 0x080b, 0x0000, 0x0fff};
 const uint32_t kKinds[] = {
   GCERT_X509_RSA, GCERT_X509_P256, GCERT_X509_P384, GCERT_X509_ED25519};
 
@@ -609,7 +616,8 @@ GCERT_SigScheme sch(uint16_t code) {
   return static_cast<GCERT_SigScheme>(code);
 }
 
-/* The kind a code point names under TLS 1.3, and under TLS 1.2; 0 for none. */
+/* Whether a code point signs with a key of @p kind under TLS 1.3, and under
+ * TLS 1.2. */
 bool fits13(uint16_t code, uint32_t kind) {
   switch (code) {
     case 0x0401: case 0x0501: case 0x0601: case 0x0804: case 0x0805: case 0x0806:
@@ -665,6 +673,7 @@ TEST(KeyTls12, TheFitsTableForBothReadings) {
 
 TEST(KeyTls12, OpenSslSignaturesVerifyIncludingAcrossCurves) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   struct {
     int which;        /* index into kCases */
     uint16_t code;
@@ -674,12 +683,13 @@ TEST(KeyTls12, OpenSslSignaturesVerifyIncludingAcrossCurves) {
     {0, 0x0601, "rsa.pkcs1-sha512.sig"}, {0, 0x0804, "rsa.pss-sha256.sig"},
     {0, 0x0805, "rsa.pss-sha384.sig"}, {0, 0x0806, "rsa.pss-sha512.sig"},
     {1, 0x0403, "p256.ecdsa-sha256.sig"}, {1, 0x0503, "p256.ecdsa-sha384.sig"},
+    {1, 0x0603, "p256.ecdsa-sha512.sig"},   /* the digest is cut to the group order */
     {2, 0x0403, "p384.ecdsa-sha256.sig"}, {2, 0x0503, "p384.ecdsa-sha384.sig"},
     {2, 0x0603, "p384.ecdsa-sha512.sig"}, {3, 0x0807, "ed25519.ed25519.sig"},
   };
   for (const auto & f : files) {
     Loaded l;
-    load_case(kCases[f.which], std::string(kCases[f.which].name) + ".pk8.pem", &l);
+    ASSERT_NO_FATAL_FAILURE(load_case(kCases[f.which], std::string(kCases[f.which].name) + ".pk8.pem", &l));
     Bytes theirs = load(f.file);
     EXPECT_EQ(verify12(l, f.code, msg, theirs), GCERT_OK) << f.file;
     Bytes bad = msg;
@@ -696,8 +706,9 @@ TEST(KeyTls12, OpenSslSignaturesVerifyIncludingAcrossCurves) {
 
 TEST(KeyTls12, TheTls13ReadingIsUnchanged) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   Loaded p384;
-  load_case(kCases[2], "p384.pk8.pem", &p384);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[2], "p384.pk8.pem", &p384));
   Bytes theirs = load("p384.ecdsa-sha256.sig");
   EXPECT_EQ(gcert_x509_verify_signature(&p384.cert, GCERT_SIG_ECDSA_P256_SHA256, msg.data(),
       msg.size(), theirs.data(), theirs.size()), GCERT_ERR_UNSUPPORTED);
@@ -715,9 +726,10 @@ TEST(KeyTls12, TheTls13ReadingIsUnchanged) {
 
 TEST(KeyTls12, EveryKeySignsWithEveryCodeThatFitsAndNoOther) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   for (const Case & c : kCases) {
     Loaded l;
-    load_case(c, std::string(c.name) + ".pk8.pem", &l);
+    ASSERT_NO_FATAL_FAILURE(load_case(c, std::string(c.name) + ".pk8.pem", &l));
     for (uint16_t code : kAccepted12) {
       unsigned char sig[GCERT_SIG_MAX];
       size_t n = 99;
@@ -762,10 +774,11 @@ TEST(KeyTls12, ASignatureOverAnotherHashDoesNotVerify) {
    * hash, or took the curve's own, would pass one of these. The control
    * beside each is the same signature under its own code, which passes. */
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   Loaded p384;
   Loaded p256;
-  load_case(kCases[2], "p384.pk8.pem", &p384);
-  load_case(kCases[1], "p256.pk8.pem", &p256);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[2], "p384.pk8.pem", &p384));
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[1], "p256.pk8.pem", &p256));
   Bytes theirs = load("p384.ecdsa-sha256.sig");
   EXPECT_EQ(verify12(p384, 0x0403, msg, theirs), GCERT_OK);
   EXPECT_EQ(verify12(p384, 0x0503, msg, theirs), GCERT_ERR_MISMATCH);
@@ -793,9 +806,10 @@ TEST(KeyTls12, ASignatureOverAnotherHashDoesNotVerify) {
 
 TEST(KeyTls12, LegacyAndUnknownCodesAreRefused) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   for (const Case & c : kCases) {
     Loaded l;
-    load_case(c, std::string(c.name) + ".pk8.pem", &l);
+    ASSERT_NO_FATAL_FAILURE(load_case(c, std::string(c.name) + ".pk8.pem", &l));
     for (uint16_t code : kRefused12) {
       unsigned char sig[GCERT_SIG_MAX];
       std::memset(sig, 0xaa, sizeof sig);
@@ -813,15 +827,16 @@ TEST(KeyTls12, LegacyAndUnknownCodesAreRefused) {
   }
   /* A real SHA-1 signature, which the primitives could check, is still refused. */
   Loaded rsa;
-  load_case(kCases[0], "rsa.pk8.pem", &rsa);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[0], "rsa.pk8.pem", &rsa));
   Bytes theirs = load("rsa.pkcs1-sha256.sig");
   EXPECT_EQ(verify12(rsa, 0x0201, msg, theirs), GCERT_ERR_UNSUPPORTED);
 }
 
 TEST(KeyTls12, EcdsaSignaturesAreStrictDer) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   Loaded l;
-  load_case(kCases[2], "p384.pk8.pem", &l);
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[2], "p384.pk8.pem", &l));
   Bytes good = load("p384.ecdsa-sha256.sig");
   ASSERT_EQ(verify12(l, 0x0403, msg, good), GCERT_OK);
   Bytes trailing = good;
@@ -843,9 +858,10 @@ TEST(KeyTls12, EcdsaSignaturesAreStrictDer) {
 
 TEST(KeyTls12, SigningArgumentsAndBufferTooSmall) {
   Bytes msg = load("message");
+  ASSERT_FALSE(msg.empty());
   for (const Case & c : kCases) {
     Loaded l;
-    load_case(c, std::string(c.name) + ".pk8.pem", &l);
+    ASSERT_NO_FATAL_FAILURE(load_case(c, std::string(c.name) + ".pk8.pem", &l));
     for (uint16_t code : kAccepted12) {
       if (!fits12(code, c.kind)) {
         continue;

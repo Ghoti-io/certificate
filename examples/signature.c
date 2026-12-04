@@ -27,8 +27,11 @@
  * `signature verify <cert.der> <scheme> <message> <signature>` prints `valid`
  * and exits 0, or `invalid` and exits 1. The scheme is one of rsa-pkcs1-sha256,
  * rsa-pkcs1-sha384, rsa-pkcs1-sha512, rsa-pss-sha256, rsa-pss-sha384,
- * rsa-pss-sha512, ecdsa-p256-sha256, ecdsa-p384-sha384 or ed25519. `make
- * check-oracle` has OpenSSL verify what this signs and sign what this checks.
+ * rsa-pss-sha512, ecdsa-p256-sha256, ecdsa-p384-sha384 or ed25519, read as
+ * TLS 1.3 reads them; or tls12-ecdsa-sha256, tls12-ecdsa-sha384 or
+ * tls12-ecdsa-sha512, ECDSA as TLS 1.2 reads it: the hash is the scheme's and
+ * the key may be P-256 or P-384. `make check-oracle` has OpenSSL verify what
+ * this signs and sign what this checks.
  */
 
 #include <ghoti.io/certificate/macros.h>
@@ -41,16 +44,20 @@
 static const struct {
   const char * name;
   GCERT_SigScheme scheme;
+  int tls12;
 } SCHEMES[] = {
-  {"rsa-pkcs1-sha256", GCERT_SIG_RSA_PKCS1_SHA256},
-  {"rsa-pkcs1-sha384", GCERT_SIG_RSA_PKCS1_SHA384},
-  {"rsa-pkcs1-sha512", GCERT_SIG_RSA_PKCS1_SHA512},
-  {"rsa-pss-sha256", GCERT_SIG_RSA_PSS_SHA256},
-  {"rsa-pss-sha384", GCERT_SIG_RSA_PSS_SHA384},
-  {"rsa-pss-sha512", GCERT_SIG_RSA_PSS_SHA512},
-  {"ecdsa-p256-sha256", GCERT_SIG_ECDSA_P256_SHA256},
-  {"ecdsa-p384-sha384", GCERT_SIG_ECDSA_P384_SHA384},
-  {"ed25519", GCERT_SIG_ED25519},
+  {"rsa-pkcs1-sha256", GCERT_SIG_RSA_PKCS1_SHA256, 0},
+  {"rsa-pkcs1-sha384", GCERT_SIG_RSA_PKCS1_SHA384, 0},
+  {"rsa-pkcs1-sha512", GCERT_SIG_RSA_PKCS1_SHA512, 0},
+  {"rsa-pss-sha256", GCERT_SIG_RSA_PSS_SHA256, 0},
+  {"rsa-pss-sha384", GCERT_SIG_RSA_PSS_SHA384, 0},
+  {"rsa-pss-sha512", GCERT_SIG_RSA_PSS_SHA512, 0},
+  {"ecdsa-p256-sha256", GCERT_SIG_ECDSA_P256_SHA256, 0},
+  {"ecdsa-p384-sha384", GCERT_SIG_ECDSA_P384_SHA384, 0},
+  {"ed25519", GCERT_SIG_ED25519, 0},
+  {"tls12-ecdsa-sha256", GCERT_SIG_ECDSA_P256_SHA256, 1},
+  {"tls12-ecdsa-sha384", GCERT_SIG_ECDSA_P384_SHA384, 1},
+  {"tls12-ecdsa-sha512", GCERT_SIG_ECDSA_SHA512, 1},
 };
 
 static unsigned char file_a[GCERT_X509_DER_MAX];
@@ -76,6 +83,7 @@ int main(int argc, char ** argv) {
   size_t m_len = 0;
   size_t s_len = 0;
   GCERT_SigScheme scheme = 0;
+  int tls12 = 0;
   size_t i;
   int found = 0;
 
@@ -88,6 +96,7 @@ int main(int argc, char ** argv) {
     /* check-secret: allow strcmp -- command-line words, never a secret */
     if (strcmp(SCHEMES[i].name, argv[3]) == 0) {
       scheme = SCHEMES[i].scheme;
+      tls12 = SCHEMES[i].tls12;
       found = 1;
     }
   }
@@ -107,7 +116,8 @@ int main(int argc, char ** argv) {
       fprintf(stderr, "signature: %s\n", gcert_result_string(r));
       return 2;
     }
-    r = gcert_key_sign(key, scheme, file_m, m_len, file_s, GCERT_SIG_MAX, &s_len);
+    r = tls12 ? gcert_key_sign_tls12(key, scheme, file_m, m_len, file_s, GCERT_SIG_MAX, &s_len)
+              : gcert_key_sign(key, scheme, file_m, m_len, file_s, GCERT_SIG_MAX, &s_len);
     gcert_key_free(key);
     if (r != GCERT_OK) {
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
@@ -132,7 +142,8 @@ int main(int argc, char ** argv) {
       fprintf(stderr, "signature: cannot read the certificate or signature\n");
       return 2;
     }
-    r = gcert_x509_verify_signature(&cert, scheme, file_m, m_len, file_s, s_len);
+    r = tls12 ? gcert_x509_verify_signature_tls12(&cert, scheme, file_m, m_len, file_s, s_len)
+              : gcert_x509_verify_signature(&cert, scheme, file_m, m_len, file_s, s_len);
     if (r == GCERT_OK) {
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
       printf("valid\n");

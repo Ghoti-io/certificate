@@ -25,10 +25,16 @@ static void exercise(GCERT_Key * k, const GCERT_Pkcs8 * view) {
     GCERT_SIG_ECDSA_P384_SHA384, GCERT_SIG_RSA_PKCS1_SHA512, GCERT_SIG_RSA_PSS_SHA256,
     GCERT_SIG_RSA_PSS_SHA384, GCERT_SIG_RSA_PSS_SHA512, GCERT_SIG_ED25519,
     GCERT_SIG_ECDSA_SHA512,
-    /* Refused by both readings: SHA-1 and MD5 (RFC 9155), rsa_pss_pss, Ed448. */
+    /* Refused by both readings: SHA-1 and MD5 (RFC 9155), SHA-224, rsa_pss_pss,
+     * Ed448, and an unassigned code. */
     static_cast<GCERT_SigScheme>(0x0201), static_cast<GCERT_SigScheme>(0x0203),
-    static_cast<GCERT_SigScheme>(0x0101), static_cast<GCERT_SigScheme>(0x0809),
-    static_cast<GCERT_SigScheme>(0x0808)};
+    static_cast<GCERT_SigScheme>(0x0101), static_cast<GCERT_SigScheme>(0x0301),
+    static_cast<GCERT_SigScheme>(0x0302), static_cast<GCERT_SigScheme>(0x0303),
+    static_cast<GCERT_SigScheme>(0x0809), static_cast<GCERT_SigScheme>(0x080a),
+    static_cast<GCERT_SigScheme>(0x080b), static_cast<GCERT_SigScheme>(0x0808),
+    /* 0x0fff and not 0xffff: a C++ enum's values stop at the smallest bit
+     * width that holds its enumerators, and loading one past that is undefined. */
+    static_cast<GCERT_SigScheme>(0x0fff)};
   const uint32_t kind = gcert_key_kind(k);
   if (kind < GCERT_X509_RSA || kind > GCERT_X509_ED25519) {
     __builtin_trap();

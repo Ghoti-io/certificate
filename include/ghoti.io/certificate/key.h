@@ -197,9 +197,13 @@ GCERT_API GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert,
  * 0x0603) fits a P-256 and a P-384 key alike. The schemes that fit anything
  * are RSA PKCS#1 v1.5 and RSA-PSS (rsae) with SHA-256, SHA-384 and SHA-512;
  * ECDSA with the same three; and Ed25519. Every other code point fits
- * nothing: MD5 and SHA-1 (0x0101, 0x0201, 0x0203, 0x0303 and the rest),
- * which RFC 9155 forbids in TLS 1.2 signatures, the rsa_pss_pss schemes, and
- * Ed448.
+ * nothing:
+ * - MD5 and SHA-1 (0x0101, 0x0102, 0x0103, 0x0201, 0x0202, 0x0203), which
+ *   RFC 9155 forbids in TLS 1.2 signatures;
+ * - SHA-224 (0x0301, 0x0302, 0x0303) and DSA (0x0402, 0x0502, 0x0602), which
+ *   no TLS profile this library serves allows (RFC 8446 section 4.2.3 does not
+ *   define them);
+ * - the rsa_pss_pss schemes and Ed448, because this library reads neither key.
  *
  * @return 1 if so, 0 if not.
  */
@@ -213,6 +217,10 @@ GCERT_API int gcert_key_scheme_fits_tls12(GCERT_SigScheme scheme, uint32_t kind)
  * digest on the key's own curve, so a P-384 key signs with SHA-256 under
  * 0x0403. The other schemes sign as ::gcert_key_sign does. Output, buffer
  * and wipe rules are ::gcert_key_sign's.
+ *
+ * Whether the key's curve is one the peer offered in supported_groups
+ * (RFC 8422 section 5.1.3) is the caller's to check: this function signs on
+ * whichever curve the key is on.
  *
  * @return As ::gcert_key_sign; ::GCERT_ERR_UNSUPPORTED is
  *   ::gcert_key_scheme_fits_tls12 being 0, which includes every MD5 and SHA-1
@@ -230,6 +238,10 @@ GCERT_API GCERT_Result gcert_key_sign_tls12(const GCERT_Key * key, GCERT_SigSche
  * does not verify. The ECDSA signature is the DER form with
  * ::gcert_x509_verify_signature's strictness, and the other schemes verify as
  * there.
+ *
+ * Whether the certificate's curve is one this side offered in
+ * supported_groups (RFC 8422 section 5.1.3) is the caller's to check: this
+ * function verifies on whichever curve the certificate's key is on.
  *
  * @return ::GCERT_OK; ::GCERT_ERR_MISMATCH when it does not verify;
  *   ::GCERT_ERR_UNSUPPORTED when ::gcert_key_scheme_fits_tls12 is 0 for
