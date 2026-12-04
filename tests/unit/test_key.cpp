@@ -587,6 +587,294 @@ TEST(Key, ALoadThatFailsWipesWhatItCopied) {
   EXPECT_EQ(audit.dirty, 0u);
 }
 
+/* ---- TLS 1.2 ----------------------------------------------------------- */
+
+namespace {
+
+/* Every code point the TLS 1.2 functions accept, and a spread of those they
+ * refuse: MD5 and SHA-1 in every signature family (RFC 9155), SHA-224, the
+ * rsa_pss_pss schemes, Ed448, and two that mean nothing. */
+const uint16_t kAccepted12[] = {
+  0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0807};
+const uint16_t kRefused12[] = {
+  0x0101, 0x0102, 0x0103, 0x0201, 0x0202, 0x0203, 0x0301, 0x0302, 0x0303,
+  0x0808, 0x0809, 0x080a, 0x080b, 0x0000, 0xffff};
+const uint32_t kKinds[] = {
+  GCERT_X509_RSA, GCERT_X509_P256, GCERT_X509_P384, GCERT_X509_ED25519};
+
+GCERT_SigScheme sch(uint16_t code) {
+  return static_cast<GCERT_SigScheme>(code);
+}
+
+/* The kind a code point names under TLS 1.3, and under TLS 1.2; 0 for none. */
+bool fits13(uint16_t code, uint32_t kind) {
+  switch (code) {
+    case 0x0401: case 0x0501: case 0x0601: case 0x0804: case 0x0805: case 0x0806:
+      return kind == GCERT_X509_RSA;
+    case 0x0403: return kind == GCERT_X509_P256;
+    case 0x0503: return kind == GCERT_X509_P384;
+    case 0x0807: return kind == GCERT_X509_ED25519;
+    default: return false;
+  }
+}
+
+bool fits12(uint16_t code, uint32_t kind) {
+  switch (code) {
+    case 0x0403: case 0x0503: case 0x0603:
+      return kind == GCERT_X509_P256 || kind == GCERT_X509_P384;
+    default:
+      return fits13(code, kind);
+  }
+}
+
+GCERT_Result verify12(const Loaded & l, uint16_t code, const Bytes & msg, const Bytes & sig) {
+  return gcert_x509_verify_signature_tls12(&l.cert, sch(code), msg.data(), msg.size(),
+      sig.data(), sig.size());
+}
+
+} /* namespace */
+
+TEST(KeyTls12, TheFitsTableForBothReadings) {
+  for (uint16_t code : kAccepted12) {
+    for (uint32_t kind : kKinds) {
+      EXPECT_EQ(gcert_key_scheme_fits(sch(code), kind), fits13(code, kind) ? 1 : 0)
+          << std::hex << code << " kind " << kind;
+      EXPECT_EQ(gcert_key_scheme_fits_tls12(sch(code), kind), fits12(code, kind) ? 1 : 0)
+          << std::hex << code << " kind " << kind;
+    }
+    /* No code fits a kind that is not one. */
+    EXPECT_EQ(gcert_key_scheme_fits(sch(code), 0), 0) << std::hex << code;
+    EXPECT_EQ(gcert_key_scheme_fits_tls12(sch(code), 0), 0) << std::hex << code;
+    EXPECT_EQ(gcert_key_scheme_fits_tls12(sch(code), 99), 0) << std::hex << code;
+  }
+  for (uint16_t code : kRefused12) {
+    for (uint32_t kind : kKinds) {
+      EXPECT_EQ(gcert_key_scheme_fits(sch(code), kind), 0) << std::hex << code;
+      EXPECT_EQ(gcert_key_scheme_fits_tls12(sch(code), kind), 0) << std::hex << code;
+    }
+  }
+  /* The rows that differ, spelled out. */
+  EXPECT_EQ(gcert_key_scheme_fits(GCERT_SIG_ECDSA_P256_SHA256, GCERT_X509_P384), 0);
+  EXPECT_EQ(gcert_key_scheme_fits_tls12(GCERT_SIG_ECDSA_P256_SHA256, GCERT_X509_P384), 1);
+  EXPECT_EQ(gcert_key_scheme_fits(GCERT_SIG_ECDSA_SHA512, GCERT_X509_P256), 0);
+  EXPECT_EQ(gcert_key_scheme_fits_tls12(GCERT_SIG_ECDSA_SHA512, GCERT_X509_P256), 1);
+}
+
+TEST(KeyTls12, OpenSslSignaturesVerifyIncludingAcrossCurves) {
+  Bytes msg = load("message");
+  struct {
+    int which;        /* index into kCases */
+    uint16_t code;
+    const char * file;
+  } const files[] = {
+    {0, 0x0401, "rsa.pkcs1-sha256.sig"}, {0, 0x0501, "rsa.pkcs1-sha384.sig"},
+    {0, 0x0601, "rsa.pkcs1-sha512.sig"}, {0, 0x0804, "rsa.pss-sha256.sig"},
+    {0, 0x0805, "rsa.pss-sha384.sig"}, {0, 0x0806, "rsa.pss-sha512.sig"},
+    {1, 0x0403, "p256.ecdsa-sha256.sig"}, {1, 0x0503, "p256.ecdsa-sha384.sig"},
+    {2, 0x0403, "p384.ecdsa-sha256.sig"}, {2, 0x0503, "p384.ecdsa-sha384.sig"},
+    {2, 0x0603, "p384.ecdsa-sha512.sig"}, {3, 0x0807, "ed25519.ed25519.sig"},
+  };
+  for (const auto & f : files) {
+    Loaded l;
+    load_case(kCases[f.which], std::string(kCases[f.which].name) + ".pk8.pem", &l);
+    Bytes theirs = load(f.file);
+    EXPECT_EQ(verify12(l, f.code, msg, theirs), GCERT_OK) << f.file;
+    Bytes bad = msg;
+    bad[0] ^= 1;
+    EXPECT_EQ(verify12(l, f.code, bad, theirs), GCERT_ERR_MISMATCH) << f.file;
+    /* Where the two readings agree, the TLS 1.3 verify says the same; where
+     * they do not (another curve's hash), it refuses the scheme as before. */
+    GCERT_Result r13 = gcert_x509_verify_signature(&l.cert, sch(f.code), msg.data(), msg.size(),
+        theirs.data(), theirs.size());
+    EXPECT_EQ(r13, fits13(f.code, kCases[f.which].kind) ? GCERT_OK : GCERT_ERR_UNSUPPORTED)
+        << f.file;
+  }
+}
+
+TEST(KeyTls12, TheTls13ReadingIsUnchanged) {
+  Bytes msg = load("message");
+  Loaded p384;
+  load_case(kCases[2], "p384.pk8.pem", &p384);
+  Bytes theirs = load("p384.ecdsa-sha256.sig");
+  EXPECT_EQ(gcert_x509_verify_signature(&p384.cert, GCERT_SIG_ECDSA_P256_SHA256, msg.data(),
+      msg.size(), theirs.data(), theirs.size()), GCERT_ERR_UNSUPPORTED);
+  Bytes sha512 = load("p384.ecdsa-sha512.sig");
+  EXPECT_EQ(gcert_x509_verify_signature(&p384.cert, GCERT_SIG_ECDSA_SHA512, msg.data(),
+      msg.size(), sha512.data(), sha512.size()), GCERT_ERR_UNSUPPORTED);
+  unsigned char sig[GCERT_SIG_MAX];
+  size_t n = 99;
+  EXPECT_EQ(gcert_key_sign(p384.key, GCERT_SIG_ECDSA_SHA512, msg.data(), msg.size(), sig,
+      sizeof sig, &n), GCERT_ERR_UNSUPPORTED);
+  EXPECT_EQ(n, 0u);
+  EXPECT_EQ(gcert_key_sign(p384.key, GCERT_SIG_ECDSA_P256_SHA256, msg.data(), msg.size(), sig,
+      sizeof sig, &n), GCERT_ERR_UNSUPPORTED);
+}
+
+TEST(KeyTls12, EveryKeySignsWithEveryCodeThatFitsAndNoOther) {
+  Bytes msg = load("message");
+  for (const Case & c : kCases) {
+    Loaded l;
+    load_case(c, std::string(c.name) + ".pk8.pem", &l);
+    for (uint16_t code : kAccepted12) {
+      unsigned char sig[GCERT_SIG_MAX];
+      size_t n = 99;
+      GCERT_Result r = gcert_key_sign_tls12(l.key, sch(code), msg.data(), msg.size(), sig,
+          sizeof sig, &n);
+      if (!fits12(code, c.kind)) {
+        EXPECT_EQ(r, GCERT_ERR_UNSUPPORTED) << c.name << " " << std::hex << code;
+        EXPECT_EQ(n, 0u);
+        Bytes junk(64, 0x30);
+        EXPECT_EQ(verify12(l, code, msg, junk), GCERT_ERR_UNSUPPORTED)
+            << c.name << " " << std::hex << code;
+        continue;
+      }
+      ASSERT_EQ(r, GCERT_OK) << c.name << " " << std::hex << code;
+      ASSERT_GT(n, 0u);
+      Bytes ours(sig, sig + n);
+      EXPECT_EQ(verify12(l, code, msg, ours), GCERT_OK) << c.name << " " << std::hex << code;
+      if (c.kind == GCERT_X509_P256 || c.kind == GCERT_X509_P384) {
+        EXPECT_EQ(ours[0], 0x30);
+        EXPECT_EQ(ours[1], n - 2u);
+      }
+      /* Where the readings agree, the TLS 1.3 verify accepts it too. */
+      if (fits13(code, c.kind)) {
+        EXPECT_EQ(gcert_x509_verify_signature(&l.cert, sch(code), msg.data(), msg.size(),
+            ours.data(), ours.size()), GCERT_OK) << c.name << " " << std::hex << code;
+      }
+      Bytes bad = msg;
+      bad[0] ^= 1;
+      EXPECT_EQ(verify12(l, code, bad, ours), GCERT_ERR_MISMATCH)
+          << c.name << " " << std::hex << code;
+      Bytes flipped = ours;
+      flipped[n - 1] ^= 1;
+      EXPECT_EQ(verify12(l, code, msg, flipped), GCERT_ERR_MISMATCH)
+          << c.name << " " << std::hex << code;
+    }
+  }
+}
+
+TEST(KeyTls12, ASignatureOverAnotherHashDoesNotVerify) {
+  /* The plant: a signature that is valid, but over the digest of another
+   * hash than the code point names. A verify that ignored the code point's
+   * hash, or took the curve's own, would pass one of these. The control
+   * beside each is the same signature under its own code, which passes. */
+  Bytes msg = load("message");
+  Loaded p384;
+  Loaded p256;
+  load_case(kCases[2], "p384.pk8.pem", &p384);
+  load_case(kCases[1], "p256.pk8.pem", &p256);
+  Bytes theirs = load("p384.ecdsa-sha256.sig");
+  EXPECT_EQ(verify12(p384, 0x0403, msg, theirs), GCERT_OK);
+  EXPECT_EQ(verify12(p384, 0x0503, msg, theirs), GCERT_ERR_MISMATCH);
+  EXPECT_EQ(verify12(p384, 0x0603, msg, theirs), GCERT_ERR_MISMATCH);
+  Bytes p256_384 = load("p256.ecdsa-sha384.sig");
+  EXPECT_EQ(verify12(p256, 0x0503, msg, p256_384), GCERT_OK);
+  EXPECT_EQ(verify12(p256, 0x0403, msg, p256_384), GCERT_ERR_MISMATCH);
+  EXPECT_EQ(verify12(p256, 0x0603, msg, p256_384), GCERT_ERR_MISMATCH);
+  /* And our own, for every pair of distinct hashes on both curves. */
+  const uint16_t ec[] = {0x0403, 0x0503, 0x0603};
+  for (Loaded * l : {&p256, &p384}) {
+    for (uint16_t made : ec) {
+      unsigned char sig[GCERT_SIG_MAX];
+      size_t n = 0;
+      ASSERT_EQ(gcert_key_sign_tls12(l->key, sch(made), msg.data(), msg.size(), sig,
+          sizeof sig, &n), GCERT_OK);
+      Bytes ours(sig, sig + n);
+      for (uint16_t read : ec) {
+        EXPECT_EQ(verify12(*l, read, msg, ours), read == made ? GCERT_OK : GCERT_ERR_MISMATCH)
+            << std::hex << made << " read as " << read;
+      }
+    }
+  }
+}
+
+TEST(KeyTls12, LegacyAndUnknownCodesAreRefused) {
+  Bytes msg = load("message");
+  for (const Case & c : kCases) {
+    Loaded l;
+    load_case(c, std::string(c.name) + ".pk8.pem", &l);
+    for (uint16_t code : kRefused12) {
+      unsigned char sig[GCERT_SIG_MAX];
+      std::memset(sig, 0xaa, sizeof sig);
+      size_t n = 99;
+      EXPECT_EQ(gcert_key_sign_tls12(l.key, sch(code), msg.data(), msg.size(), sig, sizeof sig,
+          &n), GCERT_ERR_UNSUPPORTED) << c.name << " " << std::hex << code;
+      EXPECT_EQ(n, 0u);
+      Bytes junk(c.kind == GCERT_X509_RSA ? 256 : 64, 0x30);
+      EXPECT_EQ(verify12(l, code, msg, junk), GCERT_ERR_UNSUPPORTED)
+          << c.name << " " << std::hex << code;
+    }
+  }
+  /* A real SHA-1 signature, which the primitives could check, is still refused. */
+  Loaded rsa;
+  load_case(kCases[0], "rsa.pk8.pem", &rsa);
+  Bytes theirs = load("rsa.pkcs1-sha256.sig");
+  EXPECT_EQ(verify12(rsa, 0x0201, msg, theirs), GCERT_ERR_UNSUPPORTED);
+}
+
+TEST(KeyTls12, EcdsaSignaturesAreStrictDer) {
+  Bytes msg = load("message");
+  Loaded l;
+  load_case(kCases[2], "p384.pk8.pem", &l);
+  Bytes good = load("p384.ecdsa-sha256.sig");
+  ASSERT_EQ(verify12(l, 0x0403, msg, good), GCERT_OK);
+  Bytes trailing = good;
+  trailing.push_back(0);
+  EXPECT_EQ(verify12(l, 0x0403, msg, trailing), GCERT_ERR_MISMATCH);
+  Bytes truncated(good.begin(), good.end() - 1);
+  EXPECT_EQ(verify12(l, 0x0403, msg, truncated), GCERT_ERR_MISMATCH);
+  Bytes raw(good.begin() + 2, good.end());
+  EXPECT_EQ(verify12(l, 0x0403, msg, raw), GCERT_ERR_MISMATCH);
+  Bytes zero_zero = {0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00};
+  EXPECT_EQ(verify12(l, 0x0403, msg, zero_zero), GCERT_ERR_MISMATCH);
+  EXPECT_EQ(gcert_x509_verify_signature_tls12(&l.cert, GCERT_SIG_ECDSA_P256_SHA256, msg.data(),
+      msg.size(), nullptr, 0), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_x509_verify_signature_tls12(nullptr, GCERT_SIG_ECDSA_P256_SHA256, msg.data(),
+      msg.size(), good.data(), good.size()), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_x509_verify_signature_tls12(&l.cert, GCERT_SIG_ECDSA_P256_SHA256, nullptr,
+      1, good.data(), good.size()), GCERT_ERR_INVALID);
+}
+
+TEST(KeyTls12, SigningArgumentsAndBufferTooSmall) {
+  Bytes msg = load("message");
+  for (const Case & c : kCases) {
+    Loaded l;
+    load_case(c, std::string(c.name) + ".pk8.pem", &l);
+    for (uint16_t code : kAccepted12) {
+      if (!fits12(code, c.kind)) {
+        continue;
+      }
+      unsigned char sig[GCERT_SIG_MAX];
+      size_t n = 0;
+      ASSERT_EQ(gcert_key_sign_tls12(l.key, sch(code), msg.data(), msg.size(), sig, sizeof sig,
+          &n), GCERT_OK);
+      /* ECDSA here is deterministic (as SigningBufferTooSmall relies on), so
+       * the same message signs to the same length again. */
+      std::vector<unsigned char> small(n - 1u, 0xaa);
+      size_t m = 99;
+      EXPECT_EQ(gcert_key_sign_tls12(l.key, sch(code), msg.data(), msg.size(), small.data(),
+          small.size(), &m), GCERT_ERR_LIMIT) << c.name << " " << std::hex << code;
+      EXPECT_EQ(m, 0u);
+      /* The DER signature was made before its length was known, so the
+       * buffer is wiped. (RSA and Ed25519 refuse before writing anything.) */
+      if (c.kind == GCERT_X509_P256 || c.kind == GCERT_X509_P384) {
+        for (unsigned char b : small) {
+          ASSERT_EQ(b, 0u) << c.name << " " << std::hex << code << ": the output was not wiped";
+        }
+      }
+    }
+    size_t m = 99;
+    unsigned char sig[GCERT_SIG_MAX];
+    EXPECT_EQ(gcert_key_sign_tls12(l.key, GCERT_SIG_ED25519, msg.data(), msg.size(), sig,
+        sizeof sig, nullptr), GCERT_ERR_INVALID);
+    EXPECT_EQ(gcert_key_sign_tls12(nullptr, GCERT_SIG_ED25519, msg.data(), msg.size(), sig,
+        sizeof sig, &m), GCERT_ERR_INVALID);
+    EXPECT_EQ(m, 0u);
+    EXPECT_EQ(gcert_key_sign_tls12(l.key, GCERT_SIG_ED25519, nullptr, 1, sig, sizeof sig, &m),
+        GCERT_ERR_INVALID);
+  }
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

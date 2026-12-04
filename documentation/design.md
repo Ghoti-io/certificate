@@ -50,11 +50,48 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_x509_verify_dns`, `_ip`, `_uri`, `_email`, `_host`, `gcert_ip_parse` | RFC 9525. A reference of one type is matched against entries of that type only, so `192.0.2.1` never matches a dNSName that spells it. A wildcard is the whole leftmost label, matches exactly one label, and needs `wildcard_min_labels` (default 2) after the star; there is no public-suffix list. The common name is read only if the caller asks. |
 | `gcert_crl_check`, `gcert_ocsp_check`, `gcert_revocation_verdict` | The checks around crl.h and ocsp.h. Each returns good, revoked or unusable-with-a-reason and never an error for evidence it cannot use; the verdict is one function: any revoked refuses, otherwise any good accepts, otherwise the policy (hard fail by default). A delegated OCSP responder must be signed by the issuer, in force, and carry id-kp-OCSPSigning itself. Delta, indirect and partitioned CRLs are refused by the parser, not misread here. |
 | `gcert_key_from_pkcs8`, `gcert_key_from_pem`, `gcert_key_sign`, `gcert_key_matches`, `gcert_x509_verify_signature` | A private key and signing by TLS 1.3 scheme (RSA PKCS#1 and PSS, ECDSA P-256/P-384, Ed25519) with DER ECDSA signatures; the matching verify against a certificate. The key is wiped on free and on a failed load; an RSA key is round-tripped at load. |
+| `gcert_key_scheme_fits_tls12`, `gcert_key_sign_tls12`, `gcert_x509_verify_signature_tls12` | The same, by TLS 1.2 scheme: see "TLS 1.2 signature schemes" below. |
 | `gcert_x509_san_next`, `gcert_x509_name_attr` | Every subjectAltName entry, strictly, including kinds this library does not interpret; and a name's attributes by kind and index, returned only when the string encoding is one it can vouch for. |
 | `gcert_selftest` | A DER header and a PEM round trip. The parsers with no writer are in `check_foundation.py`'s `SELFTEST_EXCLUDED`, with the reason: their known answers are fixtures and vector files. |
 | `gcert_allocator_default`, `gcert_limits_default`, `gcert_result_string`, `gcert_version_string`, `gcert_version_number` | As in every library of the suite. |
 
 The public umbrella is `certificate.h`.
+
+### TLS 1.2 signature schemes
+
+TLS 1.2 and TLS 1.3 name signature algorithms with the same SignatureScheme
+code points, and read the ECDSA ones differently. In TLS 1.3, 0x0403 is ECDSA
+on P-256 with SHA-256 and 0x0503 is P-384 with SHA-384. In TLS 1.2
+(RFC 5246 section 7.4.1.4.1, as RFC 8446 section 4.2.3 and RFC 8422 section
+5.1.3 update it), an ECDSA code point names the hash only, and the key may be
+on any curve the peer offered: a P-384 key signs a ServerKeyExchange with
+SHA-256 under 0x0403. The `_tls12` functions read it that way. The message is
+hashed with the code point's hash (0x04 SHA-256, 0x05 SHA-384, 0x06 SHA-512)
+and the digest is signed or verified on the key's own curve, cut to the group
+order's length. The signature is the DER ECDSA-Sig-Value with the same
+strictness as TLS 1.3. The 1.3 functions are unchanged, and refuse 0x0603,
+which in TLS 1.3 means a P-521 key.
+
+Both readings come from one table in `src/key/key.c` and share one signing
+and one verifying path, so they cannot drift apart. Separate functions,
+rather than a version argument, keep the 1.3 calls as they were and leave no
+way to pick a reading by passing a variable.
+
+The TLS 1.2 functions accept exactly these code points, and every other one
+is `GCERT_ERR_UNSUPPORTED`:
+
+| Code points | Scheme | Key |
+| --- | --- | --- |
+| 0x0401, 0x0501, 0x0601 | RSASSA-PKCS1-v1_5 with SHA-256, SHA-384, SHA-512 | RSA |
+| 0x0403, 0x0503, 0x0603 | ECDSA with SHA-256, SHA-384, SHA-512 | P-256 or P-384 |
+| 0x0804, 0x0805, 0x0806 | RSASSA-PSS (rsae) with SHA-256, SHA-384, SHA-512 | RSA |
+| 0x0807 | Ed25519 | Ed25519 |
+
+MD5 and SHA-1 are refused as TLS signature hashes in every family (0x0101,
+0x0201, 0x0203, 0x0303 and the rest), as RFC 9155 requires of TLS 1.2. This
+is about handshake signatures only: what a certificate chain may be signed
+with is `gcert_x509_path`'s decision and is not changed by it. The rsa_pss_pss
+schemes and Ed448 are refused because this library reads neither key.
 
 ## 3. The stack an embedder has to have
 

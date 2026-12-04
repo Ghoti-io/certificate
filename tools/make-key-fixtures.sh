@@ -66,6 +66,11 @@ for d in 256 384 512; do
 done
 sig p256 ecdsa-sha256 sha256
 sig p384 ecdsa-sha384 sha384
+# TLS 1.2 names only the hash for ECDSA, so a key may sign with another
+# curve's hash: these are the cross-curve cases for the _tls12 functions.
+sig p384 ecdsa-sha256 sha256
+sig p384 ecdsa-sha512 sha512
+sig p256 ecdsa-sha384 sha384
 q openssl pkeyutl -sign -inkey ed25519.key -rawin -in "$OUT/message" -out "$OUT/ed25519.ed25519.sig"
 
 echo "wrote $(ls "$OUT" | wc -l) key fixtures to $OUT"

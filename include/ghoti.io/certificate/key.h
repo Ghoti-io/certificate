@@ -37,6 +37,15 @@
  * rsaEncryption identifier signing with PSS, which is what certificates
  * carry. A key with the RSASSA-PSS identifier is not read at all.
  *
+ * TLS 1.2 reads the same code points differently for ECDSA, so it has its
+ * own three functions (::gcert_key_scheme_fits_tls12, ::gcert_key_sign_tls12,
+ * ::gcert_x509_verify_signature_tls12) over the same table. Under TLS 1.3 an
+ * ECDSA code point names a curve and a hash: 0x0403 is P-256 with SHA-256.
+ * Under TLS 1.2 (RFC 5246 section 7.4.1.4.1, as updated by RFC 8446 section
+ * 4.2.3 and RFC 8422 section 5.1.3) it names the hash only, and the key may be
+ * on either curve: 0x0403 is SHA-256 with a P-256 or a P-384 key. The other
+ * schemes mean the same thing in both versions.
+ *
  * A loaded key holds secret bytes. ::gcert_key_free wipes them. The key
  * object is not thread-safe to free while another thread signs; signing
  * with one key from several threads is.
@@ -57,13 +66,23 @@
 extern "C" {
 #endif
 
-/** @brief A signature algorithm, by its TLS 1.3 SignatureScheme code point. */
+/**
+ * @brief A signature algorithm, by its TLS SignatureScheme code point.
+ *
+ * The key each one names is the TLS 1.3 reading. Under TLS 1.2 an ECDSA code
+ * point names only its hash, and the key is P-256 or P-384 (see the file
+ * comment).
+ */
 typedef enum GCERT_SigScheme {
   GCERT_SIG_RSA_PKCS1_SHA256 = 0x0401,   ///< RSASSA-PKCS1-v1_5 with SHA-256; an RSA key.
-  GCERT_SIG_ECDSA_P256_SHA256 = 0x0403,  ///< ECDSA with SHA-256; a P-256 key.
+  GCERT_SIG_ECDSA_P256_SHA256 = 0x0403,  ///< ECDSA with SHA-256; a P-256 key (TLS 1.2: either curve).
   GCERT_SIG_RSA_PKCS1_SHA384 = 0x0501,   ///< RSASSA-PKCS1-v1_5 with SHA-384; an RSA key.
-  GCERT_SIG_ECDSA_P384_SHA384 = 0x0503,  ///< ECDSA with SHA-384; a P-384 key.
+  GCERT_SIG_ECDSA_P384_SHA384 = 0x0503,  ///< ECDSA with SHA-384; a P-384 key (TLS 1.2: either curve).
   GCERT_SIG_RSA_PKCS1_SHA512 = 0x0601,   ///< RSASSA-PKCS1-v1_5 with SHA-512; an RSA key.
+  /** ECDSA with SHA-512, TLS 1.2 only, on a P-256 or P-384 key. Its TLS 1.3
+   * meaning is a P-521 key, which this library does not hold, so the TLS 1.3
+   * functions refuse it. */
+  GCERT_SIG_ECDSA_SHA512 = 0x0603,
   GCERT_SIG_RSA_PSS_SHA256 = 0x0804,     ///< RSASSA-PSS (salt = digest length) with SHA-256; an RSA key.
   GCERT_SIG_RSA_PSS_SHA384 = 0x0805,     ///< RSASSA-PSS with SHA-384; an RSA key.
   GCERT_SIG_RSA_PSS_SHA512 = 0x0806,     ///< RSASSA-PSS with SHA-512; an RSA key.
@@ -167,6 +186,55 @@ GCERT_API GCERT_Result gcert_key_sign(const GCERT_Key * key, GCERT_SigScheme sch
  *   key; or ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert,
+    GCERT_SigScheme scheme, const void * msg, size_t msg_len, const void * sig,
+    size_t sig_len);
+
+/**
+ * @brief Does @p scheme sign with a key of kind @p kind, under TLS 1.2.
+ *
+ * As ::gcert_key_scheme_fits, except that an ECDSA scheme (0x0403, 0x0503,
+ * 0x0603) fits a P-256 and a P-384 key alike. The schemes that fit anything
+ * are RSA PKCS#1 v1.5 and RSA-PSS (rsae) with SHA-256, SHA-384 and SHA-512;
+ * ECDSA with the same three; and Ed25519. Every other code point fits
+ * nothing: MD5 and SHA-1 (0x0101, 0x0201, 0x0203, 0x0303 and the rest),
+ * which RFC 9155 forbids in TLS 1.2 signatures, the rsa_pss_pss schemes, and
+ * Ed448.
+ *
+ * @return 1 if so, 0 if not.
+ */
+GCERT_API int gcert_key_scheme_fits_tls12(GCERT_SigScheme scheme, uint32_t kind);
+
+/**
+ * @brief Sign @p msg with @p scheme as TLS 1.2 reads it.
+ *
+ * The TLS 1.2 ServerKeyExchange and CertificateVerify signature. An ECDSA
+ * scheme hashes @p msg with the hash its code point names and signs that
+ * digest on the key's own curve, so a P-384 key signs with SHA-256 under
+ * 0x0403. The other schemes sign as ::gcert_key_sign does. Output, buffer
+ * and wipe rules are ::gcert_key_sign's.
+ *
+ * @return As ::gcert_key_sign; ::GCERT_ERR_UNSUPPORTED is
+ *   ::gcert_key_scheme_fits_tls12 being 0, which includes every MD5 and SHA-1
+ *   scheme.
+ */
+GCERT_API GCERT_Result gcert_key_sign_tls12(const GCERT_Key * key, GCERT_SigScheme scheme,
+    const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len);
+
+/**
+ * @brief Check a TLS 1.2 signature over @p msg against @p cert's public key.
+ *
+ * The check on a peer's ServerKeyExchange or CertificateVerify under TLS 1.2.
+ * An ECDSA scheme hashes @p msg with the hash its code point names and
+ * verifies on the certificate's curve; a signature made with another hash
+ * does not verify. The ECDSA signature is the DER form with
+ * ::gcert_x509_verify_signature's strictness, and the other schemes verify as
+ * there.
+ *
+ * @return ::GCERT_OK; ::GCERT_ERR_MISMATCH when it does not verify;
+ *   ::GCERT_ERR_UNSUPPORTED when ::gcert_key_scheme_fits_tls12 is 0 for
+ *   @p scheme and the certificate's key; or ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_x509_verify_signature_tls12(const GCERT_X509 * cert,
     GCERT_SigScheme scheme, const void * msg, size_t msg_len, const void * sig,
     size_t sig_len);
 

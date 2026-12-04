@@ -78,7 +78,9 @@
 #define gcert_key_kind GHOTIIO_CERTIFICATE(gcert_key_kind)
 #define gcert_key_matches GHOTIIO_CERTIFICATE(gcert_key_matches)
 #define gcert_key_scheme_fits GHOTIIO_CERTIFICATE(gcert_key_scheme_fits)
+#define gcert_key_scheme_fits_tls12 GHOTIIO_CERTIFICATE(gcert_key_scheme_fits_tls12)
 #define gcert_key_sign GHOTIIO_CERTIFICATE(gcert_key_sign)
+#define gcert_key_sign_tls12 GHOTIIO_CERTIFICATE(gcert_key_sign_tls12)
 #define gcert_limits_default GHOTIIO_CERTIFICATE(gcert_limits_default)
 #define gcert_name_options_default GHOTIIO_CERTIFICATE(gcert_name_options_default)
 #define gcert_ocsp_check GHOTIIO_CERTIFICATE(gcert_ocsp_check)
@@ -120,6 +122,7 @@
 #define gcert_x509_verify_host GHOTIIO_CERTIFICATE(gcert_x509_verify_host)
 #define gcert_x509_verify_ip GHOTIIO_CERTIFICATE(gcert_x509_verify_ip)
 #define gcert_x509_verify_signature GHOTIIO_CERTIFICATE(gcert_x509_verify_signature)
+#define gcert_x509_verify_signature_tls12 GHOTIIO_CERTIFICATE(gcert_x509_verify_signature_tls12)
 #define gcert_x509_verify_uri GHOTIIO_CERTIFICATE(gcert_x509_verify_uri)
 
 /// @endcond

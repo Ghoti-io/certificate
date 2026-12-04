@@ -32,9 +32,13 @@
 #include <ghoti.io/security/ecdsa_p256.h>
 #include <ghoti.io/security/ecdsa_p384.h>
 #include <ghoti.io/security/ed25519.h>
+#include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/random.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/secret.h>
+#include <ghoti.io/security/sha256.h>
+#include <ghoti.io/security/sha384.h>
+#include <ghoti.io/security/sha512.h>
 
 #include "../core/sec_result.h"
 #include "../der/der_int.h"
@@ -70,24 +74,32 @@ static const unsigned char * strip(const unsigned char * p, size_t * n) {
 
 /* ---- schemes ---------------------------------------------------------- */
 
+/* One table for both readings of a code point. They differ only for ECDSA:
+ * TLS 1.3 ties the code point to the curve in `kind`, and TLS 1.2 reads only
+ * the hash in `ec_hash` and takes either curve. A row whose `kind` is 0 has
+ * no TLS 1.3 meaning here. A code point that is not in the table is refused
+ * by both readings, which is how MD5, SHA-1, rsa_pss_pss and Ed448 are
+ * refused. */
 typedef struct SchemeInfo {
   GCERT_SigScheme scheme;
-  uint32_t kind;
-  uint32_t hash;   /* a GSEC_RSA_* id, for RSA */
+  uint32_t kind;      /* the key kind under TLS 1.3; 0 for none */
+  uint32_t hash;      /* a GSEC_RSA_* id, for RSA */
+  uint32_t ec_hash;   /* a GSEC_HMAC_* id, for ECDSA; 0 for every other row */
   int pss;
-  size_t digest;   /* digest length, for the PSS salt */
+  size_t digest;      /* digest length: the PSS salt, or the ECDSA digest */
 } SchemeInfo;
 
 static const SchemeInfo SCHEMES[] = {
-  {GCERT_SIG_RSA_PKCS1_SHA256, GCERT_X509_RSA, GSEC_RSA_SHA256, 0, 32},
-  {GCERT_SIG_RSA_PKCS1_SHA384, GCERT_X509_RSA, GSEC_RSA_SHA384, 0, 48},
-  {GCERT_SIG_RSA_PKCS1_SHA512, GCERT_X509_RSA, GSEC_RSA_SHA512, 0, 64},
-  {GCERT_SIG_RSA_PSS_SHA256, GCERT_X509_RSA, GSEC_RSA_SHA256, 1, 32},
-  {GCERT_SIG_RSA_PSS_SHA384, GCERT_X509_RSA, GSEC_RSA_SHA384, 1, 48},
-  {GCERT_SIG_RSA_PSS_SHA512, GCERT_X509_RSA, GSEC_RSA_SHA512, 1, 64},
-  {GCERT_SIG_ECDSA_P256_SHA256, GCERT_X509_P256, 0, 0, 0},
-  {GCERT_SIG_ECDSA_P384_SHA384, GCERT_X509_P384, 0, 0, 0},
-  {GCERT_SIG_ED25519, GCERT_X509_ED25519, 0, 0, 0},
+  {GCERT_SIG_RSA_PKCS1_SHA256, GCERT_X509_RSA, GSEC_RSA_SHA256, 0, 0, 32},
+  {GCERT_SIG_RSA_PKCS1_SHA384, GCERT_X509_RSA, GSEC_RSA_SHA384, 0, 0, 48},
+  {GCERT_SIG_RSA_PKCS1_SHA512, GCERT_X509_RSA, GSEC_RSA_SHA512, 0, 0, 64},
+  {GCERT_SIG_RSA_PSS_SHA256, GCERT_X509_RSA, GSEC_RSA_SHA256, 0, 1, 32},
+  {GCERT_SIG_RSA_PSS_SHA384, GCERT_X509_RSA, GSEC_RSA_SHA384, 0, 1, 48},
+  {GCERT_SIG_RSA_PSS_SHA512, GCERT_X509_RSA, GSEC_RSA_SHA512, 0, 1, 64},
+  {GCERT_SIG_ECDSA_P256_SHA256, GCERT_X509_P256, 0, GSEC_HMAC_SHA256, 0, 32},
+  {GCERT_SIG_ECDSA_P384_SHA384, GCERT_X509_P384, 0, GSEC_HMAC_SHA384, 0, 48},
+  {GCERT_SIG_ECDSA_SHA512, 0, 0, GSEC_HMAC_SHA512, 0, 64},
+  {GCERT_SIG_ED25519, GCERT_X509_ED25519, 0, 0, 0, 0},
 };
 
 static const SchemeInfo * scheme_info(GCERT_SigScheme scheme) {
@@ -100,9 +112,38 @@ static const SchemeInfo * scheme_info(GCERT_SigScheme scheme) {
   return NULL;
 }
 
+/* Does row @p s sign with a key of @p kind, under TLS 1.2 when @p tls12. */
+static int fits(const SchemeInfo * s, uint32_t kind, int tls12) {
+  if (s == NULL || kind == 0) {
+    return 0;
+  }
+  if (tls12 && s->ec_hash != 0) {
+    return kind == GCERT_X509_P256 || kind == GCERT_X509_P384;
+  }
+  return s->kind == kind;
+}
+
 int gcert_key_scheme_fits(GCERT_SigScheme scheme, uint32_t kind) {
-  const SchemeInfo * s = scheme_info(scheme);
-  return s != NULL && s->kind == kind;
+  return fits(scheme_info(scheme), kind, 0);
+}
+
+int gcert_key_scheme_fits_tls12(GCERT_SigScheme scheme, uint32_t kind) {
+  return fits(scheme_info(scheme), kind, 1);
+}
+
+/* The digest of @p msg under @p ec_hash, a GSEC_HMAC_* id. */
+static GCERT_Result digest_of(uint32_t ec_hash, const void * msg, size_t msg_len,
+    unsigned char out[64]) {
+  switch (ec_hash) {
+    case GSEC_HMAC_SHA256:
+      return gcert_from_gsec(gsec_sha256(msg, msg_len, out));
+    case GSEC_HMAC_SHA384:
+      return gcert_from_gsec(gsec_sha384(msg, msg_len, out));
+    case GSEC_HMAC_SHA512:
+      return gcert_from_gsec(gsec_sha512(msg, msg_len, out));
+    default:
+      return GCERT_ERR_INTERNAL;
+  }
 }
 
 /* ---- loading ---------------------------------------------------------- */
@@ -483,8 +524,10 @@ static size_t der_ecdsa(unsigned char * out, const unsigned char raw[96], size_t
 
 /* ---- signing ----------------------------------------------------------- */
 
-GCERT_Result gcert_key_sign(const GCERT_Key * k, GCERT_SigScheme scheme, const void * msg,
-    size_t msg_len, void * out, size_t cap, size_t * out_len) {
+/* Both readings: under TLS 1.3 an ECDSA scheme signs with the curve's own
+ * hash, and under TLS 1.2 with the hash its code point names. */
+static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls12,
+    const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len) {
   const SchemeInfo * s = scheme_info(scheme);
   unsigned char raw[96];
   GCERT_Result result;
@@ -497,7 +540,7 @@ GCERT_Result gcert_key_sign(const GCERT_Key * k, GCERT_SigScheme scheme, const v
   if (k == NULL || (msg == NULL && msg_len != 0) || (out == NULL && cap != 0)) {
     return GCERT_ERR_INVALID;
   }
-  if (s == NULL || s->kind != k->kind) {
+  if (!fits(s, k->kind, tls12)) {
     return GCERT_ERR_UNSUPPORTED;
   }
   switch (k->kind) {
@@ -514,9 +557,22 @@ GCERT_Result gcert_key_sign(const GCERT_Key * k, GCERT_SigScheme scheme, const v
     case GCERT_X509_P384: {
       size_t width = k->kind == GCERT_X509_P256 ? 32u : 48u;
       unsigned char der[110];
-      result = k->kind == GCERT_X509_P256
-          ? gcert_from_gsec(gsec_ecdsa_p256_sign(k->scalar, msg, msg_len, raw))
-          : gcert_from_gsec(gsec_ecdsa_p384_sign(k->scalar, msg, msg_len, raw));
+      if (tls12) {
+        unsigned char digest[64];
+        result = digest_of(s->ec_hash, msg, msg_len, digest);
+        if (result == GCERT_OK) {
+          result = k->kind == GCERT_X509_P256
+              ? gcert_from_gsec(gsec_ecdsa_p256_sign_digest(k->scalar, s->ec_hash, digest,
+                  s->digest, raw))
+              : gcert_from_gsec(gsec_ecdsa_p384_sign_digest(k->scalar, s->ec_hash, digest,
+                  s->digest, raw));
+        }
+        (void)gsec_wipe(digest, sizeof digest);
+      } else {
+        result = k->kind == GCERT_X509_P256
+            ? gcert_from_gsec(gsec_ecdsa_p256_sign(k->scalar, msg, msg_len, raw))
+            : gcert_from_gsec(gsec_ecdsa_p384_sign(k->scalar, msg, msg_len, raw));
+      }
       if (result != GCERT_OK) {
         break;
       }
@@ -562,16 +618,27 @@ GCERT_Result gcert_key_sign(const GCERT_Key * k, GCERT_SigScheme scheme, const v
   return result;
 }
 
+GCERT_Result gcert_key_sign(const GCERT_Key * k, GCERT_SigScheme scheme, const void * msg,
+    size_t msg_len, void * out, size_t cap, size_t * out_len) {
+  return sign_by(k, scheme, 0, msg, msg_len, out, cap, out_len);
+}
+
+GCERT_Result gcert_key_sign_tls12(const GCERT_Key * k, GCERT_SigScheme scheme,
+    const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len) {
+  return sign_by(k, scheme, 1, msg, msg_len, out, cap, out_len);
+}
+
 /* ---- verifying --------------------------------------------------------- */
 
-GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert, GCERT_SigScheme scheme,
+/* Both readings, as sign_by. */
+static GCERT_Result verify_by(const GCERT_X509 * cert, GCERT_SigScheme scheme, int tls12,
     const void * msg, size_t msg_len, const void * sig, size_t sig_len) {
   const SchemeInfo * s = scheme_info(scheme);
 
   if (cert == NULL || (msg == NULL && msg_len != 0) || sig == NULL || sig_len == 0) {
     return GCERT_ERR_INVALID;
   }
-  if (s == NULL || s->kind != cert->key) {
+  if (!fits(s, cert->key, tls12)) {
     return GCERT_ERR_UNSUPPORTED;
   }
   switch (cert->key) {
@@ -591,6 +658,18 @@ GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert, GCERT_SigSchem
          * that does not verify, whatever the reason for the malformation. */
         return GCERT_ERR_MISMATCH;
       }
+      if (tls12) {
+        unsigned char digest[64];
+        result = digest_of(s->ec_hash, msg, msg_len, digest);
+        if (result == GCERT_OK) {
+          result = cert->key == GCERT_X509_P256
+              ? gcert_from_gsec(gsec_ecdsa_p256_verify_digest(cert->point, digest, s->digest,
+                  raw))
+              : gcert_from_gsec(gsec_ecdsa_p384_verify_digest(cert->point, digest, s->digest,
+                  raw));
+        }
+        return result;
+      }
       return cert->key == GCERT_X509_P256
           ? gcert_from_gsec(gsec_ecdsa_p256_verify(cert->point, msg, msg_len, raw))
           : gcert_from_gsec(gsec_ecdsa_p384_verify(cert->point, msg, msg_len, raw));
@@ -605,4 +684,15 @@ GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert, GCERT_SigSchem
     default:
       return GCERT_ERR_UNSUPPORTED;
   }
+}
+
+GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert, GCERT_SigScheme scheme,
+    const void * msg, size_t msg_len, const void * sig, size_t sig_len) {
+  return verify_by(cert, scheme, 0, msg, msg_len, sig, sig_len);
+}
+
+GCERT_Result gcert_x509_verify_signature_tls12(const GCERT_X509 * cert,
+    GCERT_SigScheme scheme, const void * msg, size_t msg_len, const void * sig,
+    size_t sig_len) {
+  return verify_by(cert, scheme, 1, msg, msg_len, sig, sig_len);
 }
