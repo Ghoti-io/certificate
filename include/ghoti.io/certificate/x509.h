@@ -95,6 +95,33 @@ extern "C" {
 /** extendedKeyUsage: id-kp-OCSPSigning. */
 #define GCERT_X509_EKU_OCSP_SIGNING 0x40u
 
+/*
+ * keyUsage bits as GCERT_X509::key_usage holds them. The field keeps the
+ * BIT STRING's bytes as encoded: the first in the low eight bits, the second
+ * (present only for decipherOnly) in the next eight. ASN.1 numbers a BIT
+ * STRING's bits from the most significant end, so RFC 5280 4.2.1.3's bit 0,
+ * digitalSignature, is 0x80 here, not 1 << 0. Test with these masks.
+ */
+
+/** keyUsage: digitalSignature (bit 0). */
+#define GCERT_X509_KU_DIGITAL_SIGNATURE 0x0080u
+/** keyUsage: nonRepudiation, now contentCommitment (bit 1). */
+#define GCERT_X509_KU_CONTENT_COMMITMENT 0x0040u
+/** keyUsage: keyEncipherment (bit 2). */
+#define GCERT_X509_KU_KEY_ENCIPHERMENT 0x0020u
+/** keyUsage: dataEncipherment (bit 3). */
+#define GCERT_X509_KU_DATA_ENCIPHERMENT 0x0010u
+/** keyUsage: keyAgreement (bit 4). */
+#define GCERT_X509_KU_KEY_AGREEMENT 0x0008u
+/** keyUsage: keyCertSign (bit 5). */
+#define GCERT_X509_KU_KEY_CERT_SIGN 0x0004u
+/** keyUsage: cRLSign (bit 6). */
+#define GCERT_X509_KU_CRL_SIGN 0x0002u
+/** keyUsage: encipherOnly (bit 7). */
+#define GCERT_X509_KU_ENCIPHER_ONLY 0x0001u
+/** keyUsage: decipherOnly (bit 8, the second byte's high bit). */
+#define GCERT_X509_KU_DECIPHER_ONLY 0x8000u
+
 /**
  * Smallest RSA modulus ::gcert_x509_path will accept in a chain, in bits.
  * The primitives in rsa.h have a lower floor, because a self-test and a
@@ -106,7 +133,8 @@ extern "C" {
 /**
  * @brief A parsed certificate. The view is valid while the DER is.
  *
- * @p key_usage bit 0 is digitalSignature. Bit 5 is keyCertSign.
+ * @p key_usage holds the keyUsage bits in the layout the
+ * `GCERT_X509_KU_*` masks give; test it with them, never by bit position.
  *
  * @p eku holds the `GCERT_X509_EKU_*` bits of the purposes named by
  * extendedKeyUsage, @p eku_unknown is 1 when it named a purpose this
@@ -142,7 +170,7 @@ typedef struct GCERT_X509 {
   int path_len_set;               ///< 1 when basicConstraints carries pathLenConstraint.
   uint32_t path_len;              ///< pathLenConstraint; meaningful when @p path_len_set is 1.
   int key_usage_set;              ///< 1 when the certificate has a keyUsage extension.
-  unsigned key_usage;             ///< keyUsage bits (see above); meaningful when @p key_usage_set is 1.
+  unsigned key_usage;             ///< keyUsage bits, as the `GCERT_X509_KU_*` masks; meaningful when @p key_usage_set is 1.
   const unsigned char * san;      ///< The subjectAltName extension value, or NULL.
   size_t san_len;                 ///< Length of @p san.
   int dns_san;                    ///< 1 when subjectAltName names at least one dNSName.

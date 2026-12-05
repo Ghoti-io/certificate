@@ -38,8 +38,6 @@
 
 #include <string.h>
 
-#define KU_CRL_SIGN 0x02u  /* bit 6 of keyUsage, in the layout GCERT_X509::key_usage uses */
-
 void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy) {
   if (policy == NULL) {
     return;
@@ -80,7 +78,7 @@ static int may_sign(const GCERT_X509 * issuer, int need_crl_sign) {
   if (issuer->basic_constraints && !issuer->ca) {
     return 0;
   }
-  if (need_crl_sign && issuer->key_usage_set && (issuer->key_usage & KU_CRL_SIGN) == 0) {
+  if (need_crl_sign && issuer->key_usage_set && (issuer->key_usage & GCERT_X509_KU_CRL_SIGN) == 0) {
     return 0;
   }
   return 1;

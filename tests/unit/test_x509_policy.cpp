@@ -240,8 +240,28 @@ TEST(X509Policy, IntermediateWithoutKeyCertSignIsRefused) {
   ASSERT_EQ(gcert_x509_parse(mid.data(), mid.size(), &pm), GCERT_OK);
   EXPECT_EQ(pm.ca, 1);
   EXPECT_EQ(pm.key_usage_set, 1);
-  EXPECT_EQ(pm.key_usage & 0x04u, 0u);
+  EXPECT_EQ(pm.key_usage & GCERT_X509_KU_KEY_CERT_SIGN, 0u);
   EXPECT_EQ(path_mid(leaf, mid, ca, both_valid(leaf, ca)), GCERT_ERR_MISMATCH);
+}
+
+/* The masks name the bits RFC 5280 numbers, read from real certificates. */
+TEST(X509Policy, KeyUsageMasksMatchTheBitsTheCertificatesName) {
+  struct Case {
+    const char * file;
+    unsigned want;  /* what openssl x509 -ext keyUsage lists for the file */
+  } cases[] = {
+    {"nokcs-mid.der", GCERT_X509_KU_DIGITAL_SIGNATURE},
+    {"ca.der", GCERT_X509_KU_KEY_CERT_SIGN | GCERT_X509_KU_CRL_SIGN},
+    {"ssl-com-ecc-root-p384-sha256.der", GCERT_X509_KU_DIGITAL_SIGNATURE |
+        GCERT_X509_KU_KEY_CERT_SIGN | GCERT_X509_KU_CRL_SIGN},
+  };
+  for (const Case & c : cases) {
+    auto der = load(c.file);
+    GCERT_X509 x;
+    ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &x), GCERT_OK) << c.file;
+    EXPECT_EQ(x.key_usage_set, 1) << c.file;
+    EXPECT_EQ(x.key_usage, c.want) << c.file;
+  }
 }
 
 /* --- The signature algorithm must match the issuer's key ---------------- */

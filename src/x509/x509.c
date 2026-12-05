@@ -366,7 +366,7 @@ static GCERT_Result parse_ku(const unsigned char * p, size_t n, GCERT_X509 * out
   if (result != GCERT_OK || payload_len == 0 || payload_len > 2) {
     return GCERT_ERR_CORRUPT;
   }
-  /* Bit 0 is the high bit of the first payload byte. keyCertSign is 0x04. */
+  /* Kept as encoded, the layout the GCERT_X509_KU_* masks describe. */
   out->key_usage = payload[0];
   if (payload_len > 1) {
     out->key_usage |= (unsigned)payload[1] << 8;
@@ -1273,7 +1273,7 @@ static GCERT_Result check_link(const GCERT_X509 * cert, const GCERT_X509 * paren
     if (!cert->ca) {
       return GCERT_ERR_MISMATCH;
     }
-    if (cert->key_usage_set && (cert->key_usage & 0x04u) == 0) {
+    if (cert->key_usage_set && (cert->key_usage & GCERT_X509_KU_KEY_CERT_SIGN) == 0) {
       return GCERT_ERR_MISMATCH;
     }
   }
@@ -1307,7 +1307,7 @@ GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
   if (trust.basic_constraints && !trust.ca) {
     return GCERT_ERR_MISMATCH;
   }
-  if (trust.key_usage_set && (trust.key_usage & 0x04u) == 0) {
+  if (trust.key_usage_set && (trust.key_usage & GCERT_X509_KU_KEY_CERT_SIGN) == 0) {
     return GCERT_ERR_MISMATCH;
   }
   result = key_big_enough(&trust);

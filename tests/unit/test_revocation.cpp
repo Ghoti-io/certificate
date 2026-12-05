@@ -137,12 +137,12 @@ TEST(RevocationCrl, IssuerThatMayNotSign) {
   int64_t now = f.crl.this_update + 3600;
   GCERT_X509 no_crl_sign = f.ca;
   no_crl_sign.key_usage_set = 1;
-  no_crl_sign.key_usage = 0x04;        /* keyCertSign only */
+  no_crl_sign.key_usage = GCERT_X509_KU_KEY_CERT_SIGN;
   EXPECT_EQ(crl_check(f, f.crl, no_crl_sign, f.revoked, now).reason,
       GCERT_REVOCATION_CANNOT_SIGN);
   GCERT_X509 can = f.ca;
   can.key_usage_set = 1;
-  can.key_usage = 0x06;                /* keyCertSign and cRLSign */
+  can.key_usage = GCERT_X509_KU_KEY_CERT_SIGN | GCERT_X509_KU_CRL_SIGN;
   EXPECT_EQ(crl_check(f, f.crl, can, f.revoked, now).status, GCERT_REVOCATION_REVOKED);
   GCERT_X509 not_ca = f.ca;
   not_ca.basic_constraints = 1;
@@ -330,7 +330,7 @@ TEST(RevocationOcsp, IssuerThatMayNotSign) {
   /* The CA signing the response directly does not need cRLSign. */
   GCERT_X509 no_crl_sign = f.ca;
   no_crl_sign.key_usage_set = 1;
-  no_crl_sign.key_usage = 0x04;
+  no_crl_sign.key_usage = GCERT_X509_KU_KEY_CERT_SIGN;
   EXPECT_EQ(ocsp_check(good, no_crl_sign, nullptr, f.good, now).status, GCERT_REVOCATION_GOOD);
   GCERT_X509 not_ca = f.ca;
   not_ca.basic_constraints = 1;
