@@ -207,7 +207,7 @@ signatures are verified with SHA-256, SHA-384 or SHA-512 on either curve, and
 keys sign and verify by the TLS 1.2 reading of a scheme as well as the
 TLS 1.3 one.
 
-What is measured: `make test` is 171 tests in 19 binaries and nine gates;
+What is measured: `make test` is 175 tests in 19 binaries and nine gates;
 `make test-asan` and `make test-valgrind` are clean; `make check-oracle`
 agrees with OpenSSL 3.5.7 except where a difference is declared (see
 [oracles.md](documentation/oracles.md)); twelve fuzz harnesses run from their

@@ -416,11 +416,10 @@ GCERT_Result gcert_key_from_pem(const GCERT_Allocator * allocator, const void * 
     return GCERT_ERR_OOM;
   }
   for (;;) {
-    char label[65];
+    char label[GCERT_PEM_LABEL_MAX + 1u];
     size_t n = 0;
 
-    memset(label, 0, sizeof label);
-    result = gcert_pem_next(pem, len, &pos, buf, len + 1u, &n, label, sizeof label - 1u);
+    result = gcert_pem_next(pem, len, &pos, buf, len + 1u, &n, label, sizeof label);
     if (result == GCERT_ERR_FORMAT) {
       break;  /* no private key in the file */
     }

@@ -72,10 +72,10 @@ int main(int argc, char ** argv) {
   n = fread(file, 1, sizeof file, in);
   fclose(in);
   for (;;) {
-    char label[65] = {0};
+    char label[GCERT_PEM_LABEL_MAX + 1u];
     size_t len = 0;
     r = gcert_pem_next(file, n, &pos, der[count], GCERT_X509_DER_MAX, &len, label,
-        sizeof label - 1);
+        sizeof label);
     if (r == GCERT_ERR_FORMAT) {
       break;
     }

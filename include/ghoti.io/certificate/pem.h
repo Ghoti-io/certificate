@@ -42,20 +42,27 @@
 extern "C" {
 #endif
 
+/** @brief The longest label the decoders accept, in bytes, without the NUL. */
+#define GCERT_PEM_LABEL_MAX 64u
+
 /**
  * @brief Decode the first PEM block.
  *
- * @p label receives the label between BEGIN and END, without a trailing
- * NUL. @p label_cap of 0 skips that copy. The decoded bytes are not a
- * string.
+ * @p label receives the label between BEGIN and END as a NUL-terminated
+ * string, so its capacity must be the label's length plus one; a buffer of
+ * ::GCERT_PEM_LABEL_MAX + 1 holds any label this decoder accepts, and a
+ * smaller one that the label does not fit returns ::GCERT_ERR_LIMIT. It is
+ * written only on ::GCERT_OK. @p label_cap of 0 skips that copy. The decoded
+ * bytes are not a string.
  *
  * @param text The armour, not necessarily NUL-terminated.
  * @param text_len Length of @p text.
  * @param out Decoded bytes. NULL only when @p cap is 0.
  * @param cap Capacity of @p out.
  * @param out_len Receives the decoded length. Not NULL.
- * @param label Label bytes. NULL only when @p label_cap is 0.
- * @param label_cap Capacity of @p label.
+ * @param label Receives the label, NUL-terminated. NULL only when
+ *   @p label_cap is 0.
+ * @param label_cap Capacity of @p label, counting the NUL.
  * @return ::GCERT_OK, ::GCERT_ERR_CORRUPT, ::GCERT_ERR_LIMIT, or
  *   ::GCERT_ERR_INVALID.
  */

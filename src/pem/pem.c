@@ -193,7 +193,7 @@ static GCERT_Result decode_from(const void * text, size_t text_len, size_t start
   label_len = 0;
   while ((size_t)(begin + label_len - p) + 5u <= text_len &&
       !(begin[label_len] == '-' && begin[label_len + 1u] == '-' )) {
-    if (!label_char(begin[label_len]) || label_len >= 64u) {
+    if (!label_char(begin[label_len]) || label_len >= GCERT_PEM_LABEL_MAX) {
       return GCERT_ERR_CORRUPT;
     }
     label_len++;
@@ -241,21 +241,25 @@ static GCERT_Result decode_from(const void * text, size_t text_len, size_t start
   if (end_banner == NULL) {
     return GCERT_ERR_CORRUPT;
   }
-  if (label_cap != 0) {
-    if (label_len > label_cap) {
-      return GCERT_ERR_LIMIT;
-    }
-    for (i = 0; i < label_len; i++) {
-      label[i] = (char)begin[i];
-    }
+  if (label_cap != 0 && label_len >= label_cap) {
+    return GCERT_ERR_LIMIT;  /* the label and its NUL do not fit */
   }
   {
     GCERT_Result result = b64_decode(p + body, (size_t)(end_banner - (p + body)),
         (unsigned char *)out, cap, out_len);
-    if (result == GCERT_OK && end_pos != NULL) {
+    if (result != GCERT_OK) {
+      return result;
+    }
+    if (label_cap != 0) {
+      for (i = 0; i < label_len; i++) {
+        label[i] = (char)begin[i];
+      }
+      label[label_len] = '\0';
+    }
+    if (end_pos != NULL) {
       *end_pos = (size_t)(end_banner - p) + sizeof end_mark - 1u + label_len + 5u;
     }
-    return result;
+    return GCERT_OK;
   }
 }
 

@@ -201,13 +201,12 @@ GCERT_Result gcert_trust_add_pem(GCERT_TrustStore * s, const void * pem, size_t 
     return GCERT_ERR_OOM;
   }
   for (;;) {
-    char label[65];
+    char label[GCERT_PEM_LABEL_MAX + 1u];
     size_t label_len;
     size_t der_len = 0;
 
-    memset(label, 0, sizeof label);
     result = gcert_pem_next(pem, len, &pos, scratch, GCERT_X509_DER_MAX, &der_len,
-        label, sizeof label - 1u);
+        label, sizeof label);
     if (result == GCERT_ERR_FORMAT) {
       result = GCERT_OK;
       break;
@@ -219,7 +218,7 @@ GCERT_Result gcert_trust_add_pem(GCERT_TrustStore * s, const void * pem, size_t 
       result = GCERT_OK;
       continue;
     }
-    label_len = strlen(label);  /* the label has no NUL in it, and the buffer was zeroed */
+    label_len = strlen(label);  /* the decoder NUL-terminates it */
     if (!is_certificate_label(label, label_len)) {
       continue;
     }

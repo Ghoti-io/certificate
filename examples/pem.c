@@ -39,7 +39,7 @@
 int main(void) {
   unsigned char * text;
   unsigned char * der;
-  char label[64];
+  char label[GCERT_PEM_LABEL_MAX + 1u];
   size_t n;
   size_t out_len;
   size_t cap;
@@ -58,8 +58,7 @@ int main(void) {
     free(der);
     return 1;
   }
-  memset(label, 0, sizeof label);
-  if (gcert_pem_decode(text, n, der, cap, &out_len, label, sizeof label - 1u) !=
+  if (gcert_pem_decode(text, n, der, cap, &out_len, label, sizeof label) !=
       GCERT_OK) {
     free(text);
     free(der);

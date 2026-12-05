@@ -56,7 +56,7 @@ GCERT_Result gcert_selftest(void) {
     static const unsigned char der[] = {0x30, 0x03, 0x02, 0x01, 0x01};
     unsigned char armour[128];
     unsigned char back[16];
-    char label[16];
+    char label[GCERT_PEM_LABEL_MAX + 1u];
     size_t armour_len = 0;
     size_t back_len = 0;
 
