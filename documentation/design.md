@@ -200,13 +200,30 @@ Open:
    primitives and none of the code that moved. A harness that decrypts a PBES2
    fixture with poisoned plaintext, and a planted leak that it must see, is the
    missing half.
-4. **Name comparison under RFC 5280 section 7.1.** Names are compared byte
-   for byte (section 2, "How names are compared"). For a permitted
-   directoryName subtree, and for chaining, that refuses what it should
-   accept. For an *excluded* directoryName subtree it accepts what it should
-   refuse: a constrained CA that re-encodes or re-cases one attribute of an
-   excluded name (a PrintableString as a UTF8String, `Evil` as `EVIL`) is not
-   caught by the exclusion. The fix is the RFC 4518 comparison, or a
-   canonical form at least as strict as OpenSSL's, for the attributes in
-   PrintableString and UTF8String; RFC 4518 needs Unicode normalization and
-   case folding, which this library does not have today.
+4. **directoryName name constraints.** They are applied to the subject
+   only, and wrongly. Found while settling how names are compared (section 2),
+   and not fixed yet; each refuses or accepts against RFC 5280 section 4.2.1.10
+   as said:
+   - **The wrong end of the name.** A subtree's RDNs are compared with the
+     *last* RDNs of the subject, where RFC 5280 means the first. An excluded
+     `C=US, O=Evil` therefore does not exclude `C=US, O=Evil, CN=x`, and does
+     exclude `CN=x, C=US, O=Evil`; a permitted subtree refuses and accepts the
+     same two the other way round. Measured against OpenSSL 3.5's `verify`,
+     which refuses the first and accepts the second. This is the one that
+     accepts what it should refuse in ordinary use.
+   - **Several permitted subtrees** are all required, where a name within any
+     one of them is permitted.
+   - **directoryName entries in subjectAltName** are not checked against
+     either list.
+   - **An empty subject** is refused by a permitted subtree, where the
+     constraint does not apply to it; and a self-issued intermediate is
+     constrained, where section 6.1.3 (b) exempts it. Both refuse.
+   - **Byte equality** (section 2): an attribute re-encoded (a
+     PrintableString as a UTF8String) or re-cased (`Evil` as `EVIL`) escapes
+     an exclusion. The fix is the RFC 4518 comparison, or a canonical form at
+     least as strict as OpenSSL's, for PrintableString and UTF8String
+     attributes; RFC 4518 needs Unicode normalization and case folding, which
+     this library does not have today.
+
+   Nothing tests a directoryName constraint, and the OpenSSL differential's
+   population has none, which is how all of this stood.
