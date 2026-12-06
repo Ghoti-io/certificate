@@ -49,8 +49,9 @@ static void eku_walk(const uint8_t * rest, size_t n) {
   std::memset(&cert, 0, sizeof cert);
   cert.eku_value = value.data();
   cert.eku_value_len = value.size();
+  cert.eku_set = 1;
 
-  std::vector<size_t> first;
+  std::vector<std::pair<const unsigned char *, size_t>> first;
   GCERT_Result last = GCERT_OK;
   size_t cursor = 0;
   for (size_t steps = 0;; steps++) {
@@ -67,7 +68,7 @@ static void eku_walk(const uint8_t * rest, size_t n) {
       __builtin_trap();
     }
     inside(value.data(), value.size(), v, len);
-    first.push_back(len);
+    first.push_back({v, len});
   }
   if (last != GCERT_ERR_FORMAT && last != GCERT_ERR_CORRUPT) {
     __builtin_trap();
@@ -86,7 +87,7 @@ static void eku_walk(const uint8_t * rest, size_t n) {
       }
       break;
     }
-    if (i >= first.size() || first[i] != len) {
+    if (i >= first.size() || first[i].first != v || first[i].second != len) {
       __builtin_trap();
     }
   }

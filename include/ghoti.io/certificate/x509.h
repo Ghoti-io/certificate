@@ -287,7 +287,9 @@ GCERT_API GCERT_Result gcert_x509_purpose(const GCERT_X509 * cert,
  * @brief Step through the purposes extendedKeyUsage names, as OIDs.
  *
  * Start with @p *cursor of 0 and call again with the same variable until the
- * result is ::GCERT_ERR_FORMAT, which here means there are no more. Every
+ * result is ::GCERT_ERR_FORMAT, which here means there are no more. The
+ * cursor is the walk's position in the extension, not a count of purposes:
+ * pass back what the last call left there, and do not make one up. Every
  * purpose is reported as it is encoded: in order, duplicates included, and
  * the ones that have a `GCERT_X509_EKU_*` bit (anyExtendedKeyUsage among
  * them) as well as the ones that do not. Nothing is expanded:
@@ -300,10 +302,17 @@ GCERT_API GCERT_Result gcert_x509_purpose(const GCERT_X509 * cert,
  * that have a bit. Whether a certificate matches a TLS 1.3 `oid_filters`
  * entry (RFC 8446 4.2.5), which this exists for, is the caller's policy.
  *
- * The extension is checked whole on every call. A malformed one is
- * ::GCERT_ERR_CORRUPT on the first call and yields no purposes, never the
- * ones before the defect. ::gcert_x509_parse already refuses such a
- * certificate; this matters for a view the caller filled in itself.
+ * The call that starts a walk checks the extension whole. A malformed one
+ * is ::GCERT_ERR_CORRUPT there and yields no purposes, never the ones before
+ * the defect; later calls read one purpose each, so a whole walk is linear
+ * in the extension's size. ::gcert_x509_parse already refuses a malformed
+ * extension; the check matters for a view the caller filled in itself, which
+ * must not change during a walk. A view whose @p eku_set and @p eku_value
+ * disagree (one says there is an extension and the other does not) is
+ * ::GCERT_ERR_CORRUPT.
+ *
+ * On any result but ::GCERT_OK, @p *cursor, @p *oid and @p *len are left as
+ * they were.
  *
  * @param oid Receives the OID's content octets, without the tag and length,
  *   as ::GCERT_SAN_REGISTERED_ID gives them (id-kp-clientAuth is
@@ -311,7 +320,7 @@ GCERT_API GCERT_Result gcert_x509_purpose(const GCERT_X509 * cert,
  * @param len Receives its length, at least 1.
  * @return ::GCERT_OK; ::GCERT_ERR_FORMAT at the end, and at once when there
  *   is no extendedKeyUsage; ::GCERT_ERR_CORRUPT when the extension is
- *   malformed; or ::GCERT_ERR_INVALID.
+ *   malformed or the cursor is not a position in it; or ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_x509_eku_next(const GCERT_X509 * cert,
     size_t * cursor, const unsigned char ** oid, size_t * len);

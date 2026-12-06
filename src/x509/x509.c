@@ -1406,37 +1406,54 @@ GCERT_Result gcert_x509_purpose(const GCERT_X509 * cert, unsigned purpose) {
 
 GCERT_Result gcert_x509_eku_next(const GCERT_X509 * cert, size_t * cursor,
     const unsigned char ** oid, size_t * len) {
+  const unsigned char * body;
   const unsigned char * p;
   size_t left;
-  size_t seen = 0;
+  GCERT_Der v;
   GCERT_Result result;
 
   if (cert == NULL || cursor == NULL || oid == NULL || len == NULL) {
     return GCERT_ERR_INVALID;
   }
+  if ((cert->eku_value == NULL) != (cert->eku_set == 0)) {
+    return GCERT_ERR_CORRUPT;  /* a view that disagrees with itself */
+  }
   if (cert->eku_value == NULL) {
     return GCERT_ERR_FORMAT;
   }
-  /* Checked whole on every call, not as far as the cursor: a malformed
-   * extension yields no purposes, never the ones before the defect. A
-   * caller matching a filter against a prefix would match what the
-   * certificate does not say. */
-  result = eku_body(cert->eku_value, cert->eku_value_len, &p, &left);
-  if (result != GCERT_OK) {
-    return result;
-  }
-  while (left != 0) {
-    GCERT_Der v;
-    result = gcert_der_next(&p, &left, &v);
+  if (*cursor == 0) {
+    /* A walk starts by checking the extension whole, not as far as the
+     * first purpose: a malformed extension yields no purposes, never the
+     * ones before the defect. A caller matching a filter against a prefix
+     * would match what the certificate does not say. */
+    result = eku_body(cert->eku_value, cert->eku_value_len, &body, &left);
     if (result != GCERT_OK) {
+      return result;
+    }
+  } else {
+    /* Later calls read one purpose from where the last left off, so a whole
+     * walk is linear in the extension's size. Checking it whole on every
+     * call made a walk quadratic: 21,510 three-byte purposes, which a
+     * certificate under GCERT_X509_DER_MAX can carry, took 7.8 seconds. */
+    GCERT_Der seq;
+    result = whole(cert->eku_value, cert->eku_value_len, &seq);
+    if (result != GCERT_OK || !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16) ||
+        *cursor > seq.value_len) {
       return GCERT_ERR_CORRUPT;
     }
-    if (seen++ == *cursor) {
-      *oid = v.value;
-      *len = v.value_len;
-      (*cursor)++;
-      return GCERT_OK;
-    }
+    body = seq.value;
+    left = seq.value_len - *cursor;
   }
-  return GCERT_ERR_FORMAT;
+  p = body + *cursor;
+  if (left == 0) {
+    return GCERT_ERR_FORMAT;
+  }
+  result = gcert_der_next(&p, &left, &v);
+  if (result != GCERT_OK || gcert_der_oid_ok(&v) != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *oid = v.value;
+  *len = v.value_len;
+  *cursor = (size_t)(p - body);
+  return GCERT_OK;
 }

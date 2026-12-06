@@ -11,6 +11,7 @@
 
 #include "pki.h"
 
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -338,17 +339,86 @@ TEST(EkuOids, EveryPurposeLiterallyInEncodedOrder) {
   EXPECT_EQ(e[1], kKpEfs);
   EXPECT_EQ(e[2], kKpServer);
   EXPECT_EQ(e[3], kKpServer);
-  /* Past the end stays at the end, and the cursor does not move. */
-  size_t cursor = 4;
+  /* Past the end stays at the end, and nothing the caller holds moves. */
+  size_t cursor = 0;
   const unsigned char * v = nullptr;
   size_t n = 0;
+  while (gcert_x509_eku_next(&c, &cursor, &v, &n) == GCERT_OK) {
+  }
+  size_t end = cursor;
+  const unsigned char * held = v;
+  size_t held_n = n;
   EXPECT_EQ(gcert_x509_eku_next(&c, &cursor, &v, &n), GCERT_ERR_FORMAT);
-  EXPECT_EQ(cursor, 4u);
-  /* A cursor can start in the middle. */
+  EXPECT_EQ(cursor, end);
+  EXPECT_EQ(v, held);
+  EXPECT_EQ(n, held_n);
+  EXPECT_EQ(Bytes(v, v + n), kKpServer);
+}
+
+TEST(EkuOids, ACursorThatIsNotAPositionIsRefused) {
+  Bytes value = pki::tlv(0x30, cat({pki::tlv(0x06, kKpClient), pki::tlv(0x06, kKpServer)}));
+  GCERT_X509 c = eku_view(value);
+  /* Past the end of the extension. */
+  size_t cursor = value.size();
+  const unsigned char * v = nullptr;
+  size_t n = 0;
+  EXPECT_EQ(gcert_x509_eku_next(&c, &cursor, &v, &n), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(cursor, value.size());
+  EXPECT_EQ(v, nullptr);
+  /* Inside a purpose: what is read there is not an OID. */
   cursor = 1;
-  ASSERT_EQ(gcert_x509_eku_next(&c, &cursor, &v, &n), GCERT_OK);
-  EXPECT_EQ(Bytes(v, v + n), kKpEfs);
-  EXPECT_EQ(cursor, 2u);
+  EXPECT_EQ(gcert_x509_eku_next(&c, &cursor, &v, &n), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(cursor, 1u);
+}
+
+TEST(EkuOids, AViewThatDisagreesWithItselfIsCorrupt) {
+  Bytes value = pki::tlv(0x30, pki::tlv(0x06, kKpClient));
+  size_t cursor = 0;
+  const unsigned char * v = nullptr;
+  size_t n = 0;
+  /* eku_set says there is an extension and there is no value: an empty walk
+   * would read as "permits nothing" beside eku_set. */
+  GCERT_X509 c = eku_view(value);
+  c.eku_value = nullptr;
+  c.eku_value_len = 0;
+  EXPECT_EQ(gcert_x509_eku_next(&c, &cursor, &v, &n), GCERT_ERR_CORRUPT);
+  /* And a value where eku_set says there is none. */
+  c = eku_view(value);
+  c.eku_set = 0;
+  EXPECT_EQ(gcert_x509_eku_next(&c, &cursor, &v, &n), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(cursor, 0u);
+}
+
+TEST(EkuOids, AWholeWalkIsLinear) {
+  /* The largest walk a certificate under GCERT_X509_DER_MAX can ask for:
+   * three-byte purposes filling the space. Checking the extension whole on
+   * every call made this quadratic, 7.8 seconds at -O2 on an x86-64 host;
+   * linear, it is milliseconds. The budget is far from both, so a
+   * slow machine or a sanitizer build does not trip it and the quadratic
+   * walk does. */
+  const size_t k = (GCERT_X509_DER_MAX - 1004u) / 3u;
+  Bytes body;
+  body.reserve(k * 3);
+  for (size_t i = 0; i < k; i++) {
+    body.push_back(0x06);
+    body.push_back(0x01);
+    body.push_back(static_cast<unsigned char>(i % 127 + 1));
+  }
+  Bytes value = pki::tlv(0x30, body);
+  GCERT_X509 c = eku_view(value);
+  size_t cursor = 0;
+  size_t count = 0;
+  const unsigned char * v = nullptr;
+  size_t n = 0;
+  auto start = std::chrono::steady_clock::now();
+  GCERT_Result r;
+  while ((r = gcert_x509_eku_next(&c, &cursor, &v, &n)) == GCERT_OK) {
+    count++;
+  }
+  double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  EXPECT_EQ(r, GCERT_ERR_FORMAT);
+  EXPECT_EQ(count, k);
+  EXPECT_LT(seconds, 2.0);
 }
 
 TEST(EkuOids, NoExtensionMeansNoEntriesAndEveryPurpose) {
