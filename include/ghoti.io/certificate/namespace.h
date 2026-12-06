@@ -108,6 +108,7 @@
 #define gcert_trust_new GHOTIIO_CERTIFICATE(gcert_trust_new)
 #define gcert_version_number GHOTIIO_CERTIFICATE(gcert_version_number)
 #define gcert_version_string GHOTIIO_CERTIFICATE(gcert_version_string)
+#define gcert_x509_eku_next GHOTIIO_CERTIFICATE(gcert_x509_eku_next)
 #define gcert_x509_hostname GHOTIIO_CERTIFICATE(gcert_x509_hostname)
 #define gcert_x509_issue GHOTIIO_CERTIFICATE(gcert_x509_issue)
 #define gcert_x509_name_attr GHOTIIO_CERTIFICATE(gcert_x509_name_attr)

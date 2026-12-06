@@ -140,6 +140,9 @@ extern "C" {
  * extendedKeyUsage, @p eku_unknown is 1 when it named a purpose this
  * parser does not have a bit for, and @p eku_critical is 1 when the
  * extension was marked critical. All three are 0 when @p eku_set is 0.
+ * @p eku_value is the extension's value, so that ::gcert_x509_eku_next can
+ * report the purposes that have no bit; it is NULL exactly when @p eku_set
+ * is 0.
  * ::gcert_x509_purpose is what reads them; the extension used to be
  * syntax-checked and discarded, which meant a critical
  * extendedKeyUsage was accepted and then ignored.
@@ -180,6 +183,8 @@ typedef struct GCERT_X509 {
   int eku_critical;               ///< 1 when that extension was marked critical.
   int eku_unknown;                ///< 1 when it named a purpose with no bit here.
   unsigned eku;                   ///< The `GCERT_X509_EKU_*` bits it names.
+  const unsigned char * eku_value; ///< The extendedKeyUsage extension value, the whole SEQUENCE, or NULL; read it with ::gcert_x509_eku_next.
+  size_t eku_value_len;           ///< Length of @p eku_value.
   const unsigned char * ski;      ///< subjectKeyIdentifier's key identifier, or NULL.
   size_t ski_len;                 ///< Length of @p ski.
   const unsigned char * aki;      ///< authorityKeyIdentifier's keyIdentifier, or NULL.
@@ -277,6 +282,39 @@ GCERT_API GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
  */
 GCERT_API GCERT_Result gcert_x509_purpose(const GCERT_X509 * cert,
     unsigned purpose);
+
+/**
+ * @brief Step through the purposes extendedKeyUsage names, as OIDs.
+ *
+ * Start with @p *cursor of 0 and call again with the same variable until the
+ * result is ::GCERT_ERR_FORMAT, which here means there are no more. Every
+ * purpose is reported as it is encoded: in order, duplicates included, and
+ * the ones that have a `GCERT_X509_EKU_*` bit (anyExtendedKeyUsage among
+ * them) as well as the ones that do not. Nothing is expanded:
+ * anyExtendedKeyUsage is reported as itself, not as every purpose.
+ *
+ * This reports and does not decide. A certificate with no extendedKeyUsage
+ * has no entries here and permits every purpose (RFC 5280 4.2.1.12), so an
+ * empty walk is not "permits nothing": tell the two apart with
+ * GCERT_X509::eku_set. ::gcert_x509_purpose is the verdict for the purposes
+ * that have a bit. Whether a certificate matches a TLS 1.3 `oid_filters`
+ * entry (RFC 8446 4.2.5), which this exists for, is the caller's policy.
+ *
+ * The extension is checked whole on every call. A malformed one is
+ * ::GCERT_ERR_CORRUPT on the first call and yields no purposes, never the
+ * ones before the defect. ::gcert_x509_parse already refuses such a
+ * certificate; this matters for a view the caller filled in itself.
+ *
+ * @param oid Receives the OID's content octets, without the tag and length,
+ *   as ::GCERT_SAN_REGISTERED_ID gives them (id-kp-clientAuth is
+ *   `2B 06 01 05 05 07 03 02`). It points into the certificate's DER.
+ * @param len Receives its length, at least 1.
+ * @return ::GCERT_OK; ::GCERT_ERR_FORMAT at the end, and at once when there
+ *   is no extendedKeyUsage; ::GCERT_ERR_CORRUPT when the extension is
+ *   malformed; or ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_x509_eku_next(const GCERT_X509 * cert,
+    size_t * cursor, const unsigned char ** oid, size_t * len);
 
 /**
  * @brief Match a DNS name against the certificate, with the common-name fallback.

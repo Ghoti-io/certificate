@@ -235,31 +235,61 @@ static GCERT_Result parse_sig_alg(const GCERT_Der * alg, GCERT_X509 * out) {
   return x509_sig_alg(alg, &out->sig_key, &out->sig_hash);
 }
 
-/* The purposes, not just the syntax. An OID with no bit of its own sets
- * eku_unknown, so gcert_x509_purpose can refuse a certificate whose only
- * stated purposes are ones this parser cannot evaluate. */
-static GCERT_Result parse_eku(const unsigned char * p, size_t n, int critical,
-    GCERT_X509 * out) {
+/* The one test of an extendedKeyUsage value's shape, shared by the parser
+ * and by gcert_x509_eku_next so the two cannot disagree about what is
+ * well formed: a whole SEQUENCE, SIZE (1..MAX) as RFC 5280 4.2.1.12
+ * writes it, of OIDs that are well formed themselves. On success *body
+ * and *body_len are the SEQUENCE's content, every element of which is an
+ * OID the caller can step over with gcert_der_next without a failure. */
+static GCERT_Result eku_body(const unsigned char * p, size_t n,
+    const unsigned char ** body, size_t * body_len) {
   GCERT_Der seq;
   GCERT_Result result;
   const unsigned char * cursor;
   size_t left;
 
   result = whole(p, n, &seq);
-  if (result != GCERT_OK || !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16)) {
+  if (result != GCERT_OK || !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16) ||
+      seq.value_len == 0) {
     return GCERT_ERR_CORRUPT;
   }
   cursor = seq.value;
   left = seq.value_len;
-  if (left == 0) {
-    return GCERT_ERR_CORRUPT;
-  }
-  out->eku_set = 1;
-  out->eku_critical = critical;
   while (left != 0) {
     GCERT_Der oid;
     result = gcert_der_next(&cursor, &left, &oid);
     if (result != GCERT_OK || gcert_der_oid_ok(&oid) != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
+  }
+  *body = seq.value;
+  *body_len = seq.value_len;
+  return GCERT_OK;
+}
+
+/* The purposes, not just the syntax. An OID with no bit of its own sets
+ * eku_unknown, so gcert_x509_purpose can refuse a certificate whose only
+ * stated purposes are ones this parser cannot evaluate. The value itself is
+ * kept too, for gcert_x509_eku_next: a TLS client matching a server's
+ * oid_filters has to see the purposes that have no bit. */
+static GCERT_Result parse_eku(const unsigned char * p, size_t n, int critical,
+    GCERT_X509 * out) {
+  GCERT_Result result;
+  const unsigned char * cursor;
+  size_t left;
+
+  result = eku_body(p, n, &cursor, &left);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  out->eku_set = 1;
+  out->eku_critical = critical;
+  out->eku_value = p;
+  out->eku_value_len = n;
+  while (left != 0) {
+    GCERT_Der oid;
+    result = gcert_der_next(&cursor, &left, &oid);
+    if (result != GCERT_OK) {
       return GCERT_ERR_CORRUPT;
     }
     if (gcert_der_oid_is(&oid, OID_KP_ANY, sizeof OID_KP_ANY)) {
@@ -1372,4 +1402,41 @@ GCERT_Result gcert_x509_purpose(const GCERT_X509 * cert, unsigned purpose) {
     return GCERT_OK;
   }
   return GCERT_ERR_MISMATCH;
+}
+
+GCERT_Result gcert_x509_eku_next(const GCERT_X509 * cert, size_t * cursor,
+    const unsigned char ** oid, size_t * len) {
+  const unsigned char * p;
+  size_t left;
+  size_t seen = 0;
+  GCERT_Result result;
+
+  if (cert == NULL || cursor == NULL || oid == NULL || len == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  if (cert->eku_value == NULL) {
+    return GCERT_ERR_FORMAT;
+  }
+  /* Checked whole on every call, not as far as the cursor: a malformed
+   * extension yields no purposes, never the ones before the defect. A
+   * caller matching a filter against a prefix would match what the
+   * certificate does not say. */
+  result = eku_body(cert->eku_value, cert->eku_value_len, &p, &left);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  while (left != 0) {
+    GCERT_Der v;
+    result = gcert_der_next(&p, &left, &v);
+    if (result != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
+    if (seen++ == *cursor) {
+      *oid = v.value;
+      *len = v.value_len;
+      (*cursor)++;
+      return GCERT_OK;
+    }
+  }
+  return GCERT_ERR_FORMAT;
 }

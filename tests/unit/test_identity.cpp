@@ -3,6 +3,8 @@
  *
  * Reading identities out of a certificate (identity.h): every entry of a
  * subjectAltName in order, and the attributes of a name by kind and index.
+ * Also the purposes extendedKeyUsage names, as OIDs (gcert_x509_eku_next in
+ * x509.h), which is what a TLS client matches a server's oid_filters with.
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -10,6 +12,8 @@
 #include "pki.h"
 
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -72,6 +76,53 @@ std::vector<Entry> sans(const GCERT_X509 & c, GCERT_Result * last = nullptr) {
     }
     out.push_back({choice, std::string(reinterpret_cast<const char *>(v), n)});
   }
+}
+
+
+Bytes fixture(const char * name) {
+  std::ifstream in(gsectest::data_dir() + "/certs/" + name, std::ios::binary);
+  EXPECT_TRUE(in.good()) << name;
+  return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+/* Every purpose's OID content, in the order the walk gives them. */
+std::vector<Bytes> ekus(const GCERT_X509 & c, GCERT_Result * last = nullptr) {
+  std::vector<Bytes> out;
+  size_t cursor = 0;
+  for (;;) {
+    const unsigned char * v = nullptr;
+    size_t n = 0;
+    GCERT_Result r = gcert_x509_eku_next(&c, &cursor, &v, &n);
+    if (r != GCERT_OK) {
+      if (last != nullptr) {
+        *last = r;
+      }
+      return out;
+    }
+    out.emplace_back(v, v + n);
+    if (out.size() > 64) {
+      ADD_FAILURE() << "the walk did not end";
+      return out;
+    }
+  }
+}
+
+const Bytes kKpServer = {0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01};
+const Bytes kKpClient = {0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02};
+const Bytes kKpAny = {0x55, 0x1d, 0x25, 0x00};
+/* 1.3.6.1.4.1.311.10.3.4, Microsoft's EFS purpose: the one make-fixtures.sh
+ * puts in eku-unknown.der, and a purpose with no GCERT_X509_EKU_* bit. */
+const Bytes kKpEfs = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0a, 0x03, 0x04};
+
+/* A view with only the extendedKeyUsage value filled in, the way a caller
+ * that built one itself would hold it. */
+GCERT_X509 eku_view(const Bytes & value) {
+  GCERT_X509 c;
+  std::memset(&c, 0, sizeof c);
+  c.eku_value = value.data();
+  c.eku_value_len = value.size();
+  c.eku_set = 1;
+  return c;
 }
 
 } /* namespace */
@@ -238,6 +289,141 @@ TEST(Identity, AMalformedSanIsAnErrorNotAShorterList) {
   size_t n;
   EXPECT_EQ(gcert_x509_san_next(nullptr, &cursor, &choice, &v, &n), GCERT_ERR_INVALID);
   EXPECT_EQ(gcert_x509_san_next(&c, nullptr, &choice, &v, &n), GCERT_ERR_INVALID);
+}
+
+/* --- extendedKeyUsage purposes as OIDs ---------------------------------- */
+
+TEST(EkuOids, KnownPurposesFromAnOpenSslCertificate) {
+  /* make-fixtures.sh: extendedKeyUsage=critical,serverAuth,clientAuth. */
+  Bytes der = fixture("eku-both.der");
+  GCERT_X509 c;
+  ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &c), GCERT_OK);
+  ASSERT_NE(c.eku_value, nullptr);
+  GCERT_Result last = GCERT_OK;
+  std::vector<Bytes> e = ekus(c, &last);
+  EXPECT_EQ(last, GCERT_ERR_FORMAT);
+  ASSERT_EQ(e.size(), 2u);
+  EXPECT_EQ(e[0], kKpServer);
+  EXPECT_EQ(e[1], kKpClient);
+  /* The value points into the certificate, at the extension's SEQUENCE. */
+  EXPECT_GE(c.eku_value, der.data());
+  EXPECT_LE(c.eku_value + c.eku_value_len, der.data() + der.size());
+  EXPECT_EQ(c.eku_value[0], 0x30);
+}
+
+TEST(EkuOids, APurposeWithNoBitIsReported) {
+  /* The case this exists for: eku_unknown said only that one was there. */
+  Bytes der = fixture("eku-unknown.der");
+  GCERT_X509 c;
+  ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &c), GCERT_OK);
+  ASSERT_EQ(c.eku_unknown, 1);
+  GCERT_Result last = GCERT_OK;
+  std::vector<Bytes> e = ekus(c, &last);
+  EXPECT_EQ(last, GCERT_ERR_FORMAT);
+  ASSERT_EQ(e.size(), 1u);
+  EXPECT_EQ(e[0], kKpEfs);
+}
+
+TEST(EkuOids, EveryPurposeLiterallyInEncodedOrder) {
+  /* anyExtendedKeyUsage is reported as itself, an unknown purpose between
+   * two known ones keeps its place, and a duplicate is reported twice. */
+  Bytes value = pki::tlv(0x30, cat({pki::tlv(0x06, kKpAny), pki::tlv(0x06, kKpEfs),
+      pki::tlv(0x06, kKpServer), pki::tlv(0x06, kKpServer)}));
+  GCERT_X509 c = eku_view(value);
+  GCERT_Result last = GCERT_OK;
+  std::vector<Bytes> e = ekus(c, &last);
+  EXPECT_EQ(last, GCERT_ERR_FORMAT);
+  ASSERT_EQ(e.size(), 4u);
+  EXPECT_EQ(e[0], kKpAny);
+  EXPECT_EQ(e[1], kKpEfs);
+  EXPECT_EQ(e[2], kKpServer);
+  EXPECT_EQ(e[3], kKpServer);
+  /* Past the end stays at the end, and the cursor does not move. */
+  size_t cursor = 4;
+  const unsigned char * v = nullptr;
+  size_t n = 0;
+  EXPECT_EQ(gcert_x509_eku_next(&c, &cursor, &v, &n), GCERT_ERR_FORMAT);
+  EXPECT_EQ(cursor, 4u);
+  /* A cursor can start in the middle. */
+  cursor = 1;
+  ASSERT_EQ(gcert_x509_eku_next(&c, &cursor, &v, &n), GCERT_OK);
+  EXPECT_EQ(Bytes(v, v + n), kKpEfs);
+  EXPECT_EQ(cursor, 2u);
+}
+
+TEST(EkuOids, NoExtensionMeansNoEntriesAndEveryPurpose) {
+  Bytes der = fixture("p256-leaf.der");
+  GCERT_X509 c;
+  ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &c), GCERT_OK);
+  EXPECT_EQ(c.eku_set, 0);
+  EXPECT_EQ(c.eku_value, nullptr);
+  EXPECT_EQ(c.eku_value_len, 0u);
+  GCERT_Result last = GCERT_OK;
+  EXPECT_TRUE(ekus(c, &last).empty());
+  EXPECT_EQ(last, GCERT_ERR_FORMAT);
+  /* An empty walk is not "permits nothing", which the header says. */
+  EXPECT_EQ(gcert_x509_purpose(&c, GCERT_X509_EKU_CLIENT_AUTH), GCERT_OK);
+}
+
+TEST(EkuOids, AMalformedValueYieldsNoPurposesAtAll) {
+  Bytes good = pki::tlv(0x06, kKpClient);
+  struct Case {
+    const char * what;
+    Bytes value;
+  };
+  Bytes trailing = pki::tlv(0x30, good);
+  trailing.push_back(0x00);
+  const Case cases[] = {
+    /* SIZE (1..MAX): the parser refuses an empty list, and so does this. */
+    {"empty sequence", Bytes{0x30, 0x00}},
+    /* A good purpose first, so a walk that checked only as far as the
+     * cursor would hand it back before finding the defect. */
+    {"non-OID after a good one", pki::tlv(0x30, cat({good, Bytes{0x04, 0x01, 0x00}}))},
+    {"trailing byte", trailing},
+    {"SET, not SEQUENCE", pki::tlv(0x31, good)},
+    {"OID with a 0x80 leading octet", pki::tlv(0x30, cat({good, Bytes{0x06, 0x02, 0x80, 0x01}}))},
+    {"OID ending mid-arc", pki::tlv(0x30, cat({good, Bytes{0x06, 0x02, 0x2b, 0x86}}))},
+    {"empty OID", pki::tlv(0x30, cat({good, Bytes{0x06, 0x00}}))},
+    {"truncated", Bytes{0x30, 0x0a, 0x06, 0x08, 0x2b}},
+  };
+  for (const Case & k : cases) {
+    GCERT_X509 c = eku_view(k.value);
+    GCERT_Result last = GCERT_OK;
+    std::vector<Bytes> e = ekus(c, &last);
+    EXPECT_EQ(last, GCERT_ERR_CORRUPT) << k.what;
+    EXPECT_TRUE(e.empty()) << k.what;
+  }
+}
+
+TEST(EkuOids, AMalformedExtensionFailsTheParseWithTheSameVerdict) {
+  /* The parser and the walk share one validator, so a value the walk calls
+   * corrupt is one the parser refused. Splice a bad EKU value into a real
+   * certificate's place and check the parser says CORRUPT too. */
+  Bytes der = fixture("eku-both.der");
+  GCERT_X509 c;
+  ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &c), GCERT_OK);
+  ASSERT_NE(c.eku_value, nullptr);
+  size_t at = static_cast<size_t>(c.eku_value - der.data());
+  /* SEQUENCE { OID serverAuth, OID clientAuth } becomes SEQUENCE { OID,
+   * OCTET STRING } of the same length: the second element's tag changes. */
+  ASSERT_EQ(c.eku_value_len, 2u + 10u + 10u);
+  Bytes bad = der;
+  ASSERT_EQ(bad[at + 12], 0x06);
+  bad[at + 12] = 0x04;
+  EXPECT_EQ(gcert_x509_parse(bad.data(), bad.size(), &c), GCERT_ERR_CORRUPT);
+}
+
+TEST(EkuOids, Arguments) {
+  Bytes value = pki::tlv(0x30, pki::tlv(0x06, kKpClient));
+  GCERT_X509 c = eku_view(value);
+  size_t cursor = 0;
+  const unsigned char * v;
+  size_t n;
+  EXPECT_EQ(gcert_x509_eku_next(nullptr, &cursor, &v, &n), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_x509_eku_next(&c, nullptr, &v, &n), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_x509_eku_next(&c, &cursor, nullptr, &n), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_x509_eku_next(&c, &cursor, &v, nullptr), GCERT_ERR_INVALID);
+  EXPECT_EQ(cursor, 0u);
 }
 
 int main(int argc, char ** argv) {

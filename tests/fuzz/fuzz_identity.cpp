@@ -4,9 +4,12 @@
  * libFuzzer harness for identity.h.
  *
  * The first byte picks what the rest is: a subjectAltName's content (wrapped
- * here), or a Name read for each attribute kind and index. Every value a call
- * returns has to lie inside the bytes it was given, the walk has to end, and
- * the entries it reports have to be the same on a second walk.
+ * here) when it is odd, an extendedKeyUsage's content (wrapped the same way)
+ * when it is exactly 2, and otherwise a Name read for each attribute kind and
+ * index. Every value a call returns has to lie inside the bytes it was given,
+ * the walk has to end, and the entries it reports have to be the same on a
+ * second walk. An extendedKeyUsage walk that ends in an error has to end
+ * there at once: it never reports the purposes before a defect.
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -17,10 +20,75 @@
 #include <vector>
 
 #include <ghoti.io/certificate/identity.h>
+#include <ghoti.io/certificate/x509.h>
 
 static void inside(const uint8_t * lo, size_t n, const unsigned char * p, size_t len) {
   if (len != 0 && (p < lo || p > lo + n || len > static_cast<size_t>(lo + n - p))) {
     __builtin_trap();
+  }
+}
+
+/* The content wrapped in a SEQUENCE header, as an extension value holds it. */
+static std::vector<unsigned char> wrap(const uint8_t * rest, size_t n) {
+  std::vector<unsigned char> seq;
+  seq.push_back(0x30);
+  if (n < 128) {
+    seq.push_back(static_cast<unsigned char>(n));
+  } else {
+    seq.push_back(0x82);
+    seq.push_back(static_cast<unsigned char>(n >> 8));
+    seq.push_back(static_cast<unsigned char>(n));
+  }
+  seq.insert(seq.end(), rest, rest + n);
+  return seq;
+}
+
+static void eku_walk(const uint8_t * rest, size_t n) {
+  std::vector<unsigned char> value = wrap(rest, n);
+  GCERT_X509 cert;
+  std::memset(&cert, 0, sizeof cert);
+  cert.eku_value = value.data();
+  cert.eku_value_len = value.size();
+
+  std::vector<size_t> first;
+  GCERT_Result last = GCERT_OK;
+  size_t cursor = 0;
+  for (size_t steps = 0;; steps++) {
+    const unsigned char * v = nullptr;
+    size_t len = 0;
+    if (steps > value.size()) {
+      __builtin_trap();
+    }
+    last = gcert_x509_eku_next(&cert, &cursor, &v, &len);
+    if (last != GCERT_OK) {
+      break;
+    }
+    if (len == 0) {
+      __builtin_trap();
+    }
+    inside(value.data(), value.size(), v, len);
+    first.push_back(len);
+  }
+  if (last != GCERT_ERR_FORMAT && last != GCERT_ERR_CORRUPT) {
+    __builtin_trap();
+  }
+  if (last == GCERT_ERR_CORRUPT && !first.empty()) {
+    __builtin_trap();   /* a prefix of a malformed extension was reported */
+  }
+  cursor = 0;
+  for (size_t i = 0;; i++) {
+    const unsigned char * v = nullptr;
+    size_t len = 0;
+    GCERT_Result r = gcert_x509_eku_next(&cert, &cursor, &v, &len);
+    if (r != GCERT_OK) {
+      if (r != last || i != first.size()) {
+        __builtin_trap();
+      }
+      break;
+    }
+    if (i >= first.size() || first[i] != len) {
+      __builtin_trap();
+    }
   }
 }
 
@@ -32,6 +100,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   const uint8_t * rest = data + 1;
   size_t n = size - 1;
 
+  if (data[0] == 2) {
+    eku_walk(rest, n);
+    return 0;
+  }
   if (!san_mode) {
     for (int a = 1; a <= GCERT_ATTR_DOMAIN_COMPONENT; a++) {
       for (size_t i = 0; i < 3; i++) {
@@ -50,16 +122,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     return 0;
   }
 
-  std::vector<unsigned char> san;
-  san.push_back(0x30);
-  if (n < 128) {
-    san.push_back(static_cast<unsigned char>(n));
-  } else {
-    san.push_back(0x82);
-    san.push_back(static_cast<unsigned char>(n >> 8));
-    san.push_back(static_cast<unsigned char>(n));
-  }
-  san.insert(san.end(), rest, rest + n);
+  std::vector<unsigned char> san = wrap(rest, n);
   GCERT_X509 cert;
   std::memset(&cert, 0, sizeof cert);
   cert.san = san.data();
