@@ -236,7 +236,9 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  * An anchor that says it is not a CA is rejected. An intermediate must
  * be a CA and, when keyUsage is present, must have keyCertSign. Both
  * ends of the validity period are inclusive. Name constraints on dNSName
- * and directoryName are applied. Any other name-constraint type is
+ * and directoryName are applied; directoryName constraints are applied to
+ * the subject only, and not as RFC 5280 says: the library's design document
+ * lists how, under what is open. Any other name-constraint type is
  * ::GCERT_ERR_UNSUPPORTED.
  *
  * What it refuses that RFC 5280's algorithm does not require, each
