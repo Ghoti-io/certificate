@@ -57,6 +57,30 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 
 The public umbrella is `certificate.h`.
 
+### How names are compared
+
+Every comparison of two distinguished names here is byte for byte over the
+DER: a certificate's issuer against a candidate's subject in path building
+and in the trust store's issuer search, a CRL's issuer against its
+certificate's issuer, and a directoryName name constraint against a subject,
+RDN by RDN. RFC 5280 section 4.1.2.6 requires a CA to encode its subject in
+the issuer field of everything it issues exactly as it is encoded in its own
+certificate, and in a PKI that does so byte equality and the RFC 4518
+comparison of section 7.1 give the same answer.
+
+TLS's `certificate_authorities` (RFC 8446 4.2.4, RFC 5246 7.4.4) is matched
+the same way, and this library adds no other comparison for it. The list
+exists so a client can pick a chain the server will accept. A server built
+on this library fills it from its anchors' subjects and validates by byte
+equality, so a byte-equal match predicts its verdict exactly, and a looser
+match would prefer chains that server refuses. Against a server that compares
+more loosely, a name that differs only in encoding costs a preference the
+RFCs make a SHOULD, never a wrong verdict.
+
+Byte equality refuses some chains RFC 5280 section 7.1 would accept: a CA
+whose name was re-encoded does not chain. That fails closed. Where it does
+not is item 4 of section 7.
+
 ### TLS 1.2 signature schemes
 
 TLS 1.2 and TLS 1.3 name signature algorithms with the same SignatureScheme
@@ -176,3 +200,13 @@ Open:
    primitives and none of the code that moved. A harness that decrypts a PBES2
    fixture with poisoned plaintext, and a planted leak that it must see, is the
    missing half.
+4. **Name comparison under RFC 5280 section 7.1.** Names are compared byte
+   for byte (section 2, "How names are compared"). For a permitted
+   directoryName subtree, and for chaining, that refuses what it should
+   accept. For an *excluded* directoryName subtree it accepts what it should
+   refuse: a constrained CA that re-encodes or re-cases one attribute of an
+   excluded name (a PrintableString as a UTF8String, `Evil` as `EVIL`) is not
+   caught by the exclusion. The fix is the RFC 4518 comparison, or a
+   canonical form at least as strict as OpenSSL's, for the attributes in
+   PrintableString and UTF8String; RFC 4518 needs Unicode normalization and
+   case folding, which this library does not have today.
