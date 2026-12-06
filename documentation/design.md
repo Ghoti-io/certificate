@@ -129,7 +129,10 @@ The fuzz targets under `tests/fuzz/` are libFuzzer with ASan and UBSan, one for
 each parser and one each for names, identities, the trust store, path building
 and key loading; the last two check properties (a built path is accepted by the
 path check; a loaded key signs with every scheme that fits it, under both the
-TLS 1.3 and the TLS 1.2 reading, and is refused every scheme that does not). The seeds of
+TLS 1.3 and the TLS 1.2 reading, and is refused every scheme that does not;
+each signature verifies, under the reading it was made for, against a
+certificate issued for the key's public half (`gcert_key_public`), and does
+not verify over another message). The seeds of
 the first seven moved with them. `make fuzz-run-<name>` hands that
 directory to libFuzzer as its corpus, so a campaign writes its own units there
 too.
