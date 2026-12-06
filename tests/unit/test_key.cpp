@@ -74,6 +74,119 @@ TEST(Key, LoadsEveryKindAndMatchesItsCertificate) {
   gcert_key_free(nullptr);
 }
 
+namespace {
+
+/* A big-endian magnitude without its leading zero bytes. */
+Bytes magnitude(const unsigned char * p, size_t n) {
+  while (n > 1 && *p == 0) {
+    p++;
+    n--;
+  }
+  return Bytes(p, p + n);
+}
+
+/* A certificate for @p pub, issued by a fixed Ed25519 key. */
+Bytes issue_for(const GCERT_KeyPublic & pub) {
+  static const unsigned char name[] = {0x30, 0x0c, 0x31, 0x0a, 0x30, 0x08, 0x06, 0x03,
+      0x55, 0x04, 0x03, 0x0c, 0x01, 0x6b};
+  static const unsigned char serial[] = {0x01};
+  unsigned char seed[32];
+  std::memset(seed, 0x5a, sizeof seed);
+  GCERT_X509_Tbs tbs;
+  std::memset(&tbs, 0, sizeof tbs);
+  tbs.issuer = name;
+  tbs.issuer_len = sizeof name;
+  tbs.subject = name;
+  tbs.subject_len = sizeof name;
+  tbs.not_before = 1700000000;
+  tbs.not_after = 1700000000 + 86400;
+  tbs.serial = serial;
+  tbs.serial_len = sizeof serial;
+  tbs.subject_key = pub.kind;
+  tbs.n = pub.n;
+  tbs.n_len = pub.n_len;
+  tbs.e = pub.e;
+  tbs.e_len = pub.e_len;
+  tbs.point = pub.point;
+  tbs.point_len = pub.point_len;
+  GCERT_X509_Signer signer;
+  std::memset(&signer, 0, sizeof signer);
+  signer.key = GCERT_X509_ED25519;
+  signer.d = seed;
+  signer.d_len = sizeof seed;
+  Bytes out(2048);
+  size_t n = 0;
+  EXPECT_EQ(gcert_x509_issue(&tbs, &signer, out.data(), out.size(), &n), GCERT_OK);
+  out.resize(n);
+  return out;
+}
+
+} /* namespace */
+
+TEST(Key, ThePublicHalfIsTheCertificatesKey) {
+  for (const Case & c : kCases) {
+    Loaded l;
+    ASSERT_NO_FATAL_FAILURE(load_case(c, std::string(c.name) + ".pk8.pem", &l));
+    GCERT_KeyPublic pub;
+    ASSERT_EQ(gcert_key_public(l.key, &pub), GCERT_OK) << c.name;
+    EXPECT_EQ(pub.kind, c.kind) << c.name;
+    if (c.kind == GCERT_X509_RSA) {
+      ASSERT_NE(pub.n, nullptr);
+      ASSERT_NE(pub.e, nullptr);
+      EXPECT_EQ(Bytes(pub.n, pub.n + pub.n_len), magnitude(l.cert.n, l.cert.n_len));
+      EXPECT_EQ(Bytes(pub.e, pub.e + pub.e_len), magnitude(l.cert.e, l.cert.e_len));
+      EXPECT_NE(pub.n[0], 0u);
+      EXPECT_EQ(pub.point, nullptr);
+      EXPECT_EQ(pub.point_len, 0u);
+    } else {
+      ASSERT_NE(pub.point, nullptr) << c.name;
+      EXPECT_EQ(Bytes(pub.point, pub.point + pub.point_len),
+          Bytes(l.cert.point, l.cert.point + l.cert.point_len)) << c.name;
+      EXPECT_EQ(pub.n, nullptr);
+      EXPECT_EQ(pub.n_len, 0u);
+      EXPECT_EQ(pub.e, nullptr);
+      EXPECT_EQ(pub.e_len, 0u);
+    }
+  }
+}
+
+TEST(Key, ACertificateIssuedFromThePublicHalfVerifiesTheKeysSignatures) {
+  for (const Case & c : kCases) {
+    Loaded l;
+    ASSERT_NO_FATAL_FAILURE(load_case(c, std::string(c.name) + ".pk8.pem", &l));
+    GCERT_KeyPublic pub;
+    ASSERT_EQ(gcert_key_public(l.key, &pub), GCERT_OK) << c.name;
+    Bytes der = issue_for(pub);
+    GCERT_X509 cert;
+    ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &cert), GCERT_OK) << c.name;
+    EXPECT_EQ(gcert_key_matches(l.key, &cert), GCERT_OK) << c.name;
+    unsigned char sig[GCERT_SIG_MAX];
+    size_t n = 0;
+    ASSERT_EQ(gcert_key_sign(l.key, c.schemes[0].scheme, "msg", 3, sig, sizeof sig, &n),
+        GCERT_OK) << c.name;
+    EXPECT_EQ(gcert_x509_verify_signature(&cert, c.schemes[0].scheme, "msg", 3, sig, n),
+        GCERT_OK) << c.name;
+    EXPECT_EQ(gcert_x509_verify_signature(&cert, c.schemes[0].scheme, "msG", 3, sig, n),
+        GCERT_ERR_MISMATCH) << c.name;
+  }
+}
+
+TEST(Key, ThePublicHalfOfNoKeyIsRefused) {
+  GCERT_KeyPublic pub;
+  std::memset(&pub, 0xa5, sizeof pub);
+  EXPECT_EQ(gcert_key_public(nullptr, &pub), GCERT_ERR_INVALID);
+  EXPECT_EQ(pub.kind, 0u);
+  EXPECT_EQ(pub.n, nullptr);
+  EXPECT_EQ(pub.n_len, 0u);
+  EXPECT_EQ(pub.e, nullptr);
+  EXPECT_EQ(pub.e_len, 0u);
+  EXPECT_EQ(pub.point, nullptr);
+  EXPECT_EQ(pub.point_len, 0u);
+  Loaded l;
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[3], "ed25519.pk8.pem", &l));
+  EXPECT_EQ(gcert_key_public(l.key, nullptr), GCERT_ERR_INVALID);
+}
+
 TEST(Key, ALegacyFileIsTheSameKey) {
   for (const char * name : {"rsa", "p256", "p384"}) {
     const Case * c = nullptr;

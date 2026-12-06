@@ -474,6 +474,27 @@ uint32_t gcert_key_kind(const GCERT_Key * k) {
   return k == NULL ? 0u : k->kind;
 }
 
+GCERT_Result gcert_key_public(const GCERT_Key * k, GCERT_KeyPublic * out) {
+  if (out == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  memset(out, 0, sizeof *out);
+  if (k == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  out->kind = k->kind;
+  if (k->kind == GCERT_X509_RSA) {
+    out->n = k->n;
+    out->n_len = k->n_len;
+    out->e = k->e;
+    out->e_len = k->e_len;
+  } else {
+    out->point = k->pub;
+    out->point_len = k->pub_len;
+  }
+  return GCERT_OK;
+}
+
 GCERT_Result gcert_key_matches(const GCERT_Key * k, const GCERT_X509 * cert) {
   if (k == NULL || cert == NULL) {
     return GCERT_ERR_INVALID;

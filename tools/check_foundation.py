@@ -220,7 +220,7 @@ def main():
         "gcert_revocation_verdict", "gcert_x509_verify_signature",
         "gcert_x509_san_next", "gcert_x509_name_attr",
         "gcert_key_from_pkcs8", "gcert_key_from_pem", "gcert_key_free", "gcert_key_kind",
-        "gcert_key_matches", "gcert_key_scheme_fits", "gcert_key_sign",
+        "gcert_key_matches", "gcert_key_public", "gcert_key_scheme_fits", "gcert_key_sign",
         "gcert_key_scheme_fits_tls12", "gcert_key_sign_tls12",
         "gcert_x509_verify_signature_tls12",
     }

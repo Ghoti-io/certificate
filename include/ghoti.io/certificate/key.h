@@ -141,6 +141,35 @@ GCERT_API void gcert_key_free(GCERT_Key * key);
 GCERT_API uint32_t gcert_key_kind(const GCERT_Key * key);
 
 /**
+ * @brief A key's public half, as views into the key.
+ *
+ * The fields are named as ::GCERT_X509_Tbs names them, so they can be copied
+ * into a certificate to be issued for the key. The pointers are valid until
+ * the key is freed.
+ */
+typedef struct GCERT_KeyPublic {
+  uint32_t kind;                 ///< A ::GCERT_X509_RSA or other key constant.
+  const unsigned char * n;       ///< RSA modulus, no leading zero bytes; NULL for the others.
+  size_t n_len;                  ///< Length of @p n; 0 for the others.
+  const unsigned char * e;       ///< RSA public exponent, no leading zero bytes; NULL for the others.
+  size_t e_len;                  ///< Length of @p e; 0 for the others.
+  const unsigned char * point;   ///< x then y for a curve key, or the 32-byte Ed25519 public key; NULL for RSA.
+  size_t point_len;              ///< Length of @p point: 64, 96 or 32; 0 for RSA.
+} GCERT_KeyPublic;
+
+/**
+ * @brief The public half of @p key.
+ *
+ * For RSA it is the modulus and exponent the key was loaded with; for the
+ * curve and Ed25519 keys it is the point derived from the private scalar or
+ * seed when the key was loaded.
+ *
+ * @param out Receives the views. Not NULL. Zeroed on failure.
+ * @return ::GCERT_OK, or ::GCERT_ERR_INVALID when @p key or @p out is NULL.
+ */
+GCERT_API GCERT_Result gcert_key_public(const GCERT_Key * key, GCERT_KeyPublic * out);
+
+/**
  * @brief Does @p key belong to @p cert.
  *
  * The public key is derived from the private one and compared with the

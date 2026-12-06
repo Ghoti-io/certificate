@@ -75,6 +75,7 @@
 #define gcert_key_from_pkcs8 GHOTIIO_CERTIFICATE(gcert_key_from_pkcs8)
 #define gcert_key_kind GHOTIIO_CERTIFICATE(gcert_key_kind)
 #define gcert_key_matches GHOTIIO_CERTIFICATE(gcert_key_matches)
+#define gcert_key_public GHOTIIO_CERTIFICATE(gcert_key_public)
 #define gcert_key_scheme_fits GHOTIIO_CERTIFICATE(gcert_key_scheme_fits)
 #define gcert_key_scheme_fits_tls12 GHOTIIO_CERTIFICATE(gcert_key_scheme_fits_tls12)
 #define gcert_key_sign GHOTIIO_CERTIFICATE(gcert_key_sign)
