@@ -88,9 +88,18 @@ typedef enum GCERT_NameAttr {
  *
  * Start with @p *cursor of 0 and call again with the same variable until the
  * result is ::GCERT_ERR_FORMAT, which here means there are no more entries.
+ * The cursor is the walk's position in the extension, not a count of
+ * entries: pass back what the last call left there, and do not make one up.
  * Every entry is reported, including the kinds this library does not
  * interpret (the value is then the entry's content, whole). A certificate
  * with no subjectAltName has no entries.
+ *
+ * The call that starts a walk checks every entry. A malformed extension is
+ * ::GCERT_ERR_CORRUPT there and yields no entries, never the ones before the
+ * defect; later calls read one entry each, so a whole walk is linear in the
+ * extension's size. A cursor that is not a position in the extension is
+ * ::GCERT_ERR_CORRUPT. The view must not change during a walk. On any result
+ * but ::GCERT_OK, the outputs and @p *cursor are left as they were.
  *
  * @param choice Receives the entry's `GCERT_SAN_*` choice number.
  * @param value Receives the entry's value; for the ASCII kinds, the string

@@ -30,12 +30,31 @@
 
 #include "../der/der_int.h"
 
+/* Every GeneralName is a context-tagged choice 0 to 8, and the extension is
+ * one SEQUENCE with nothing after it. */
+static GCERT_Result san_body(const GCERT_X509 * cert, GCERT_Der * names) {
+  GCERT_Result result = gcert_der_tlv(cert->san, cert->san_len, names);
+  if (result != GCERT_OK || names->total_len != cert->san_len ||
+      !gcert_der_is(names, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  return GCERT_OK;
+}
+
+static GCERT_Result san_entry(const unsigned char ** p, size_t * left, GCERT_Der * gn) {
+  if (gcert_der_next(p, left, gn) != GCERT_OK || gn->tag_class != GCERT_DER_CONTEXT ||
+      gn->number > GCERT_SAN_REGISTERED_ID) {
+    return GCERT_ERR_CORRUPT;
+  }
+  return GCERT_OK;
+}
+
 GCERT_Result gcert_x509_san_next(const GCERT_X509 * cert, size_t * cursor, unsigned * choice,
     const unsigned char ** value, size_t * len) {
   GCERT_Der names;
+  GCERT_Der gn;
   const unsigned char * p;
   size_t left;
-  size_t seen = 0;
   GCERT_Result result;
 
   if (cert == NULL || cursor == NULL || choice == NULL || value == NULL || len == NULL) {
@@ -44,31 +63,42 @@ GCERT_Result gcert_x509_san_next(const GCERT_X509 * cert, size_t * cursor, unsig
   if (cert->san == NULL) {
     return GCERT_ERR_FORMAT;
   }
-  result = gcert_der_tlv(cert->san, cert->san_len, &names);
-  if (result != GCERT_OK || names.total_len != cert->san_len ||
-      !gcert_der_is(&names, GCERT_DER_UNIVERSAL, 1, 16)) {
-    return GCERT_ERR_CORRUPT;
+  result = san_body(cert, &names);
+  if (result != GCERT_OK) {
+    return result;
   }
-  p = names.value;
-  left = names.value_len;
-  while (left != 0) {
-    GCERT_Der gn;
-    result = gcert_der_next(&p, &left, &gn);
-    if (result != GCERT_OK) {
-      return GCERT_ERR_CORRUPT;
-    }
-    if (gn.tag_class != GCERT_DER_CONTEXT || gn.number > GCERT_SAN_REGISTERED_ID) {
-      return GCERT_ERR_CORRUPT;  /* every GeneralName is a context-tagged choice 0 to 8 */
-    }
-    if (seen++ == *cursor) {
-      *choice = (unsigned)gn.number;
-      *value = gn.value;
-      *len = gn.value_len;
-      (*cursor)++;
-      return GCERT_OK;
+  if (*cursor > names.value_len) {
+    return GCERT_ERR_CORRUPT;  /* not a position in the extension */
+  }
+  if (*cursor == 0) {
+    /* A walk starts by checking every entry, so a malformed extension
+     * yields no entries rather than the ones before the defect. */
+    p = names.value;
+    left = names.value_len;
+    while (left != 0) {
+      result = san_entry(&p, &left, &gn);
+      if (result != GCERT_OK) {
+        return result;
+      }
     }
   }
-  return GCERT_ERR_FORMAT;
+  /* Then one entry from where the last call left off: the cursor is the
+   * offset in the extension's contents, so a whole walk is linear. Counting
+   * entries from the start on every call made it quadratic. */
+  p = names.value + *cursor;
+  left = names.value_len - *cursor;
+  if (left == 0) {
+    return GCERT_ERR_FORMAT;
+  }
+  result = san_entry(&p, &left, &gn);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  *choice = (unsigned)gn.number;
+  *value = gn.value;
+  *len = gn.value_len;
+  *cursor = (size_t)(p - names.value);
+  return GCERT_OK;
 }
 
 static const unsigned char OID_CN[] = {0x55, 0x04, 0x03};

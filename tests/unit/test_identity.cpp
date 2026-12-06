@@ -268,9 +268,9 @@ TEST(Identity, AMalformedSanIsAnErrorNotAShorterList) {
   GCERT_Result last = GCERT_OK;
   std::vector<Entry> e = sans(c, &last);
   EXPECT_EQ(last, GCERT_ERR_CORRUPT);
-  /* The entry before the bad one is reported first, and the bad one is
-   * reached by walking to it. */
-  EXPECT_EQ(e.size(), 1u);
+  /* The walk checks the whole extension when it starts, so the entry before
+   * the bad one is not reported either: a malformed list has no entries. */
+  EXPECT_EQ(e.size(), 0u);
   /* A choice number above registeredID. */
   Bytes high = pki::tlv(0x30, pki::tlv(0x89, Bytes{1}));
   c.san = high.data();
@@ -290,6 +290,69 @@ TEST(Identity, AMalformedSanIsAnErrorNotAShorterList) {
   size_t n;
   EXPECT_EQ(gcert_x509_san_next(nullptr, &cursor, &choice, &v, &n), GCERT_ERR_INVALID);
   EXPECT_EQ(gcert_x509_san_next(&c, nullptr, &choice, &v, &n), GCERT_ERR_INVALID);
+}
+
+TEST(Identity, ASanCursorThatIsNotAPositionIsRefused) {
+  Bytes value = pki::tlv(0x30, cat({pki::tlv(0x82, Bytes{'a', '.', 'b'}),
+      pki::tlv(0x82, Bytes{'c', '.', 'd'})}));
+  GCERT_X509 c;
+  std::memset(&c, 0, sizeof c);
+  c.san = value.data();
+  c.san_len = value.size();
+  unsigned choice = 99;
+  const unsigned char * v = nullptr;
+  size_t n = 0;
+  /* Past the end of the extension. */
+  size_t cursor = value.size() + 1;
+  EXPECT_EQ(gcert_x509_san_next(&c, &cursor, &choice, &v, &n), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(cursor, value.size() + 1);
+  EXPECT_EQ(v, nullptr);
+  EXPECT_EQ(choice, 99u);
+  /* Inside an entry: what is read there is not a GeneralName. */
+  cursor = 3;
+  EXPECT_EQ(gcert_x509_san_next(&c, &cursor, &choice, &v, &n), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(cursor, 3u);
+  /* A walk reports both entries and then the end, which leaves the cursor. */
+  cursor = 0;
+  ASSERT_EQ(gcert_x509_san_next(&c, &cursor, &choice, &v, &n), GCERT_OK);
+  ASSERT_EQ(gcert_x509_san_next(&c, &cursor, &choice, &v, &n), GCERT_OK);
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(v), n), "c.d");
+  size_t at_end = cursor;
+  EXPECT_EQ(gcert_x509_san_next(&c, &cursor, &choice, &v, &n), GCERT_ERR_FORMAT);
+  EXPECT_EQ(cursor, at_end);
+}
+
+TEST(Identity, AWholeSanWalkIsLinear) {
+  /* The largest walk a certificate under GCERT_X509_DER_MAX can ask for:
+   * two-byte entries (an empty dNSName) filling the space. Checking the
+   * extension whole on every call made this quadratic; the budget is far
+   * from both, as for the extendedKeyUsage walk. */
+  const size_t k = (GCERT_X509_DER_MAX - 1004u) / 2u;
+  Bytes body;
+  body.reserve(k * 2);
+  for (size_t i = 0; i < k; i++) {
+    body.push_back(0x82);
+    body.push_back(0x00);
+  }
+  Bytes value = pki::tlv(0x30, body);
+  GCERT_X509 c;
+  std::memset(&c, 0, sizeof c);
+  c.san = value.data();
+  c.san_len = value.size();
+  size_t cursor = 0;
+  size_t count = 0;
+  unsigned choice;
+  const unsigned char * v = nullptr;
+  size_t n = 0;
+  auto start = std::chrono::steady_clock::now();
+  GCERT_Result r;
+  while ((r = gcert_x509_san_next(&c, &cursor, &choice, &v, &n)) == GCERT_OK) {
+    count++;
+  }
+  double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  EXPECT_EQ(r, GCERT_ERR_FORMAT);
+  EXPECT_EQ(count, k);
+  EXPECT_LT(seconds, 2.0);
 }
 
 /* --- extendedKeyUsage purposes as OIDs ---------------------------------- */
