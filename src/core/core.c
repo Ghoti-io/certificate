@@ -72,4 +72,5 @@ void gcert_limits_default(GCERT_Limits * limits) {
   limits->max_trust_file_bytes = 16u * 1024u * 1024u;
   limits->max_chain_pool = 32u;
   limits->max_chain_attempts = 256u;
+  limits->max_policy_nodes = GCERT_POLICY_NODES_DEFAULT;
 }

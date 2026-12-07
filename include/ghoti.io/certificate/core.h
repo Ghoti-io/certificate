@@ -89,6 +89,9 @@ GCERT_API const char * gcert_result_string(GCERT_Result result);
 /** Default ceiling on password-based derivation iterations. */
 #define GCERT_PBE_ITERATIONS_DEFAULT 10000000u
 
+/** Default for ::GCERT_Limits::max_policy_nodes. */
+#define GCERT_POLICY_NODES_DEFAULT 1024u
+
 /** Default for ::GCERT_Limits::max_trust_anchors. */
 #define GCERT_TRUST_ANCHORS_DEFAULT 4096u
 
@@ -138,6 +141,16 @@ typedef struct GCERT_Limits {
    * ::GCERT_ERR_LIMIT.
    */
   uint32_t max_chain_attempts;
+  /**
+   * Most nodes one certificate policy tree (RFC 5280 section 6.1's
+   * valid_policy_tree) may create, for ::gcert_x509_path_policy and every
+   * function that validates a path. Policy mappings can double the tree at
+   * each certificate, so a hostile CA can ask for an exponential one; every
+   * node created counts, including ones later pruned. Default
+   * ::GCERT_POLICY_NODES_DEFAULT, many times what a bridged federal PKI
+   * needs; 0 means the default. Exceeding it is ::GCERT_ERR_LIMIT.
+   */
+  uint32_t max_policy_nodes;
 } GCERT_Limits;
 
 /**

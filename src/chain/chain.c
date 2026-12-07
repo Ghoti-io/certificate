@@ -33,6 +33,7 @@
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "../trust/trust_int.h"
+#include "../x509/policy_int.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -71,6 +72,10 @@ typedef struct Search {
   size_t leaf_len;
   int64_t t;
   unsigned purpose;
+  const GCERT_PolicyInputs * policy;
+  const GCERT_Limits * limits;
+  GCERT_PolicySet * policies;
+  int limited;   /* a candidate was refused with GCERT_ERR_LIMIT */
   uint32_t budget;
   uint32_t used;
   size_t path[GCERT_X509_CHAIN_MAX];
@@ -158,8 +163,8 @@ static int try_anchor(Search * s, size_t depth, size_t anchor_index) {
   if (!spend(s)) {
     return 0;
   }
-  result = gcert_x509_path(s->leaf_der, s->leaf_len, mids, lens, depth, a->der, a->len,
-      s->t, s->purpose);
+  result = gcert_x509_path_policy(s->leaf_der, s->leaf_len, mids, lens, depth, a->der,
+      a->len, s->t, s->purpose, s->policy, s->limits, s->store->alloc, s->policies);
   if (result == GCERT_OK) {
     if (s->out != NULL) {
       memset(s->out, 0, sizeof *s->out);
@@ -176,6 +181,11 @@ static int try_anchor(Search * s, size_t depth, size_t anchor_index) {
       result == GCERT_ERR_INVALID) {
     s->hard = result;
     return 0;
+  }
+  /* Undecided, not refused: another candidate may still be accepted, and
+   * if none is the answer says a bound was passed. */
+  if (result == GCERT_ERR_LIMIT) {
+    s->limited = 1;
   }
   {
     GCERT_ChainFailure f = GCERT_CHAIN_REJECTED;
@@ -287,6 +297,15 @@ GCERT_Result gcert_chain_build(const GCERT_TrustStore * store, const void * leaf
     size_t leaf_len, const void * const * pool, const size_t * pool_lens,
     size_t pool_count, int64_t unix_time, unsigned purpose,
     const GCERT_Limits * limits, GCERT_Chain * out) {
+  return gcert_chain_build_policy(store, leaf, leaf_len, pool, pool_lens, pool_count,
+      unix_time, purpose, NULL, limits, out, NULL);
+}
+
+GCERT_Result gcert_chain_build_policy(const GCERT_TrustStore * store, const void * leaf,
+    size_t leaf_len, const void * const * pool, const size_t * pool_lens,
+    size_t pool_count, int64_t unix_time, unsigned purpose,
+    const GCERT_PolicyInputs * policy, const GCERT_Limits * limits, GCERT_Chain * out,
+    GCERT_PolicySet * policies) {
   Search s;
   GCERT_X509 leaf_x;
   GCERT_Limits lim;
@@ -298,8 +317,12 @@ GCERT_Result gcert_chain_build(const GCERT_TrustStore * store, const void * leaf
     memset(out, 0, sizeof *out);
     out->failure = GCERT_CHAIN_UNKNOWN_ISSUER;
   }
+  if (policies != NULL) {
+    memset(policies, 0, sizeof *policies);
+  }
   if (store == NULL || leaf == NULL || leaf_len == 0 ||
-      (pool_count != 0 && (pool == NULL || pool_lens == NULL))) {
+      (pool_count != 0 && (pool == NULL || pool_lens == NULL)) ||
+      gcert_policy_inputs_ok(policy) != GCERT_OK) {
     return GCERT_ERR_INVALID;
   }
   if (limits != NULL) {
@@ -331,6 +354,9 @@ GCERT_Result gcert_chain_build(const GCERT_TrustStore * store, const void * leaf
   s.leaf_len = leaf_len;
   s.t = unix_time;
   s.purpose = purpose;
+  s.policy = policy;
+  s.limits = &lim;
+  s.policies = policies;
   s.budget = lim.max_chain_attempts;
   s.out = out;
   s.best = GCERT_CHAIN_NONE;
@@ -386,6 +412,12 @@ GCERT_Result gcert_chain_build(const GCERT_TrustStore * store, const void * leaf
       out->failure = s.best != GCERT_CHAIN_NONE ? s.best : GCERT_CHAIN_UNKNOWN_ISSUER;
     }
     return s.hard;
+  }
+  if (s.limited) {
+    if (out != NULL) {
+      out->failure = GCERT_CHAIN_REJECTED;
+    }
+    return GCERT_ERR_LIMIT;
   }
   if (out != NULL) {
     out->failure = s.best != GCERT_CHAIN_NONE ? s.best : GCERT_CHAIN_UNKNOWN_ISSUER;

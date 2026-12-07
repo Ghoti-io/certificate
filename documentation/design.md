@@ -24,7 +24,7 @@ library that happens to hold a parser.
 | A malformed encoding is refused, not guessed | The parsers reject an indefinite length, a non-minimal length or tag, a truncated value, and a critical extension they do not understand. `tests/unit/test_negative.cpp` mutates good inputs at every position and requires a refusal or a specific, explained acceptance. |
 | A wrong signature is a failure | A signature check returns `GCERT_ERR_MISMATCH`, never a boolean. `src/core/sec_result.h` is where the primitives' `GSEC_ERR_MISMATCH` becomes this library's, and `test_core.cpp` plants a conversion that maps it to success and requires the tests to notice. |
 | The two result enums do not drift | `GCERT_Result` and `GSEC_Result` have the same members in the same order, and C converts between enums silently. The conversion is a switch, and a test checks that the counts agree, that every member maps to the member of the same name and number, and that a value in neither enum is `GCERT_ERR_INTERNAL`. |
-| A file cannot ask for unbounded work | `GCERT_Limits::max_pbe_iterations` caps the password-based derivation a PKCS#8 or PKCS#12 file names, default 10,000,000 (about nine seconds). The count is in the file, so it is an attacker's number when the file is. |
+| A file cannot ask for unbounded work | `GCERT_Limits::max_pbe_iterations` caps the password-based derivation a PKCS#8 or PKCS#12 file names, default 10,000,000 (about nine seconds). The count is in the file, so it is an attacker's number when the file is. `max_policy_nodes` caps the valid-policy tree a path's certificates ask for, default 1,024: each policyMappings entry can double it, so a chain of a few kilobytes can ask for millions of nodes. Passing a cap is `GCERT_ERR_LIMIT`, never a truncated answer. |
 | Nothing in the library prints a secret | `gcert_result_string` returns one of a fixed table of static strings. There is no `_dump` for a key. |
 | Secret bytes are not compared with `memcmp` | `tools/check-secret.py` scans `src/`, including comments, and rejects `memcmp`, `bcmp`, `timingsafe_bcmp`, cutil's Mersenne Twister, a userspace device node, `RAND_bytes`, and the `printf` family. The scanner is run against a plant of its own. |
 | The exploit mitigations are on | `check-harden`, as in `security`. |
@@ -41,14 +41,15 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_pem_decode`, `gcert_pem_encode` | The first PEM block in, and one block out at 64 characters to the line. Neither output is NUL-terminated, and the decoded bytes are not a string. |
 | `gcert_pkcs8_parse`, `gcert_pkcs8_decrypt` | An unencrypted PrivateKeyInfo, and an EncryptedPrivateKeyInfo under PBES2 or PBES1. The result is the RSA factors or the elliptic scalar. An Ed25519 seed is the raw 32 bytes or one octet string around them, which is what OpenSSL and RFC 8410 write. The password bytes are used as given. |
 | `gcert_pkcs12_open` | A PFX, RFC 7292, and MacData is required rather than optional: an archive with none is `GCERT_ERR_UNSUPPORTED`, because nothing about it is authenticated and any success would read as approval. The MAC turns the UTF-8 password into the BMP string with the trailing two zero bytes; a PBES2 or PBES1 bag uses the UTF-8 bytes themselves. A wrong password fails the MAC. The key and the certificates are views of the caller's scratch buffer, or of the input where a bag was not encrypted. |
-| `gcert_x509_parse`, `gcert_x509_signed_by` | One certificate, viewed in the caller's buffer, and its signature checked with the primitives. A critical extension this parser does not understand is rejected. certificatePolicies is read and not enforced. |
-| `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1, an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints on dNSName and directoryName are applied and any other type is `GCERT_ERR_UNSUPPORTED`. A directoryName subtree contains a name whose first RDNs equal it, compared as below, and an empty subtree contains every name; a name within any permitted subtree of its type is permitted, and one within any excluded subtree is refused. The constraints apply to the subject (unless it is empty) and to every dNSName and directoryName in subjectAltName, of every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. The path does not check revocation. A wildcard is only the entire leftmost label. |
+| `gcert_x509_parse`, `gcert_x509_signed_by` | One certificate, viewed in the caller's buffer, and its signature checked with the primitives. A critical extension this parser does not understand is rejected. certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy are checked against RFC 5280's profile and kept for the path; see "Certificate policies". |
+| `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1, an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints on dNSName and directoryName are applied and any other type is `GCERT_ERR_UNSUPPORTED`. A directoryName subtree contains a name whose first RDNs equal it, compared as below, and an empty subtree contains every name; a name within any permitted subtree of its type is permitted, and one within any excluded subtree is refused. The constraints apply to the subject (unless it is empty) and to every dNSName and directoryName in subjectAltName, of every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. Certificate policies are processed as section 6.1 says, with the default inputs (see "Certificate policies"), so a certificate's own requireExplicitPolicy is honored. The path does not check revocation. A wildcard is only the entire leftmost label. |
+| `gcert_x509_path_policy`, `gcert_policy_set_next` | The same path check with the four policy inputs of section 6.1.1 (`GCERT_PolicyInputs`), limits and an allocator, and the user-constrained policy set as its answer (`GCERT_PolicySet`): any-policy, or up to `GCERT_X509_POLICY_SET_MAX` OIDs viewed in the caller's certificates or inputs, and whether an explicit policy was required. `set_next` walks the OIDs. See "Certificate policies". |
 | `gcert_x509_name_equal` | Whether two distinguished names are the same name, as RFC 5280 section 7.1 says, over RFC 4518's string preparation: see "How names are compared". `GCERT_OK` is equal and `GCERT_ERR_MISMATCH` is not; `GCERT_ERR_CORRUPT`, `GCERT_ERR_UNSUPPORTED` and `GCERT_ERR_LIMIT` mean it could not be decided, and none of them is equality. It is the comparison every other function here uses. |
 | `gcert_x509_issue` | A certificate built and signed with P-256, P-384, Ed25519, or RSA. The result parses with `gcert_x509_parse`. A failure wipes the output. |
 | `gcert_crl_parse`, `gcert_crl_signed_by`, `gcert_crl_contains` | A revocation list, its signature, and a serial lookup where a hit is `GCERT_OK` and an absent serial is `GCERT_ERR_MISMATCH`. Fetching the list stays with the caller. |
 | `gcert_ocsp_parse`, `gcert_ocsp_signed_by`, `gcert_ocsp_status` | A basic response, RFC 6960. The caller supplies the issuer-name and issuer-key hashes; a CertID that is not in the response is `GCERT_ERR_MISMATCH`. `GCERT_Ocsp::produced_at` and `GCERT_Ocsp_Single`'s `this_update` and `next_update` are what make the response's age visible. Fetching the response, comparing those times against a clock, and a responder the issuer delegated to all stay with the caller; a delegated response fails closed. |
 | `gcert_trust_*` | A store of anchors, each a copy of the caller's bytes. `add_der` is strict and de-duplicates; `add_pem` and `add_file` read a bundle and **count** what they could not use (`skipped`) without failing, because an operating system's bundle always has a few; `add_system` reads the first of `SSL_CERT_FILE` (not when setuid), the Debian, Fedora, openSUSE and BSD/macOS bundle paths, or the Windows ROOT store. `find_issuers` returns candidates by subject, key-identifier matches first, then unknown, then mismatches, which are ordered last and not excluded because a mismatch is a sign of a wrong key and not proof. |
-| `gcert_chain_build` | A path from a leaf through a pool to a trust anchor. Search depth first, anchors before pool entries; every candidate that reaches an anchor is handed to `gcert_x509_path` and **that answer is the verdict**, so the builder cannot accept what the path check would refuse. Bounded by `GCERT_Limits::max_chain_pool` and `max_chain_attempts`; each name comparison is made once per build. A refusal carries the most informative reason found. A root the peer sent is never trusted for being sent. An intermediate may be an anchor. |
+| `gcert_chain_build` | A path from a leaf through a pool to a trust anchor. Search depth first, anchors before pool entries; every candidate that reaches an anchor is handed to `gcert_x509_path` and **that answer is the verdict**, so the builder cannot accept what the path check would refuse. Bounded by `GCERT_Limits::max_chain_pool` and `max_chain_attempts`; each name comparison is made once per build. A refusal carries the most informative reason found. A root the peer sent is never trusted for being sent. An intermediate may be an anchor. A candidate refused with `GCERT_ERR_LIMIT` does not end the search; if no other path is accepted the build is `GCERT_ERR_LIMIT`, so a caller can tell a bound from a bad chain. `gcert_chain_build_policy` takes the policy inputs and returns the set, and searches on past a path whose policies the inputs refuse. |
 | `gcert_x509_verify_dns`, `_ip`, `_uri`, `_email`, `_host`, `gcert_ip_parse` | RFC 9525. A reference of one type is matched against entries of that type only, so `192.0.2.1` never matches a dNSName that spells it. A wildcard is the whole leftmost label, matches exactly one label, and needs `wildcard_min_labels` (default 2) after the star; there is no public-suffix list. The common name is read only if the caller asks. |
 | `gcert_crl_check`, `gcert_ocsp_check`, `gcert_revocation_verdict` | The checks around crl.h and ocsp.h. Each returns good, revoked or unusable-with-a-reason and never an error for evidence it cannot use; the verdict is one function: any revoked refuses, otherwise any good accepts, otherwise the policy (hard fail by default). A delegated OCSP responder must be signed by the issuer, in force, and carry id-kp-OCSPSigning itself. Delta, indirect and partitioned CRLs are refused by the parser, not misread here. |
 | `gcert_key_from_pkcs8`, `gcert_key_from_pem`, `gcert_key_sign`, `gcert_key_matches`, `gcert_key_public`, `gcert_x509_verify_signature` | A private key and signing by TLS 1.3 scheme (RSA PKCS#1 and PSS, ECDSA P-256/P-384, Ed25519) with DER ECDSA signatures; the matching verify against a certificate; the key's public half, in the form `gcert_x509_issue` takes. The key is wiped on free and on a failed load; an RSA key is round-tripped at load. |
@@ -143,6 +144,60 @@ library should match it with `gcert_x509_name_equal`, since that is how this
 library will compare the issuer when it validates; byte equality would miss
 a CA whose name was re-encoded and that this library would accept.
 
+### Certificate policies
+
+The four extensions are parsed with RFC 5280's profile (4.2.1.4, 4.2.1.5,
+4.2.1.11, 4.2.1.14): certificatePolicies is a non-empty sequence of
+PolicyInformation; policyMappings a non-empty sequence of OID pairs, and a
+mapping from or to anyPolicy refuses the certificate; policyConstraints has
+`requireExplicitPolicy` and `inhibitPolicyMapping` in that order and at least
+one of them; a SkipCerts is a minimal non-negative INTEGER, and one above
+2^32 - 1 is held there, which is more certificates than any path can have.
+None of the four has to be critical, because CAs mark them both ways.
+Qualifiers are checked for shape and not interpreted: a CPS pointer is an
+IA5String, a user notice is a UserNotice whose texts are one of the four
+DisplayText types, and any other qualifier is one well-formed value. A
+DisplayText longer than the profile's 200 characters is accepted, because
+4.2.1.4 asks a relying party to cope with one. A policy named twice in one
+certificate refuses the path with `GCERT_ERR_CORRUPT`; that is found by the
+sort the tree already does, so parsing stays linear.
+
+The path check then runs section 6.1's valid_policy_tree over the
+intermediates and the leaf, with the caller's user-initial-policy-set and
+three initial flags (6.1.1 (c), (e), (f), (g)). The anchor is not in the
+tree: 6.1 treats it as input, and 6.2 makes the use of its extensions a
+choice the caller would make by writing them into the inputs, so a policy
+extension in the anchor is ignored. A self-issued intermediate does not count
+down the three counters (6.1.4 (h)), and one that is not the leaf honors
+anyPolicy whatever the inhibit count (6.1.3 (d)(2)). A path that ends with
+explicit_policy at zero and no tree is `GCERT_ERR_MISMATCH`; so is anything
+else the policies refuse. Link, signature, date and name checks come first,
+and the purpose check after.
+
+The answer is the user-constrained set, computed as PKITS describes it over
+the tree after 6.1.5 (g): any-policy when an anyPolicy node survives at the
+leaf's depth, otherwise the valid_policy of every node whose parent is an
+anyPolicy node (the policies named in the issuer's domain, after mapping).
+The authorities-constrained set is the same call with the default inputs. An
+initial set that is empty or names anyPolicy is any-policy. The default
+inputs (a null pointer, or all zeros) are any-policy and three false flags,
+which is what `gcert_x509_path` and `gcert_chain_build` run: the only change
+for their callers is that a certificate's own policyConstraints now apply,
+and the node bound.
+
+The tree costs time and memory linear in the nodes it creates plus the
+extensions' sizes. Every policy OID in the path is interned to a small
+integer by one sort; a node's expected_policy_set is not stored, but derived
+from its depth and valid policy through that level's sorted mapping pairs.
+Every node created counts against `max_policy_nodes`, including ones a later
+step prunes, so pruning cannot buy unbounded work, and the node array grows
+by doubling only up to that bound. A path with no certificatePolicies at all
+allocates nothing. The set returned holds at most
+`GCERT_X509_POLICY_SET_MAX` (64) OIDs, and a larger one is `GCERT_ERR_LIMIT`
+only when the caller asked for it: the default entry points cannot be refused
+for a large valid set. The separate `_policy` entry points keep the existing
+functions' signatures, so no caller had to change to keep compiling.
+
 ### TLS 1.2 signature schemes
 
 TLS 1.2 and TLS 1.3 name signature algorithms with the same SignatureScheme
@@ -232,7 +287,9 @@ too.
 The NIST Public Key Interoperability Test Suite is a third population:
 `tools/pkits/fetch.sh` downloads it and checks it against a SHA-256 pin, and
 `tests/unit/test_pkits.cpp` runs the paths of its sections 4.3 (name
-chaining) and 4.13 (name constraints), and the section 4.3 CRLs, failing
+chaining), 4.8 to 4.12 (certificate policies, each sub-test with its initial
+inputs and the user-constrained set PKITS gives) and 4.13 (name constraints),
+and the section 4.3 CRLs, failing
 rather than skipping when the data is missing. Every path PKITS calls invalid
 is refused, and every one it calls valid is accepted, except those whose
 constraints are rfc822Name or URI forms, which this library refuses as
@@ -265,7 +322,10 @@ TLS 1.2 reading of the signature schemes, names compared as RFC 5280 section
 constraints applied as section 4.2.1.10 says (they were matched against the
 last RDNs instead of the first, required every permitted subtree, skipped
 subjectAltName directoryNames, and applied to an empty subject and to a
-self-issued intermediate), a subjectAltName walk linear in the extension
+self-issued intermediate), certificate policies processed as section 6.1
+says (certificatePolicies was read and not enforced, and a critical
+policyMappings, policyConstraints or inhibitAnyPolicy was refused as unknown
+while a non-critical requireExplicitPolicy was ignored), a subjectAltName walk linear in the extension
 (each call used to re-check the whole extension), and the two audit items (`host_ok` was shadowed and is gone, with its comment; the
 `sig_key` check is tested by what it does read, under ASan).
 

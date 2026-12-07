@@ -42,7 +42,7 @@ SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 # when that comparison actually runs, and finish() fails if one did not.
 COVERED = (
     "der", "pem", "pkcs8", "x509", "crl", "ocsp", "pkcs12",
-    "x509_verify", "ip", "chain", "key", "revocation",
+    "x509_verify", "ip", "chain", "policy", "key", "revocation",
 )
 SEEN = set()
 

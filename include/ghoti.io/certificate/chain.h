@@ -43,6 +43,16 @@
  * attempts; the memory for that is allocated per call. A pool entry that does
  * not parse is ignored, which is what a client wants of a peer's stray
  * bytes; the leaf must parse.
+ *
+ * Every candidate is validated with the certificate policy processing of
+ * ::gcert_x509_path_policy, with the default inputs from
+ * ::gcert_chain_build and the caller's from ::gcert_chain_build_policy.
+ * A candidate refused with ::GCERT_ERR_LIMIT (a policy tree past
+ * ::GCERT_Limits::max_policy_nodes, a name comparison past its bounds) does
+ * not stop the search, since another path may be fine; but when no path is
+ * accepted the answer is ::GCERT_ERR_LIMIT rather than
+ * ::GCERT_ERR_MISMATCH, because whether that candidate was good could not
+ * be decided.
  */
 
 #ifndef GHOTI_IO_GCERT_CHAIN_H
@@ -102,7 +112,9 @@ typedef struct GCERT_Chain {
  *   with @p failure set) when @p out is not NULL.
  * @return ::GCERT_OK with @p out filled in; ::GCERT_ERR_MISMATCH when no path
  *   validates (see @p out->failure); ::GCERT_ERR_LIMIT when the pool is too
- *   large or the search budget ran out; ::GCERT_ERR_CORRUPT or
+ *   large, the search budget ran out, or no path was accepted and some
+ *   candidate passed a bound (@p out->failure is then
+ *   ::GCERT_CHAIN_REJECTED); ::GCERT_ERR_CORRUPT or
  *   ::GCERT_ERR_UNSUPPORTED when the leaf does not parse; ::GCERT_ERR_OOM;
  *   or ::GCERT_ERR_INVALID.
  */
@@ -110,6 +122,31 @@ GCERT_API GCERT_Result gcert_chain_build(const GCERT_TrustStore * store,
     const void * leaf, size_t leaf_len, const void * const * pool,
     const size_t * pool_lens, size_t pool_count, int64_t unix_time,
     unsigned purpose, const GCERT_Limits * limits, GCERT_Chain * out);
+
+/**
+ * @brief ::gcert_chain_build, with RFC 5280 section 6.1's policy inputs
+ * and the policies the accepted path is valid for.
+ *
+ * The search and its bounds are ::gcert_chain_build's. Every candidate is
+ * handed to ::gcert_x509_path_policy with @p policy, @p limits and the
+ * store's allocator, so a path the inputs refuse is a refused candidate
+ * and the search goes on to the next.
+ *
+ * @param policy The inputs, or NULL for the defaults.
+ * @param policies NULL, or receives the accepted path's policies, as
+ *   ::gcert_x509_path_policy reports them; zeroed unless the result is
+ *   ::GCERT_OK. The OIDs point into @p leaf, @p pool and the initial
+ *   policies. Asking for them is what makes a path whose set is larger
+ *   than ::GCERT_X509_POLICY_SET_MAX a candidate refused with
+ *   ::GCERT_ERR_LIMIT.
+ * @return As ::gcert_chain_build. An initial policy that is not a
+ *   well-formed OID is ::GCERT_ERR_INVALID before the search starts.
+ */
+GCERT_API GCERT_Result gcert_chain_build_policy(const GCERT_TrustStore * store,
+    const void * leaf, size_t leaf_len, const void * const * pool,
+    const size_t * pool_lens, size_t pool_count, int64_t unix_time,
+    unsigned purpose, const GCERT_PolicyInputs * policy,
+    const GCERT_Limits * limits, GCERT_Chain * out, GCERT_PolicySet * policies);
 
 #ifdef __cplusplus
 }

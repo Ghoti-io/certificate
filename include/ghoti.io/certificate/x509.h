@@ -27,9 +27,10 @@
  * Unix second the caller already decided, not a chron instant. A DNS
  * name is compared as stored: internationalized names are the caller's
  * to turn into A-labels. Revocation is not checked. A critical extension
- * this parser does not understand is rejected. certificatePolicies is
- * read and not enforced. Matching a certificate to a name is names.h.
- * PKCS#12 is not a certificate and is not read here.
+ * this parser does not understand is rejected. Certificate policies are
+ * processed as RFC 5280 section 6.1 says, by ::gcert_x509_path_policy.
+ * Matching a certificate to a name is names.h. PKCS#12 is not a
+ * certificate and is not read here.
  *
  * The pointers in the result address the certificate the caller passed
  * in, except an ECDSA signature, which is copied into the result so the
@@ -40,6 +41,7 @@
 #ifndef GHOTI_IO_GCERT_X509_H
 #define GHOTI_IO_GCERT_X509_H
 
+#include <ghoti.io/certificate/allocator.h>
 #include <ghoti.io/certificate/core.h>
 #include <ghoti.io/certificate/macros.h>
 
@@ -161,6 +163,26 @@ extern "C" {
  * ::gcert_x509_purpose is what reads them; the extension used to be
  * syntax-checked and discarded, which meant a critical
  * extendedKeyUsage was accepted and then ignored.
+ *
+ * The four policy extensions are checked against RFC 5280's profile when
+ * the certificate is parsed and are acted on by ::gcert_x509_path_policy.
+ * certificatePolicies (4.2.1.4) must be a non-empty list of
+ * PolicyInformation; a qualifier is checked for its shape only (an
+ * id-qt-cps qualifier is an IA5String, an id-qt-unotice qualifier a
+ * UserNotice whose texts are IA5String, VisibleString, BMPString or
+ * UTF8String of any length, any other qualifier one well-formed value) and
+ * is not interpreted. policyMappings (4.2.1.5) must be a non-empty list of
+ * pairs of OIDs, and anyPolicy on either side of a pair is
+ * ::GCERT_ERR_CORRUPT: the profile forbids mapping to or from it.
+ * policyConstraints (4.2.1.11) must hold requireExplicitPolicy,
+ * inhibitPolicyMapping or both, in that order; an empty one is
+ * ::GCERT_ERR_CORRUPT. A SkipCerts value (there and in inhibitAnyPolicy,
+ * 4.2.1.14) is a non-negative INTEGER, and one above 2^32 - 1 is held as
+ * 2^32 - 1, which no path can tell apart from it. Criticality is not
+ * required of any of them: the profile asks it of the issuing CA, and
+ * refusing a non-critical one would refuse what the extension asks for.
+ * A policy named twice in certificatePolicies is refused when the
+ * certificate is in a path, not here.
  */
 typedef struct GCERT_X509 {
   const unsigned char * tbs;      ///< The signed TBSCertificate, header included.
@@ -210,6 +232,16 @@ typedef struct GCERT_X509 {
   size_t spki_len;                ///< Length of @p spki.
   const unsigned char * key_bits; ///< The subjectPublicKey bits: what an OCSP key hash is taken over.
   size_t key_bits_len;            ///< Length of @p key_bits.
+  const unsigned char * policies; ///< The certificatePolicies extension value, the whole SEQUENCE, or NULL.
+  size_t policies_len;            ///< Length of @p policies.
+  const unsigned char * policy_mappings; ///< The policyMappings extension value, the whole SEQUENCE, or NULL.
+  size_t policy_mappings_len;     ///< Length of @p policy_mappings.
+  int require_explicit_policy_set; ///< 1 when policyConstraints carries requireExplicitPolicy.
+  uint32_t require_explicit_policy; ///< Its SkipCerts; meaningful when @p require_explicit_policy_set is 1.
+  int inhibit_policy_mapping_set; ///< 1 when policyConstraints carries inhibitPolicyMapping.
+  uint32_t inhibit_policy_mapping; ///< Its SkipCerts; meaningful when @p inhibit_policy_mapping_set is 1.
+  int inhibit_any_policy_set;     ///< 1 when the certificate has an inhibitAnyPolicy extension.
+  uint32_t inhibit_any_policy;    ///< Its SkipCerts; meaningful when @p inhibit_any_policy_set is 1.
 } GCERT_X509;
 
 /**
@@ -274,6 +306,13 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  * Any other name-constraint type (rfc822Name, URI, iPAddress and the rest),
  * and a minimum or maximum, is ::GCERT_ERR_UNSUPPORTED wherever it appears.
  *
+ * Certificate policies are processed as ::gcert_x509_path_policy processes
+ * them with the default inputs (any policy, nothing required or inhibited)
+ * and the default ::GCERT_Limits::max_policy_nodes, and the set is not
+ * returned. With those inputs a path is refused on policy grounds only
+ * when one of its own certificates requires an explicit policy
+ * (policyConstraints) and the path is valid for none.
+ *
  * What it refuses that RFC 5280's algorithm does not require, each
  * because a caller of this function is making a trust decision and the
  * alternative is that it makes it wrongly:
@@ -296,12 +335,147 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  *   instead: a certificate issued for e-mail is otherwise a valid TLS
  *   server certificate as far as this function is concerned.
  * @return ::GCERT_OK, ::GCERT_ERR_MISMATCH, ::GCERT_ERR_CORRUPT,
- *   ::GCERT_ERR_UNSUPPORTED, ::GCERT_ERR_LIMIT, or ::GCERT_ERR_INVALID.
+ *   ::GCERT_ERR_UNSUPPORTED, ::GCERT_ERR_LIMIT, ::GCERT_ERR_OOM, or
+ *   ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
     const void * const * mids, const size_t * mid_lens, size_t mid_count,
     const void * anchor, size_t anchor_len, int64_t unix_time,
     unsigned purpose);
+
+/**
+ * Most policies ::GCERT_PolicySet holds. A path whose user-constrained policy
+ * set has more distinct policies than this is ::GCERT_ERR_LIMIT when the
+ * caller asks for the set.
+ */
+#define GCERT_X509_POLICY_SET_MAX 64u
+
+/**
+ * @brief RFC 5280 section 6.1.1's policy inputs to path validation.
+ *
+ * A NULL pointer to this structure, or one that is all zero, means the
+ * defaults: the user-initial-policy-set is any-policy and nothing is
+ * required or inhibited. Those are the inputs ::gcert_x509_path and
+ * ::gcert_chain_build use. A certificate's own policyConstraints and
+ * inhibitAnyPolicy apply whatever the inputs say.
+ *
+ * Each initial policy is an OID's content octets, without the tag and
+ * length, as ::gcert_x509_eku_next reports them (NIST-test-policy-1,
+ * 2.16.840.1.101.3.2.1.48.1, is `60 86 48 01 65 03 02 01 30 01`). A set
+ * of no policies, or one that names anyPolicy (2.5.29.32.0, `55 1D 20
+ * 00`), is any-policy. Duplicates are allowed.
+ */
+typedef struct GCERT_PolicyInputs {
+  const unsigned char * const * initial_policies; ///< user-initial-policy-set: OID content octets; NULL only when @p initial_policy_count is 0.
+  const size_t * initial_policy_lens; ///< Length of each; NULL only when @p initial_policy_count is 0.
+  size_t initial_policy_count;    ///< How many; 0 means any-policy.
+  int initial_explicit_policy;    ///< Nonzero: the path must be valid for at least one policy in the set.
+  int initial_policy_mapping_inhibit; ///< Nonzero: policy mapping is not permitted anywhere in the path.
+  int initial_any_policy_inhibit; ///< Nonzero: anyPolicy in a certificate is not taken as matching every policy.
+} GCERT_PolicyInputs;
+
+/**
+ * @brief The policies a validated path is valid for.
+ *
+ * This is the user-constrained-policy-set: the policies the path is valid
+ * for (the authorities-constrained set) that the caller's initial set
+ * also names, worked out from RFC 5280's valid_policy_tree after section
+ * 6.1.5 (g) the way NIST PKITS section 4.8 describes. When @p any_policy is
+ * 1 the set is any-policy, which happens only when the initial set was
+ * any-policy and every certificate asserted anyPolicy (or inherited it);
+ * @p count is then 0. Otherwise @p count policies follow, each named once,
+ * in no particular order; @p count may be 0, which is a path valid for no
+ * policy (accepted only when nothing required an explicit policy).
+ *
+ * @p explicit_policy is the explicit-policy-indicator: 1 when the inputs or
+ * a certificate's requireExplicitPolicy made a non-empty set a condition
+ * of the path. A path that was accepted with it set has @p any_policy 1
+ * or @p count above 0.
+ *
+ * Each OID is its content octets, pointing into the certificates the
+ * caller passed in or into the caller's initial policies, so the set is
+ * valid as long as those are. Read it with ::gcert_policy_set_next.
+ */
+typedef struct GCERT_PolicySet {
+  int any_policy;                 ///< 1 when the set is any-policy.
+  int explicit_policy;            ///< 1 when the explicit-policy-indicator was set.
+  size_t count;                   ///< Policies in @p oid; 0 when @p any_policy is 1.
+  const unsigned char * oid[GCERT_X509_POLICY_SET_MAX]; ///< Each policy's OID content octets.
+  size_t oid_len[GCERT_X509_POLICY_SET_MAX];            ///< Length of each.
+} GCERT_PolicySet;
+
+/**
+ * @brief ::gcert_x509_path, with RFC 5280 section 6.1's policy inputs and
+ * the policies the path is valid for.
+ *
+ * Everything ::gcert_x509_path checks is checked the same way and first;
+ * then the certificate policies are processed as section 6.1.2 to 6.1.5
+ * say, over the intermediates and the leaf (the anchor is not part of the
+ * path for this, as section 6.1 has it, and its own policy extensions are
+ * not used); then @p purpose. In outline:
+ *
+ * - **The valid_policy_tree** grows a level per certificate from that
+ *   certificate's certificatePolicies, and a certificate without the
+ *   extension ends it. anyPolicy in a certificate matches every expected
+ *   policy while inhibit_anyPolicy has not run out, or, in an intermediate
+ *   that is self-issued, regardless.
+ * - **policyMappings** in an intermediate rewrites what the next
+ *   certificate is expected to assert, unless mapping has been inhibited,
+ *   in which case the mapped policies are deleted from the tree.
+ * - **The counters** explicit_policy, policy_mapping and inhibit_anyPolicy
+ *   start from the inputs, count down at every intermediate that is not
+ *   self-issued, and are lowered by policyConstraints and inhibitAnyPolicy.
+ *   A leaf whose requireExplicitPolicy is 0 sets the indicator.
+ * - **The verdict:** the path is refused, ::GCERT_ERR_MISMATCH, when an
+ *   explicit policy is required and the tree, intersected with the
+ *   caller's initial set, is empty.
+ *
+ * The tree can grow exponentially with the path's length (each mapping can
+ * double it), so every node created is counted against
+ * ::GCERT_Limits::max_policy_nodes and passing it is ::GCERT_ERR_LIMIT: the
+ * tree is never cut short and answered from. Apart from the nodes the work
+ * is a sort of the policy OIDs the path's certificates name, so it is
+ * linear in their size up to a logarithm. A policy OID named twice in one
+ * certificate's certificatePolicies is ::GCERT_ERR_CORRUPT here.
+ *
+ * Memory for the tree comes from @p alloc, and none is kept.
+ *
+ * @param policy The inputs, or NULL for the defaults.
+ * @param limits NULL for the defaults; only ::GCERT_Limits::max_policy_nodes
+ *   is read.
+ * @param alloc NULL for ::gcert_allocator_default.
+ * @param out NULL, or receives the policies the path is valid for. Written
+ *   only on ::GCERT_OK; zeroed on any other result. A set of more than
+ *   ::GCERT_X509_POLICY_SET_MAX policies is ::GCERT_ERR_LIMIT, and only when
+ *   @p out is not NULL.
+ * @return What ::gcert_x509_path returns, and ::GCERT_ERR_OOM; an initial
+ *   policy that is not a well-formed OID is ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_x509_path_policy(const void * leaf, size_t leaf_len,
+    const void * const * mids, const size_t * mid_lens, size_t mid_count,
+    const void * anchor, size_t anchor_len, int64_t unix_time,
+    unsigned purpose, const GCERT_PolicyInputs * policy,
+    const GCERT_Limits * limits, const GCERT_Allocator * alloc,
+    GCERT_PolicySet * out);
+
+/**
+ * @brief Step through the policies in a ::GCERT_PolicySet.
+ *
+ * Start with @p *cursor of 0 and call again with the same variable until
+ * the result is ::GCERT_ERR_FORMAT, which means there are no more. A set
+ * that is any-policy has no entries: tell it apart with
+ * GCERT_PolicySet::any_policy. On any result but ::GCERT_OK, @p *cursor,
+ * @p *oid and @p *len are left as they were.
+ *
+ * @param oid Receives the OID's content octets.
+ * @param len Receives its length, at least 1.
+ * @return ::GCERT_OK; ::GCERT_ERR_FORMAT at the end; ::GCERT_ERR_CORRUPT
+ *   when @p set->count is above ::GCERT_X509_POLICY_SET_MAX, names an
+ *   entry with no OID, or is not 0 in a set that is any-policy; or
+ *   ::GCERT_ERR_INVALID for a null pointer.
+ */
+GCERT_API GCERT_Result gcert_policy_set_next(const GCERT_PolicySet * set,
+    size_t * cursor, const unsigned char ** oid, size_t * len);
 
 /**
  * @brief Report whether two distinguished names are the same name, as RFC

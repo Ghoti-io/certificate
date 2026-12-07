@@ -24,6 +24,7 @@ pkcs12	implemented	openssl	tests/data/vectors/pkcs12.vec
 ip	implemented	python-diff	-
 trust	implemented	self	-
 chain	implemented	openssl-diff	-
+policy	implemented	openssl-diff	-
 revocation	implemented	openssl-diff	-
 key	implemented	openssl-diff	-
 ssh_cert	excluded	none	-

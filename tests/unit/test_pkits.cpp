@@ -3,7 +3,9 @@
  *
  * The NIST Public Key Interoperability Test Suite (PKITS), sections 4.3
  * (verifying name chaining) and 4.13 (name constraints), run through
- * gcert_x509_path, and the section 4.3 CRLs through gcert_crl_check.
+ * gcert_x509_path; sections 4.8 to 4.12 (certificate policies) through
+ * gcert_x509_path_policy with each sub-test's initial inputs; and the
+ * section 4.3 CRLs through gcert_crl_check.
  *
  * The data is fetched and checked by tools/pkits/fetch.sh; without it every
  * test here fails, naming the script, rather than skipping. The paths are
@@ -25,6 +27,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -251,6 +254,352 @@ TEST(Pkits, SectionFourThreeListsMatchTheirIssuersByName) {
     ASSERT_EQ(gcert_crl_check(&ilist, &issuer, &subject, kWhen, nullptr, &out), GCERT_OK) << l.id;
     EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD) << l.id << " " << l.list << ", reason " << out.reason;
   }
+}
+
+/* --- 4.8 to 4.12: certificate policies ----------------------------------- */
+
+namespace {
+
+/** One PKITS policy sub-test: the path, the initial inputs of RFC 5280
+ *  6.1.1, and what PKITS says comes out. */
+struct PolicyRow {
+  const char * id;
+  std::vector<const char *> mids;
+  const char * leaf;
+  std::vector<unsigned> initial;  ///< NIST-test-policy-n; empty is any-policy.
+  bool explicit_policy;           ///< initial-explicit-policy
+  bool inhibit_map;               ///< initial-policy-mapping-inhibit
+  bool inhibit_any;               ///< initial-any-policy-inhibit
+  GCERT_Result want;
+  bool any;                       ///< The user-constrained set is any-policy.
+  std::vector<unsigned> set;      ///< Otherwise these policies.
+  int indicator;                  ///< explicit-policy-indicator.
+};
+
+Bytes nist(unsigned n) {
+  return Bytes{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x02, 0x01, 0x30,
+      static_cast<unsigned char>(n)};
+}
+
+/* Shorthands for the inputs. D is the default settings. */
+struct In {
+  std::vector<unsigned> set;
+  bool e = false, m = false, a = false;
+};
+const In D{};
+In E(std::vector<unsigned> s = {}) { return In{std::move(s), true, false, false}; }
+In U(std::vector<unsigned> s) { return In{std::move(s), false, false, false}; }
+const In M{{}, false, true, false};
+const In A{{}, false, false, true};
+
+PolicyRow ok(const char * id, std::vector<const char *> mids, const char * leaf, const In & in,
+    std::vector<unsigned> set, int indicator) {
+  return PolicyRow{id, std::move(mids), leaf, in.set, in.e, in.m, in.a, OK, false,
+      std::move(set), indicator};
+}
+
+PolicyRow any(const char * id, std::vector<const char *> mids, const char * leaf, const In & in,
+    int indicator) {
+  return PolicyRow{id, std::move(mids), leaf, in.set, in.e, in.m, in.a, OK, true, {}, indicator};
+}
+
+PolicyRow no(const char * id, std::vector<const char *> mids, const char * leaf, const In & in,
+    GCERT_Result why = NO) {
+  return PolicyRow{id, std::move(mids), leaf, in.set, in.e, in.m, in.a, why, false, {}, -1};
+}
+
+/* The certificates the paths share. */
+const char * const GOOD = "GoodCACert.crt";
+const char * const P12 = "PoliciesP12CACert.crt";
+const char * const P123 = "PoliciesP123CACert.crt";
+const char * const ANY = "anyPolicyCACert.crt";
+const std::vector<const char *> REP2{"requireExplicitPolicy2CACert.crt",
+    "requireExplicitPolicy2SelfIssuedCACert.crt"};
+const std::vector<const char *> MAP13{"P12Mapping1to3CACert.crt", "P12Mapping1to3subCACert.crt",
+    "P12Mapping1to3subsubCACert.crt"};
+const std::vector<const char *> MAP1234{"P1Mapping1to234CACert.crt",
+    "P1Mapping1to234subCACert.crt"};
+const std::vector<const char *> PANY{GOOD, "GoodsubCAPanyPolicyMapping1to2CACert.crt"};
+const char * const IPM12 = "inhibitPolicyMapping1P12CACert.crt";
+const char * const IPM12S = "inhibitPolicyMapping1P12subCACert.crt";
+const char * const IPM12SS = "inhibitPolicyMapping1P12subsubCACert.crt";
+const std::vector<const char *> IPM1{"inhibitPolicyMapping1P1CACert.crt",
+    "inhibitPolicyMapping1P1SelfIssuedCACert.crt", "inhibitPolicyMapping1P1subCACert.crt"};
+const char * const IAP1 = "inhibitAnyPolicy1CACert.crt";
+const char * const IAP1SI = "inhibitAnyPolicy1SelfIssuedCACert.crt";
+const char * const IAP1S2 = "inhibitAnyPolicy1subCA2Cert.crt";
+
+std::vector<const char *> plus(std::vector<const char *> v, const char * last) {
+  v.push_back(last);
+  return v;
+}
+
+std::vector<const char *> rep(const char * n) {
+  std::string b = std::string("requireExplicitPolicy") + n;
+  static std::vector<std::string> keep;
+  std::vector<const char *> out;
+  for (const char * s : {"CACert.crt", "subCACert.crt", "subsubCACert.crt",
+           "subsubsubCACert.crt"}) {
+    keep.push_back(b + s);
+  }
+  for (size_t i = keep.size() - 4; i < keep.size(); i++) {
+    out.push_back(keep[i].c_str());
+  }
+  return out;
+}
+
+const std::vector<PolicyRow> & policy_rows() {
+  static const std::vector<PolicyRow> r = [] {
+    std::vector<PolicyRow> v = {
+      /* 4.8: certificate policies. */
+      ok("4.8.1", {GOOD}, "ValidCertificatePathTest1EE.crt", D, {1}, 0),
+      ok("4.8.1.1", {GOOD}, "ValidCertificatePathTest1EE.crt", E(), {1}, 1),
+      ok("4.8.1.2", {GOOD}, "ValidCertificatePathTest1EE.crt", E({1}), {1}, 1),
+      no("4.8.1.3", {GOOD}, "ValidCertificatePathTest1EE.crt", E({2})),
+      ok("4.8.1.4", {GOOD}, "ValidCertificatePathTest1EE.crt", E({1, 2}), {1}, 1),
+      ok("4.8.2.1", {"NoPoliciesCACert.crt"}, "AllCertificatesNoPoliciesTest2EE.crt", D, {}, 0),
+      no("4.8.2.2", {"NoPoliciesCACert.crt"}, "AllCertificatesNoPoliciesTest2EE.crt", E()),
+      ok("4.8.3.1", {GOOD, "PoliciesP2subCACert.crt"}, "DifferentPoliciesTest3EE.crt", D, {}, 0),
+      no("4.8.3.2", {GOOD, "PoliciesP2subCACert.crt"}, "DifferentPoliciesTest3EE.crt", E()),
+      no("4.8.3.3", {GOOD, "PoliciesP2subCACert.crt"}, "DifferentPoliciesTest3EE.crt",
+          E({1, 2})),
+      no("4.8.4", {GOOD, "GoodsubCACert.crt"}, "DifferentPoliciesTest4EE.crt", D),
+      no("4.8.5", {GOOD, "PoliciesP2subCA2Cert.crt"}, "DifferentPoliciesTest5EE.crt", D),
+      ok("4.8.6.1", {"PoliciesP1234CACert.crt", "PoliciesP1234subCAP123Cert.crt",
+          "PoliciesP1234subsubCAP123P12Cert.crt"}, "OverlappingPoliciesTest6EE.crt", D, {1}, 1),
+      ok("4.8.6.2", {"PoliciesP1234CACert.crt", "PoliciesP1234subCAP123Cert.crt",
+          "PoliciesP1234subsubCAP123P12Cert.crt"}, "OverlappingPoliciesTest6EE.crt", U({1}),
+          {1}, 1),
+      no("4.8.6.3", {"PoliciesP1234CACert.crt", "PoliciesP1234subCAP123Cert.crt",
+          "PoliciesP1234subsubCAP123P12Cert.crt"}, "OverlappingPoliciesTest6EE.crt", U({2})),
+      no("4.8.7", {P123, "PoliciesP123subCAP12Cert.crt", "PoliciesP123subsubCAP12P1Cert.crt"},
+          "DifferentPoliciesTest7EE.crt", D),
+      no("4.8.8", {P12, "PoliciesP12subCAP1Cert.crt", "PoliciesP12subsubCAP1P2Cert.crt"},
+          "DifferentPoliciesTest8EE.crt", D),
+      no("4.8.9", {P123, "PoliciesP123subCAP12Cert.crt", "PoliciesP123subsubCAP12P2Cert.crt",
+          "PoliciesP123subsubsubCAP12P2P1Cert.crt"}, "DifferentPoliciesTest9EE.crt", D),
+      ok("4.8.10.1", {P12}, "AllCertificatesSamePoliciesTest10EE.crt", D, {1, 2}, 1),
+      ok("4.8.10.2", {P12}, "AllCertificatesSamePoliciesTest10EE.crt", U({1}), {1}, 1),
+      ok("4.8.10.3", {P12}, "AllCertificatesSamePoliciesTest10EE.crt", U({2}), {2}, 1),
+      any("4.8.11.1", {ANY}, "AllCertificatesanyPolicyTest11EE.crt", D, 1),
+      ok("4.8.11.2", {ANY}, "AllCertificatesanyPolicyTest11EE.crt", U({1}), {1}, 1),
+      no("4.8.12", {"PoliciesP3CACert.crt"}, "DifferentPoliciesTest12EE.crt", D),
+      ok("4.8.13", {P123}, "AllCertificatesSamePoliciesTest13EE.crt", D, {1, 2, 3}, 1),
+      ok("4.8.13.1", {P123}, "AllCertificatesSamePoliciesTest13EE.crt", U({1}), {1}, 1),
+      ok("4.8.13.2", {P123}, "AllCertificatesSamePoliciesTest13EE.crt", U({2}), {2}, 1),
+      ok("4.8.13.3", {P123}, "AllCertificatesSamePoliciesTest13EE.crt", U({3}), {3}, 1),
+      ok("4.8.14", {ANY}, "AnyPolicyTest14EE.crt", D, {1}, 1),
+      ok("4.8.14.1", {ANY}, "AnyPolicyTest14EE.crt", U({1}), {1}, 1),
+      no("4.8.14.2", {ANY}, "AnyPolicyTest14EE.crt", U({2})),
+      ok("4.8.15", {}, "UserNoticeQualifierTest15EE.crt", D, {1}, 0),
+      ok("4.8.15e", {}, "UserNoticeQualifierTest15EE.crt", E(), {1}, 1),
+      no("4.8.15e2", {}, "UserNoticeQualifierTest15EE.crt", E({2})),
+      ok("4.8.16", {GOOD}, "UserNoticeQualifierTest16EE.crt", D, {1}, 0),
+      no("4.8.16e2", {GOOD}, "UserNoticeQualifierTest16EE.crt", E({2})),
+      ok("4.8.17", {GOOD}, "UserNoticeQualifierTest17EE.crt", D, {1}, 0),
+      no("4.8.17e2", {GOOD}, "UserNoticeQualifierTest17EE.crt", E({2})),
+      ok("4.8.18", {P12}, "UserNoticeQualifierTest18EE.crt", D, {1, 2}, 1),
+      ok("4.8.18.1", {P12}, "UserNoticeQualifierTest18EE.crt", U({1}), {1}, 1),
+      ok("4.8.18.2", {P12}, "UserNoticeQualifierTest18EE.crt", U({2}), {2}, 1),
+      ok("4.8.19", {}, "UserNoticeQualifierTest19EE.crt", D, {1}, 0),
+      no("4.8.19e2", {}, "UserNoticeQualifierTest19EE.crt", E({2})),
+      ok("4.8.20", {GOOD}, "CPSPointerQualifierTest20EE.crt", D, {1}, 0),
+      ok("4.8.20e", {GOOD}, "CPSPointerQualifierTest20EE.crt", E(), {1}, 1),
+      no("4.8.20e2", {GOOD}, "CPSPointerQualifierTest20EE.crt", E({2})),
+      /* 4.9: requireExplicitPolicy. */
+      ok("4.9.1", rep("10"), "ValidrequireExplicitPolicyTest1EE.crt", D, {}, 0),
+      ok("4.9.2", rep("5"), "ValidrequireExplicitPolicyTest2EE.crt", D, {}, 0),
+      no("4.9.3", rep("4"), "InvalidrequireExplicitPolicyTest3EE.crt", D),
+      ok("4.9.4", rep("0"), "ValidrequireExplicitPolicyTest4EE.crt", D, {1}, 1),
+      no("4.9.5", {"requireExplicitPolicy7CACert.crt", "requireExplicitPolicy7subCARE2Cert.crt",
+          "requireExplicitPolicy7subsubCARE2RE4Cert.crt",
+          "requireExplicitPolicy7subsubsubCARE2RE4Cert.crt"},
+          "InvalidrequireExplicitPolicyTest5EE.crt", D),
+      ok("4.9.6", REP2, "ValidSelfIssuedrequireExplicitPolicyTest6EE.crt", D, {}, 0),
+      no("4.9.7", plus(REP2, "requireExplicitPolicy2subCACert.crt"),
+          "InvalidSelfIssuedrequireExplicitPolicyTest7EE.crt", D),
+      no("4.9.8", plus(plus(REP2, "requireExplicitPolicy2subCACert.crt"),
+          "requireExplicitPolicy2SelfIssuedsubCACert.crt"),
+          "InvalidSelfIssuedrequireExplicitPolicyTest8EE.crt", D),
+      /* 4.10: policy mappings. */
+      ok("4.10.1", {"Mapping1to2CACert.crt"}, "ValidPolicyMappingTest1EE.crt", D, {1}, 1),
+      ok("4.10.1.1", {"Mapping1to2CACert.crt"}, "ValidPolicyMappingTest1EE.crt", U({1}), {1}, 1),
+      no("4.10.1.2", {"Mapping1to2CACert.crt"}, "ValidPolicyMappingTest1EE.crt", U({2})),
+      no("4.10.1.3", {"Mapping1to2CACert.crt"}, "ValidPolicyMappingTest1EE.crt", M),
+      no("4.10.2.1", {"Mapping1to2CACert.crt"}, "InvalidPolicyMappingTest2EE.crt", D),
+      no("4.10.2.2", {"Mapping1to2CACert.crt"}, "InvalidPolicyMappingTest2EE.crt", M),
+      ok("4.10.3", MAP13, "ValidPolicyMappingTest3EE.crt", D, {2}, 1),
+      no("4.10.3.1", MAP13, "ValidPolicyMappingTest3EE.crt", U({1})),
+      ok("4.10.3.2", MAP13, "ValidPolicyMappingTest3EE.crt", U({2}), {2}, 1),
+      no("4.10.4", MAP13, "InvalidPolicyMappingTest4EE.crt", D),
+      ok("4.10.5", MAP1234, "ValidPolicyMappingTest5EE.crt", D, {1}, 1),
+      ok("4.10.5.1", MAP1234, "ValidPolicyMappingTest5EE.crt", U({1}), {1}, 1),
+      no("4.10.5.2", MAP1234, "ValidPolicyMappingTest5EE.crt", U({6})),
+      ok("4.10.6", MAP1234, "ValidPolicyMappingTest6EE.crt", D, {1}, 1),
+      ok("4.10.6.1", MAP1234, "ValidPolicyMappingTest6EE.crt", U({1}), {1}, 1),
+      no("4.10.6.2", MAP1234, "ValidPolicyMappingTest6EE.crt", U({6})),
+      /* A mapping from or to anyPolicy is refused when the certificate is
+       * parsed (RFC 5280 4.2.1.5 forbids it in the extension itself). */
+      no("4.10.7", {"MappingFromanyPolicyCACert.crt"}, "InvalidMappingFromanyPolicyTest7EE.crt",
+          D, GCERT_ERR_CORRUPT),
+      no("4.10.8", {"MappingToanyPolicyCACert.crt"}, "InvalidMappingToanyPolicyTest8EE.crt", D,
+          GCERT_ERR_CORRUPT),
+      ok("4.10.9", {"PanyPolicyMapping1to2CACert.crt"}, "ValidPolicyMappingTest9EE.crt", D,
+          {1}, 1),
+      no("4.10.10", PANY, "InvalidPolicyMappingTest10EE.crt", D),
+      ok("4.10.11", PANY, "ValidPolicyMappingTest11EE.crt", D, {1}, 1),
+      ok("4.10.12", {"P12Mapping1to3CACert.crt"}, "ValidPolicyMappingTest12EE.crt", D,
+          {1, 2}, 1),
+      ok("4.10.12.1", {"P12Mapping1to3CACert.crt"}, "ValidPolicyMappingTest12EE.crt", U({1}),
+          {1}, 1),
+      ok("4.10.12.2", {"P12Mapping1to3CACert.crt"}, "ValidPolicyMappingTest12EE.crt", U({2}),
+          {2}, 1),
+      ok("4.10.13", {"P1anyPolicyMapping1to2CACert.crt"}, "ValidPolicyMappingTest13EE.crt", D,
+          {1}, 1),
+      ok("4.10.14", {"P1anyPolicyMapping1to2CACert.crt"}, "ValidPolicyMappingTest14EE.crt", D,
+          {1}, 1),
+      /* 4.11: inhibitPolicyMapping. */
+      no("4.11.1", {"inhibitPolicyMapping0CACert.crt", "inhibitPolicyMapping0subCACert.crt"},
+          "InvalidinhibitPolicyMappingTest1EE.crt", D),
+      ok("4.11.2", {IPM12, IPM12S}, "ValidinhibitPolicyMappingTest2EE.crt", D, {1}, 1),
+      no("4.11.3", {IPM12, IPM12S, IPM12SS}, "InvalidinhibitPolicyMappingTest3EE.crt", D),
+      ok("4.11.4", {IPM12, IPM12S, IPM12SS}, "ValidinhibitPolicyMappingTest4EE.crt", D, {2}, 1),
+      no("4.11.5", {"inhibitPolicyMapping5CACert.crt", "inhibitPolicyMapping5subCACert.crt",
+          "inhibitPolicyMapping5subsubCACert.crt", "inhibitPolicyMapping5subsubsubCACert.crt"},
+          "InvalidinhibitPolicyMappingTest5EE.crt", D),
+      no("4.11.6", {IPM12, "inhibitPolicyMapping1P12subCAIPM5Cert.crt",
+          "inhibitPolicyMapping1P12subsubCAIPM5Cert.crt"},
+          "InvalidinhibitPolicyMappingTest6EE.crt", D),
+      ok("4.11.7", IPM1, "ValidSelfIssuedinhibitPolicyMappingTest7EE.crt", D, {1}, 1),
+      no("4.11.8", plus(IPM1, "inhibitPolicyMapping1P1subsubCACert.crt"),
+          "InvalidSelfIssuedinhibitPolicyMappingTest8EE.crt", D),
+      no("4.11.9", plus(IPM1, "inhibitPolicyMapping1P1subsubCACert.crt"),
+          "InvalidSelfIssuedinhibitPolicyMappingTest9EE.crt", D),
+      no("4.11.10", plus(IPM1, "inhibitPolicyMapping1P1SelfIssuedsubCACert.crt"),
+          "InvalidSelfIssuedinhibitPolicyMappingTest10EE.crt", D),
+      no("4.11.11", plus(IPM1, "inhibitPolicyMapping1P1SelfIssuedsubCACert.crt"),
+          "InvalidSelfIssuedinhibitPolicyMappingTest11EE.crt", D),
+      /* 4.12: inhibitAnyPolicy. */
+      no("4.12.1", {"inhibitAnyPolicy0CACert.crt"}, "InvalidinhibitAnyPolicyTest1EE.crt", D),
+      ok("4.12.2", {"inhibitAnyPolicy0CACert.crt"}, "ValidinhibitAnyPolicyTest2EE.crt", D,
+          {1}, 1),
+      ok("4.12.3.1", {IAP1, "inhibitAnyPolicy1subCA1Cert.crt"}, "inhibitAnyPolicyTest3EE.crt",
+          D, {1}, 1),
+      no("4.12.3.2", {IAP1, "inhibitAnyPolicy1subCA1Cert.crt"}, "inhibitAnyPolicyTest3EE.crt",
+          A),
+      no("4.12.4", {IAP1, "inhibitAnyPolicy1subCA1Cert.crt"},
+          "InvalidinhibitAnyPolicyTest4EE.crt", D),
+      no("4.12.5", {"inhibitAnyPolicy5CACert.crt", "inhibitAnyPolicy5subCACert.crt",
+          "inhibitAnyPolicy5subsubCACert.crt"}, "InvalidinhibitAnyPolicyTest5EE.crt", D),
+      no("4.12.6", {IAP1, "inhibitAnyPolicy1subCAIAP5Cert.crt"},
+          "InvalidinhibitAnyPolicyTest6EE.crt", D),
+      ok("4.12.7", {IAP1, IAP1SI, IAP1S2}, "ValidSelfIssuedinhibitAnyPolicyTest7EE.crt", D,
+          {1}, 1),
+      no("4.12.8", {IAP1, IAP1SI, IAP1S2, "inhibitAnyPolicy1subsubCA2Cert.crt"},
+          "InvalidSelfIssuedinhibitAnyPolicyTest8EE.crt", D),
+      ok("4.12.9", {IAP1, IAP1SI, IAP1S2, "inhibitAnyPolicy1SelfIssuedsubCA2Cert.crt"},
+          "ValidSelfIssuedinhibitAnyPolicyTest9EE.crt", D, {1}, 1),
+      no("4.12.10", {IAP1, IAP1SI, IAP1S2}, "InvalidSelfIssuedinhibitAnyPolicyTest10EE.crt", D),
+    };
+    return v;
+  }();
+  return r;
+}
+
+}  // namespace
+
+/* Every sub-test PKITS recommends for 4.8 to 4.12, and the default settings
+ * for each test whose sub-tests leave them out, with the verdict, the
+ * user-constrained-policy-set and the explicit-policy-indicator PKITS
+ * gives. No row is refused for a reason of this library's own; 4.10.7 and
+ * 4.10.8 are refused when their CA certificate is parsed, as
+ * GCERT_ERR_CORRUPT rather than at the policy step. */
+TEST(Pkits, CertificatePolicies) {
+  Bytes anchor = cert(kAnchor);
+  size_t accepted = 0;
+  size_t refused = 0;
+  for (const PolicyRow & row : policy_rows()) {
+    Bytes leaf = cert(row.leaf);
+    std::vector<Bytes> mids;
+    for (const char * m : row.mids) {
+      mids.push_back(cert(m));
+    }
+    std::vector<const void *> ptrs;
+    std::vector<size_t> lens;
+    for (const Bytes & m : mids) {
+      ptrs.push_back(m.data());
+      lens.push_back(m.size());
+    }
+    std::vector<Bytes> oids;
+    for (unsigned n : row.initial) {
+      oids.push_back(nist(n));
+    }
+    std::vector<const unsigned char *> optrs;
+    std::vector<size_t> olens;
+    for (const Bytes & o : oids) {
+      optrs.push_back(o.data());
+      olens.push_back(o.size());
+    }
+    GCERT_PolicyInputs in{};
+    in.initial_policies = optrs.empty() ? nullptr : optrs.data();
+    in.initial_policy_lens = olens.empty() ? nullptr : olens.data();
+    in.initial_policy_count = oids.size();
+    in.initial_explicit_policy = row.explicit_policy;
+    in.initial_policy_mapping_inhibit = row.inhibit_map;
+    in.initial_any_policy_inhibit = row.inhibit_any;
+    GCERT_PolicySet s;
+    GCERT_Result got = gcert_x509_path_policy(leaf.data(), leaf.size(),
+        ptrs.empty() ? nullptr : ptrs.data(), lens.empty() ? nullptr : lens.data(), mids.size(),
+        anchor.data(), anchor.size(), kWhen, 0, &in, nullptr, nullptr, &s);
+    EXPECT_EQ(got, row.want) << row.id << " " << row.leaf << ": " << gcert_result_string(got);
+    if (got != GCERT_OK || row.want != GCERT_OK) {
+      refused += got != GCERT_OK;
+      continue;
+    }
+    accepted++;
+    EXPECT_EQ(s.any_policy, row.any ? 1 : 0) << row.id;
+    std::set<Bytes> want;
+    for (unsigned n : row.set) {
+      want.insert(nist(n));
+    }
+    std::set<Bytes> have;
+    size_t cursor = 0;
+    const unsigned char * oid = nullptr;
+    size_t len = 0;
+    while (gcert_policy_set_next(&s, &cursor, &oid, &len) == GCERT_OK) {
+      have.insert(Bytes(oid, oid + len));
+    }
+    EXPECT_EQ(have, want) << row.id;
+    EXPECT_EQ(have.size(), s.count) << row.id;
+    if (row.indicator >= 0) {
+      EXPECT_EQ(s.explicit_policy, row.indicator) << row.id;
+    }
+    /* The path check without the set gives the same verdict. */
+    EXPECT_EQ(gcert_x509_path_policy(leaf.data(), leaf.size(),
+        ptrs.empty() ? nullptr : ptrs.data(), lens.empty() ? nullptr : lens.data(), mids.size(),
+        anchor.data(), anchor.size(), kWhen, 0, &in, nullptr, nullptr, nullptr), GCERT_OK)
+        << row.id;
+  }
+  EXPECT_EQ(accepted, 55u);
+  EXPECT_EQ(refused, 47u);
+  EXPECT_EQ(policy_rows().size(), 102u);
+}
+
+/* Through gcert_x509_path, which runs the default settings: every default
+ * row's verdict, so a caller who never asks about policies gets PKITS's
+ * answer for a path whose certificates constrain them. */
+TEST(Pkits, CertificatePoliciesUnderTheDefaultEntryPoint) {
+  Bytes anchor = cert(kAnchor);
+  size_t n = 0;
+  for (const PolicyRow & row : policy_rows()) {
+    if (!row.initial.empty() || row.explicit_policy || row.inhibit_map || row.inhibit_any) {
+      continue;
+    }
+    Row plain{row.id, row.want == OK, row.want, row.mids, row.leaf};
+    EXPECT_EQ(run(plain), row.want) << row.id;
+    n++;
+  }
+  EXPECT_GT(n, 50u);
 }
 
 int main(int argc, char ** argv) {

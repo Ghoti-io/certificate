@@ -135,6 +135,7 @@ SELFTEST_EXCLUDED = {
     "ocsp": "parses only; its known answer is a fixture",
     "key": "loads and signs; its known answers are the signature round trips in test_key.cpp against signatures OpenSSL wrote (tests/data/keys)",
     "chain": "a search whose verdict is gcert_x509_path's; its tests build hierarchies",
+    "policy": "a tree over a path's own certificates; its known answers are PKITS 4.8 to 4.12 and the hierarchies test_certificate_policies.cpp builds",
     "trust": "a container of caller-supplied certificates; nothing here has a known answer of its own",
 }
 
@@ -219,7 +220,8 @@ def main():
         "gcert_crl_check", "gcert_ocsp_check", "gcert_revocation_policy_default",
         "gcert_revocation_verdict", "gcert_x509_verify_signature",
         "gcert_x509_san_next", "gcert_x509_name_attr", "gcert_x509_eku_next",
-        "gcert_x509_name_equal",
+        "gcert_x509_name_equal", "gcert_x509_path_policy", "gcert_chain_build_policy",
+        "gcert_policy_set_next",
         "gcert_key_from_pkcs8", "gcert_key_from_pem", "gcert_key_free", "gcert_key_kind",
         "gcert_key_matches", "gcert_key_public", "gcert_key_scheme_fits", "gcert_key_sign",
         "gcert_key_scheme_fits_tls12", "gcert_key_sign_tls12",

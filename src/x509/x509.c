@@ -32,10 +32,12 @@
 #include <ghoti.io/security/ecdsa_p384.h>
 #include <ghoti.io/security/ed25519.h>
 #include <ghoti.io/security/rsa.h>
+#include <ghoti.io/certificate/allocator.h>
 #include <ghoti.io/certificate/x509.h>
 
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
+#include "policy_int.h"
 #include "signed.h"
 
 #include <string.h>
@@ -61,6 +63,9 @@ static const unsigned char OID_SKI[] = {0x55, 0x1d, 0x0e};
 static const unsigned char OID_AKI[] = {0x55, 0x1d, 0x23};
 static const unsigned char OID_EKU[] = {0x55, 0x1d, 0x25};
 static const unsigned char OID_CP[] = {0x55, 0x1d, 0x20};
+static const unsigned char OID_PM[] = {0x55, 0x1d, 0x21};
+static const unsigned char OID_PCONS[] = {0x55, 0x1d, 0x24};
+static const unsigned char OID_IAP[] = {0x55, 0x1d, 0x36};
 /* id-kp-* under 1.3.6.1.5.5.7.3, and anyExtendedKeyUsage at 2.5.29.37.0. */
 static const unsigned char OID_KP_SERVER[] = {
   0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01
@@ -90,7 +95,10 @@ enum {
   SEEN_SKI = 16u,
   SEEN_AKI = 32u,
   SEEN_EKU = 64u,
-  SEEN_CP = 128u
+  SEEN_CP = 128u,
+  SEEN_PM = 256u,
+  SEEN_PCONS = 512u,
+  SEEN_IAP = 1024u
 };
 
 static void clear_cert(GCERT_X509 * out) {
@@ -699,49 +707,6 @@ static GCERT_Result apply_one_nc(const GCERT_X509 * cert, const unsigned char * 
   return GCERT_OK;
 }
 
-/* certificatePolicies: read for shape, not enforced. The one caller left
- * after extendedKeyUsage got a parser of its own. */
-static GCERT_Result policy_seq(const unsigned char * p, size_t n) {
-  GCERT_Der seq;
-  GCERT_Result result;
-  const unsigned char * cursor;
-  size_t left;
-
-  result = whole(p, n, &seq);
-  if (result != GCERT_OK || !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16)) {
-    return GCERT_ERR_CORRUPT;
-  }
-  cursor = seq.value;
-  left = seq.value_len;
-  if (left == 0) {
-    return GCERT_ERR_CORRUPT;
-  }
-  while (left != 0) {
-    GCERT_Der field;
-    const unsigned char * ip;
-    size_t ileft;
-    GCERT_Der oid;
-    result = gcert_der_next(&cursor, &left, &field);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    if (!gcert_der_is(&field, GCERT_DER_UNIVERSAL, 1, 16)) {
-      return GCERT_ERR_CORRUPT;
-    }
-    ip = field.value;
-    ileft = field.value_len;
-    result = gcert_der_next(&ip, &ileft, &oid);
-    if (result != GCERT_OK || gcert_der_oid_ok(&oid) != GCERT_OK) {
-      return GCERT_ERR_CORRUPT;
-    }
-    result = walk_ok(ip, ileft);
-    if (result != GCERT_OK) {
-      return result;
-    }
-  }
-  return GCERT_OK;
-}
-
 /* AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] OCTET STRING OPTIONAL,
  * authorityCertIssuer [1] ..., authorityCertSerialNumber [2] ... }. Only the
  * key identifier is kept, which is what a chain builder matches on. The
@@ -897,7 +862,20 @@ static GCERT_Result parse_extensions(const unsigned char * p, size_t n,
       result = parse_eku(value.value, value.value_len, critical, out);
     } else if (gcert_der_oid_is(&oid, OID_CP, sizeof OID_CP)) {
       flag = SEEN_CP;
-      result = policy_seq(value.value, value.value_len);
+      result = gcert_policy_check_policies(value.value, value.value_len);
+      out->policies = value.value;
+      out->policies_len = value.value_len;
+    } else if (gcert_der_oid_is(&oid, OID_PM, sizeof OID_PM)) {
+      flag = SEEN_PM;
+      result = gcert_policy_check_mappings(value.value, value.value_len);
+      out->policy_mappings = value.value;
+      out->policy_mappings_len = value.value_len;
+    } else if (gcert_der_oid_is(&oid, OID_PCONS, sizeof OID_PCONS)) {
+      flag = SEEN_PCONS;
+      result = gcert_policy_parse_constraints(value.value, value.value_len, out);
+    } else if (gcert_der_oid_is(&oid, OID_IAP, sizeof OID_IAP)) {
+      flag = SEEN_IAP;
+      result = gcert_policy_parse_inhibit_any(value.value, value.value_len, out);
     } else if (critical) {
       return GCERT_ERR_UNSUPPORTED;
     } else {
@@ -1281,22 +1259,47 @@ GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
     const void * const * mids, const size_t * mid_lens, size_t mid_count,
     const void * anchor, size_t anchor_len, int64_t unix_time,
     unsigned purpose) {
+  return gcert_x509_path_policy(leaf, leaf_len, mids, mid_lens, mid_count, anchor,
+      anchor_len, unix_time, purpose, NULL, NULL, NULL, NULL);
+}
+
+GCERT_Result gcert_x509_path_policy(const void * leaf, size_t leaf_len,
+    const void * const * mids, const size_t * mid_lens, size_t mid_count,
+    const void * anchor, size_t anchor_len, int64_t unix_time,
+    unsigned purpose, const GCERT_PolicyInputs * policy,
+    const GCERT_Limits * limits, const GCERT_Allocator * alloc,
+    GCERT_PolicySet * out) {
   GCERT_X509 trust;
   GCERT_X509 chain[GCERT_X509_CHAIN_MAX];
   GCERT_X509 end;
   GCERT_Result result;
   const GCERT_X509 * prior[GCERT_X509_CHAIN_MAX + 1u];
+  int prior_si[GCERT_X509_CHAIN_MAX + 1u];
+  uint32_t max_nodes;
   size_t prior_n;
   size_t i;
   int room;
   int si;
 
+  if (out != NULL) {
+    memset(out, 0, sizeof *out);
+  }
   if (leaf == NULL || anchor == NULL || (mids == NULL && mid_count != 0) ||
       (mid_lens == NULL && mid_count != 0)) {
     return GCERT_ERR_INVALID;
   }
+  if (gcert_policy_inputs_ok(policy) != GCERT_OK) {
+    return GCERT_ERR_INVALID;
+  }
   if (mid_count > GCERT_X509_CHAIN_MAX) {
     return GCERT_ERR_LIMIT;
+  }
+  max_nodes = limits != NULL ? limits->max_policy_nodes : 0u;
+  if (max_nodes == 0) {
+    max_nodes = GCERT_POLICY_NODES_DEFAULT;
+  }
+  if (alloc == NULL) {
+    alloc = gcert_allocator_default();
   }
   result = gcert_x509_parse(anchor, anchor_len, &trust);
   if (result != GCERT_OK) {
@@ -1345,6 +1348,7 @@ GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
     if (chain[i].path_len_set && (room < 0 || (int)chain[i].path_len < room)) {
       room = (int)chain[i].path_len;
     }
+    prior_si[prior_n] = si;
     prior[prior_n++] = &chain[i];
   }
   result = gcert_x509_parse(leaf, leaf_len, &end);
@@ -1355,9 +1359,41 @@ GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
   if (result != GCERT_OK) {
     return result;
   }
-  if (purpose != 0) {
-    return gcert_x509_purpose(&end, purpose);
+  /* RFC 5280 section 6.1's policy processing runs over the certificates
+   * below the anchor: prior[1..] and the leaf. */
+  prior_si[prior_n] = 0;
+  prior[prior_n] = &end;
+  result = gcert_policy_process(&prior[1], &prior_si[1], prior_n, policy, max_nodes,
+      alloc, out);
+  if (result != GCERT_OK) {
+    return result;
   }
+  if (purpose != 0) {
+    result = gcert_x509_purpose(&end, purpose);
+    if (result != GCERT_OK && out != NULL) {
+      memset(out, 0, sizeof *out);
+    }
+  }
+  return result;
+}
+
+GCERT_Result gcert_policy_set_next(const GCERT_PolicySet * set, size_t * cursor,
+    const unsigned char ** oid, size_t * len) {
+  if (set == NULL || cursor == NULL || oid == NULL || len == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  if (set->count > GCERT_X509_POLICY_SET_MAX || (set->any_policy && set->count != 0)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (*cursor >= set->count) {
+    return GCERT_ERR_FORMAT;
+  }
+  if (set->oid[*cursor] == NULL || set->oid_len[*cursor] == 0) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *oid = set->oid[*cursor];
+  *len = set->oid_len[*cursor];
+  (*cursor)++;
   return GCERT_OK;
 }
 
