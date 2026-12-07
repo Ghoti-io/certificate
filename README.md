@@ -26,7 +26,7 @@ next to the function.
 | PEM | The first block in, and one block out. |
 | PKCS#8 | An unencrypted key, or PBES2. PBES1 is opened so an old key can be read. A new encrypted key is PBES2 with AES. |
 | PKCS#12 | A PFX, and it must carry a MacData: an archive with none is unauthenticated and is refused. A new encrypted bag is PBES2 with AES. The older schemes are opened so an old archive can be read. |
-| X.509 | One certificate, a signature check, and a path the caller has already arranged, at a time the caller supplies. The path refuses MD5 and SHA-1, an RSA key below 2048 bits, and an expired anchor, checks the leaf's extendedKeyUsage against a purpose the caller names, and applies name constraints on every form RFC 5280 defines a comparison for (directoryName, dNSName, rfc822Name and RFC 9598 mailboxes, URI, iPAddress), refusing a certificate that carries a name of a form it does not compare only when that form is constrained. Distinguished names are compared as RFC 5280 section 7.1 and RFC 4518 say, everywhere one is compared, by one function that is also public. |
+| X.509 | One certificate, a signature check, and a path the caller has already arranged, at a time the caller supplies. The path refuses MD5 and SHA-1, an RSA key below 2048 bits, and an expired anchor, checks the leaf's extendedKeyUsage against a purpose the caller names (and reports every purpose it lists by OID, for a caller matching a purpose that has no named bit), and applies name constraints on every form RFC 5280 defines a comparison for (directoryName, dNSName, rfc822Name and RFC 9598 mailboxes, URI, iPAddress), refusing a certificate that carries a name of a form it does not compare only when that form is constrained. Distinguished names are compared as RFC 5280 section 7.1 and RFC 4518 say, everywhere one is compared, by one function that is also public. |
 | Issuance | A certificate signed with P-256, P-384, Ed25519, or RSA, carrying a basicConstraints, a subjectAltName with a name, an address, a URI and a mailbox, and the key identifiers. |
 | Trust store | A set of anchors, from DER, a PEM bundle, a file, or the operating system's list (a file on Unix, the ROOT store on Windows), found by subject with the key identifiers breaking ties. A bundle load counts what it could not read and carries on. |
 | Path building | From a peer's chain in any order, with extras and gaps: the trust anchors first, then the pool, every candidate that reaches an anchor handed to the path check, whose verdict is the answer. The pool and the search are bounded. A refusal says why. |
@@ -173,7 +173,7 @@ umbrella.
 
 - **`der.h`**, **`pem.h`** — the two encodings everything else sits on. `gcert_pem_next` walks a bundle.
 - **`pkcs8.h`**, **`pkcs12.h`** — a private key, and an archive holding one.
-- **`x509.h`**, **`crl.h`**, **`ocsp.h`** — a certificate, a revocation list, and a response.
+- **`x509.h`**, **`crl.h`**, **`ocsp.h`** — a certificate and its path (name constraints, certificate policies, the comparison of names, extendedKeyUsage by purpose or by OID), a revocation list, and a response.
 - **`trust.h`**, **`chain.h`** — a set of anchors, and a path from a peer's certificates to one.
 - **`names.h`**, **`identity.h`** — whether a certificate names what you were given, and who it names.
 - **`revocation.h`** — the checks that make a CRL or an OCSP response count, and the decision.
@@ -213,22 +213,45 @@ as RFC 9525 has them, identity extraction, the revocation checks and their
 decision, and keys that sign by scheme. Since then, ECDSA certificate
 signatures are verified with SHA-256, SHA-384 or SHA-512 on either curve, and
 keys sign and verify by the TLS 1.2 reading of a scheme as well as the
-TLS 1.3 one, and distinguished names are compared by RFC 4518's preparation
-rather than byte for byte, with directoryName name constraints applied as
-RFC 5280 says (they were matched against the wrong end of the name), and
-rfc822Name, URI and iPAddress name constraints applied (a certificate under
-one was refused as unsupported). The NIST
-PKITS name-chaining, name-constraint and certificate-policy paths are part of
+TLS 1.3 one; every extendedKeyUsage purpose can be read by its OID; and
+distinguished names are compared by RFC 4518's preparation rather than byte
+for byte, with directoryName name constraints applied as RFC 5280 says (they
+were matched against the wrong end of the name), rfc822Name, URI and
+iPAddress name constraints applied (a certificate under one was refused as
+unsupported), and certificate policies processed as RFC 5280 section 6.1
+says (certificatePolicies was read and not enforced). The NIST PKITS
+name-chaining, name-constraint and certificate-policy paths are part of
 `make test`, the policy paths with each sub-test's initial inputs.
 
-What is measured: `make test` is 278 tests in 23 binaries and nine gates;
-`make test-asan` and `make test-valgrind` were clean before the RFC 4518
-comparison was added and have not been run since; `make check-oracle`
-agrees with OpenSSL 3.5.7 except where a difference is declared (see
-[oracles.md](documentation/oracles.md)); fourteen fuzz harnesses run from their
-seeds without a trap; `make coverage` is 85.5% of 5,026 lines, the name
-comparison 95.8% (both measured before certificate policies were added); the
-library exports 65 functions.
+What is measured, on 2026-12-07 under GCC 16.2.0 (clang 19.1.7 for the
+fuzzers): `make test` is 280 tests in 23 binaries and nine gates;
+`make test-asan` and `make test-valgrind` are clean, and each was seen to
+fail on a planted heap overflow, a planted leak and, for UBSan, a planted
+oversized shift; `make check-oracle` agrees with OpenSSL 3.5.7 except where
+a difference is declared (see [oracles.md](documentation/oracles.md));
+fourteen fuzz harnesses replay their seeds and then ran 60 seconds each
+(226 million inputs in all, the fewest 352 thousand for key loading) without
+a trap, and the fuzz build was seen to fail on the same planted overflow and
+shift; `make coverage` is 87.5% of 6,124 lines, and 94.4% to 95.8% for the
+name comparison, the name constraints and the policy processing; the library
+exports 65 functions.
+
+Across architectures, on the same day: the library and its dependencies
+compile under `-Werror` with GCC 16.2.0 for x86-64, i686, aarch64, s390x,
+powerpc64, powerpc and sparc64 (32-bit, big-endian and strict-alignment
+targets, run under qemu-user, which is not hardware), and what the library
+answers about every NIST PKITS certificate (parsing, extendedKeyUsage by
+OID, every pair of names compared, and every end-entity certificate's path
+built under four sets of policy inputs, with name constraints applied) is
+identical on all seven, while a planted case-folding, policy-mapping,
+excluded-subtree or extendedKeyUsage defect changes it.
+
+The heavy gates found two defects, both fixed with a test: the ASan build
+did not compile under GCC 16 (a test helper's `snprintf` was a
+`-Wformat-truncation` error at `-O1`), so the sanitizer gate could not run
+at all; and once it compiled, UBSan showed that a path with the most
+intermediates `GCERT_X509_CHAIN_MAX` allows stored its leaf one element past
+the end of the path's arrays, since certificate policies were added.
 
 What building the new pieces found in code that was already here, all fixed:
 the documented order of `gcert_x509_path`'s intermediates was backwards (a
@@ -254,12 +277,13 @@ Not here, and recorded as open in
 [documentation/design.md](documentation/design.md) section 7: building an OCSP
 request, the macOS keychain, and the constant-time gate.
 
-The Windows branches ran on 2026-10-06: a cross-build with mingw-w64 built this
-library's DLL and archive with its own Makefile and ran every test under wine,
-including the root-store enumeration, and required a planted defect to fail the
-same run. That is not a
-Windows machine. It has not run `GCERT_API`'s dllimport arm, `make install`
-into `/mingw64`, or real MSYS2; the Makefile's `TODO(windows)` marker says which.
+The Windows branches ran on 2026-10-06 and again on 2026-12-07: a
+cross-build with mingw-w64 builds this library's DLL and archive with its own
+Makefile and runs every test under wine (279 of 279 on 2026-12-07),
+including the root-store enumeration, and a planted defect must fail the same
+run. That is not a Windows machine. It has not run `GCERT_API`'s dllimport
+arm, `make install` into `/mingw64`, or real MSYS2; the Makefile's
+`TODO(windows)` marker says which.
 
 ## License
 

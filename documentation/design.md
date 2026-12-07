@@ -363,12 +363,16 @@ on.
 
 ## 3. The stack an embedder has to have
 
-Everything works in automatic storage. Measured with `-fstack-usage` at `-O2`
-under GCC 16.2: `gcert_x509_path` takes 7,744 bytes in its own frame. The
-deepest chain under it is a name comparison (a name constraint or an issuer
-match): `check_link` 352, `rdns_equal` 1,328, `gcert_dn_values` 3,184 (its
+Everything but the certificate-policy tree, which comes from the caller's
+allocator, works in automatic storage. Measured with `-fstack-usage` at `-O2`
+under GCC 16.2 (2026-12-07): `gcert_x509_path` is a frame of 80 bytes around
+`gcert_x509_path_policy`, which takes 8,848 bytes in its own (a parsed view
+of every certificate on the longest path). The deepest chain under it is a
+name comparison inside a name constraint: `check_link` 80, `gcert_nc_apply`
+480, `within_any` 160, `rdns_equal` 1,328, `gcert_dn_values` 3,184 (its
 three buffers of `GCERT_X509_NAME_VALUE_MAX` code points), the preparation
-144 and `unicode`'s normalization about 350, for about 13 KB in all. The
+112 and `unicode`'s normalization about 350, for about 15 KB in all. The
+policy processing beside it (`gcert_policy_process` 1,456) is shallower. The
 signature check under the path is `security`'s, and the deepest chain through
 a private-key operation is recorded in `security`'s design document; issuance
 signs, so it is on that chain. A thread with a small stack that validates or
@@ -390,11 +394,14 @@ where the difference is declared in `tools/oracle/openssl_kat.py` and happens (s
 
 The fuzz targets under `tests/fuzz/` are libFuzzer with ASan and UBSan, one for
 each parser and one each for names, identities, distinguished-name equality,
-the trust store, path building and key loading. Several check properties: a
-built path is accepted by the path check, under certificate-policy inputs
-the input chooses, with the same policy set and explicit-policy indicator; name equality is reflexive on
-well-formed names, symmetric and transitive; a loaded key signs with every
-scheme that fits it, under both the TLS 1.3 and the TLS 1.2 reading, and is
+name constraints, the trust store, path building and key loading. Several
+check properties: a built path is accepted by the path check, under
+certificate-policy inputs the input chooses, with the same policy set and
+explicit-policy indicator; name equality is reflexive on well-formed names,
+symmetric and transitive; a name-constraint verdict is the same when asked
+twice and in any order of the subtrees, does not refuse more when a list is
+taken away, and treats a leaf and an intermediate as section 4.2.1.10 says;
+a loaded key signs with every scheme that fits it, under both the TLS 1.3 and the TLS 1.2 reading, and is
 refused every scheme that does not; each signature verifies, under the
 reading it was made for, against a certificate issued for the key's public
 half (`gcert_key_public`), and does not verify over another message). The
@@ -431,7 +438,9 @@ there.
 ## 7. What is next
 
 Done since the move: the trust store, path building, names, identity
-extraction, the revocation checks, key loading, ECDSA certificate signatures
+extraction, the revocation checks, key loading, every extendedKeyUsage
+purpose reported by its OID (`gcert_x509_eku_next`; only the purposes with a
+`GCERT_X509_EKU_*` bit could be asked about), ECDSA certificate signatures
 with SHA-256, SHA-384 or SHA-512 on either curve (a P-384 root signed with
 SHA-256 used to be reported as unsupported), signing and verifying by the
 TLS 1.2 reading of the signature schemes, names compared as RFC 5280 section
@@ -449,7 +458,10 @@ other forms refused only where a certificate carries one, certificate
 policies processed as section 6.1 says (certificatePolicies was read and not enforced, and a critical
 policyMappings, policyConstraints or inhibitAnyPolicy was refused as unknown
 while a non-critical requireExplicitPolicy was ignored), a subjectAltName walk linear in the extension
-(each call used to re-check the whole extension), and the two audit items (`host_ok` was shadowed and is gone, with its comment; the
+(each call used to re-check the whole extension), a path of the most
+intermediates `GCERT_X509_CHAIN_MAX` allows kept in bounds (the leaf was
+stored one element past the end of the path's arrays, which UBSan found once
+the ASan build compiled under GCC 16), and the two audit items (`host_ok` was shadowed and is gone, with its comment; the
 `sig_key` check is tested by what it does read, under ASan).
 
 Open:
