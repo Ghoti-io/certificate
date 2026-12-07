@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <string>
@@ -320,9 +319,15 @@ inline Bytes nc_extension(const std::vector<Bytes> & permitted,
   return extension(Bytes{0x55, 0x1d, 0x1e}, true, tlv(0x30, body));
 }
 
+/** A UTCTime for @p t, which must fall in 1950 to 2049, the years UTCTime
+ *  can name (RFC 5280 4.1.2.5.1). The digits are written one at a time:
+ *  under GCC 16 with -O1 and ASan, a snprintf of the six fields was a
+ *  -Wformat-truncation error, because the compiler cannot bound them, and
+ *  the ASan build of every test that includes this file failed. */
 inline Bytes utc_time(int64_t t) {
-  int64_t days = t / 86400;
-  int64_t secs = t % 86400;
+  /* Floor division, so an instant before 1970 is the day it falls in. */
+  int64_t days = t / 86400 - (t % 86400 < 0 ? 1 : 0);
+  int64_t secs = t - days * 86400;
   /* Civil date from days since 1970-01-01 (Howard Hinnant's algorithm). */
   int64_t z = days + 719468;
   int64_t era = z / 146097;
@@ -334,11 +339,17 @@ inline Bytes utc_time(int64_t t) {
   int64_t d = doy - (153 * mp + 2) / 5 + 1;
   int64_t m = mp < 10 ? mp + 3 : mp - 9;
   y += m <= 2;
-  char buf[16];
-  std::snprintf(buf, sizeof buf, "%02d%02d%02d%02d%02d%02dZ", static_cast<int>(y % 100),
-      static_cast<int>(m), static_cast<int>(d), static_cast<int>(secs / 3600),
-      static_cast<int>(secs / 60 % 60), static_cast<int>(secs % 60));
-  return tlv(0x17, Bytes(buf, buf + 13));
+  if (y < 1950 || y > 2049) {
+    ADD_FAILURE() << "utc_time: " << t << " is outside UTCTime's 1950 to 2049";
+    return Bytes();
+  }
+  Bytes text;
+  for (int64_t field : {y % 100, m, d, secs / 3600, secs / 60 % 60, secs % 60}) {
+    text.push_back(static_cast<unsigned char>('0' + field / 10));
+    text.push_back(static_cast<unsigned char>('0' + field % 10));
+  }
+  text.push_back('Z');
+  return tlv(0x17, text);
 }
 
 /** A certificate with exactly these names and extensions, signed by

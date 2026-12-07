@@ -615,6 +615,32 @@ TEST(Chain, EveryAllocationMayFail) {
   }
 }
 
+/* pki::utc_time is how every certificate the PKI helpers issue gets its
+ * validity, so a wrong digit there is a wrong window in every test that
+ * uses them. Each instant against the UTCTime it must be, including the day
+ * before 1970 (floor division) and both ends of the range UTCTime names. */
+TEST(PkiHelpers, UtcTimeIsTheCivilDateAndTime) {
+  auto text = [](const Bytes & der) { return std::string(der.begin() + 2, der.end()); };
+  const struct {
+    int64_t t;
+    const char * want;
+  } cases[] = {
+    {1700000000, "231114221320Z"},
+    {0, "700101000000Z"},
+    {-1, "691231235959Z"},
+    {951782400, "000229000000Z"},
+    {-631152000, "500101000000Z"},
+    {2524607999, "491231235959Z"},
+  };
+  for (const auto & c : cases) {
+    Bytes der = pki::utc_time(c.t);
+    ASSERT_EQ(der.size(), 15u) << c.t;
+    EXPECT_EQ(der[0], 0x17) << c.t;
+    EXPECT_EQ(der[1], 13) << c.t;
+    EXPECT_EQ(text(der), c.want) << c.t;
+  }
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
