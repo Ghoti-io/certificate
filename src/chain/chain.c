@@ -31,8 +31,10 @@
 #include <ghoti.io/certificate/chain.h>
 
 #include "../der/der_int.h"
+#include "../names/dn_int.h"
 #include "../trust/trust_int.h"
 
+#include <stdint.h>
 #include <string.h>
 
 typedef struct Node {
@@ -42,10 +44,28 @@ typedef struct Node {
   int ok;        /* parsed */
 } Node;
 
+/* What one certificate's issuer name matched among the anchors, worked out
+ * the first time the search reaches that certificate. */
+typedef struct Anchors {
+  int done;
+  size_t count;
+  size_t cand[64];
+} Anchors;
+
 typedef struct Search {
   const GCERT_TrustStore * store;
   Node * pool;
   size_t n;
+  /* Each name comparison is made at most once per build. Comparing two
+   * names prepares their strings (RFC 4518), and a hostile pool can make
+   * that cost milliseconds a pair while the search revisits the same
+   * certificates by many paths; remembering the answers bounds the name
+   * work by the number of certificates rather than the number of attempts.
+   * issued[c * n + i]: 0 not yet asked, 1 pool[i]'s subject is node c's
+   * issuer name, 2 it is not; node c is pool[c], and c == n is the leaf.
+   * anchors[c]: the same, against the trust store. */
+  unsigned char * issued;
+  Anchors * anchors;
   const GCERT_X509 * leaf;
   const unsigned char * leaf_der;
   size_t leaf_len;
@@ -174,24 +194,36 @@ static int try_anchor(Search * s, size_t depth, size_t anchor_index) {
   return 0;
 }
 
-static int search(Search * s, const GCERT_X509 * cur, size_t depth) {
-  size_t cand[64];
-  size_t count = 0;
+static int issued_by(Search * s, size_t cur_index, const GCERT_X509 * cur, size_t i) {
+  unsigned char * known = &s->issued[cur_index * s->n + i];
+  if (*known == 0) {
+    *known = gcert_dn_same(s->pool[i].x.subject, s->pool[i].x.subject_len, cur->issuer,
+        cur->issuer_len) ? 1 : 2;
+  }
+  return *known == 1;
+}
+
+/* cur is pool[cur_index], or the leaf when cur_index is s->n. */
+static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t depth) {
+  Anchors * found = &s->anchors[cur_index];
   size_t i;
   int rank;
   int considered = 0;
 
   /* Anchors first: a path that ends sooner has fewer links to be wrong. */
-  if (gcert_trust_find_issuers(s->store, cur, cand, sizeof cand / sizeof cand[0],
-      &count) != GCERT_OK) {
-    s->hard = GCERT_ERR_INTERNAL;
-    return 0;
+  if (!found->done) {
+    if (gcert_trust_find_issuers(s->store, cur, found->cand,
+        sizeof found->cand / sizeof found->cand[0], &found->count) != GCERT_OK) {
+      s->hard = GCERT_ERR_INTERNAL;
+      return 0;
+    }
+    if (found->count > sizeof found->cand / sizeof found->cand[0]) {
+      found->count = sizeof found->cand / sizeof found->cand[0];
+    }
+    found->done = 1;
   }
-  if (count > sizeof cand / sizeof cand[0]) {
-    count = sizeof cand / sizeof cand[0];
-  }
-  for (i = 0; i < count; i++) {
-    const GCERT_X509 * a = &s->store->v[cand[i]]->x;
+  for (i = 0; i < found->count; i++) {
+    const GCERT_X509 * a = &s->store->v[found->cand[i]]->x;
     GCERT_ChainFailure w = window(a, s->t);
     considered = 1;
     if (w != GCERT_CHAIN_NONE) {
@@ -205,7 +237,7 @@ static int search(Search * s, const GCERT_X509 * cur, size_t depth) {
       note(s, GCERT_CHAIN_BAD_SIGNATURE);
       continue;
     }
-    if (try_anchor(s, depth, cand[i])) {
+    if (try_anchor(s, depth, found->cand[i])) {
       return 1;
     }
     if (s->hard != GCERT_OK) {
@@ -220,8 +252,7 @@ static int search(Search * s, const GCERT_X509 * cur, size_t depth) {
       Node * c = &s->pool[i];
       GCERT_ChainFailure w;
       if (!c->ok || in_path(s, depth, i) || &c->x == cur ||
-          !gcert_der_eq(c->x.subject, c->x.subject_len, cur->issuer, cur->issuer_len) ||
-          rank_of(cur, &c->x) != rank) {
+          rank_of(cur, &c->x) != rank || !issued_by(s, cur_index, cur, i)) {
         continue;
       }
       considered = 1;
@@ -238,7 +269,7 @@ static int search(Search * s, const GCERT_X509 * cur, size_t depth) {
         continue;
       }
       s->path[depth] = i;
-      if (search(s, &c->x, depth + 1u)) {
+      if (search(s, &c->x, i, depth + 1u)) {
         return 1;
       }
       if (s->hard != GCERT_OK) {
@@ -312,9 +343,24 @@ GCERT_Result gcert_chain_build(const GCERT_TrustStore * store, const void * leaf
       return GCERT_ERR_MISMATCH;
     }
   }
+  if (pool_count == SIZE_MAX) {
+    return GCERT_ERR_LIMIT;
+  }
+  s.anchors = store->alloc->calloc_fn(store->alloc->ctx, pool_count + 1u, sizeof *s.anchors);
+  if (s.anchors == NULL) {
+    return GCERT_ERR_OOM;
+  }
   if (pool_count != 0) {
     s.pool = store->alloc->calloc_fn(store->alloc->ctx, pool_count, sizeof *s.pool);
-    if (s.pool == NULL) {
+    s.issued = store->alloc->calloc_fn(store->alloc->ctx, pool_count + 1u, pool_count);
+    if (s.pool == NULL || s.issued == NULL) {
+      if (s.pool != NULL) {
+        store->alloc->free_fn(store->alloc->ctx, s.pool);
+      }
+      if (s.issued != NULL) {
+        store->alloc->free_fn(store->alloc->ctx, s.issued);
+      }
+      store->alloc->free_fn(store->alloc->ctx, s.anchors);
       return GCERT_ERR_OOM;
     }
     s.n = pool_count;
@@ -325,10 +371,12 @@ GCERT_Result gcert_chain_build(const GCERT_TrustStore * store, const void * leaf
           gcert_x509_parse(pool[i], pool_lens[i], &s.pool[i].x) == GCERT_OK;
     }
   }
-  found = search(&s, &leaf_x, 0);
+  found = search(&s, &leaf_x, s.n, 0);
   if (s.pool != NULL) {
     store->alloc->free_fn(store->alloc->ctx, s.pool);
+    store->alloc->free_fn(store->alloc->ctx, s.issued);
   }
+  store->alloc->free_fn(store->alloc->ctx, s.anchors);
   if (found) {
     return GCERT_OK;
   }

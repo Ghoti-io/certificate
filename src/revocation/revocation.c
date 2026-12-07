@@ -34,6 +34,7 @@
 #include <ghoti.io/security/sha256.h>
 
 #include "../der/der_int.h"
+#include "../names/dn_int.h"
 #include "../core/sec_result.h"
 
 #include <string.h>
@@ -67,8 +68,11 @@ static void unusable(GCERT_Revocation * out, GCERT_RevocationReason why) {
   out->reason = why;
 }
 
+/* Names are compared as path validation compares them (gcert_x509_name_equal):
+ * a list or a response is about the certificates of the CA whose name it
+ * carries, however that name was encoded. */
 static int issued_by(const GCERT_X509 * cert, const GCERT_X509 * issuer) {
-  return gcert_der_eq(cert->issuer, cert->issuer_len, issuer->subject, issuer->subject_len);
+  return gcert_dn_same(cert->issuer, cert->issuer_len, issuer->subject, issuer->subject_len);
 }
 
 /* May @p issuer sign a list or a response: a CA when it says anything about
@@ -118,7 +122,7 @@ GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 * issuer,
   }
   resolve(policy, &p);
   if (!issued_by(cert, issuer) ||
-      !gcert_der_eq(crl->issuer, crl->issuer_len, issuer->subject, issuer->subject_len)) {
+      !gcert_dn_same(crl->issuer, crl->issuer_len, issuer->subject, issuer->subject_len)) {
     unusable(out, GCERT_REVOCATION_WRONG_ISSUER);
     return GCERT_OK;
   }
@@ -150,17 +154,18 @@ GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 * issuer,
   return GCERT_OK;
 }
 
-/* H(issuer name) and H(issuer key bits) with the hash an OCSP CertID names. */
-static int cert_id_hashes(uint32_t hash, const GCERT_X509 * issuer, unsigned char name[32],
-    unsigned char key[32], size_t * n) {
+/* H(issuer name) and H(issuer key bits) with the hash an OCSP CertID names,
+ * the name hashed as the bytes @p dn. */
+static int cert_id_hashes(uint32_t hash, const unsigned char * dn, size_t dn_len,
+    const GCERT_X509 * issuer, unsigned char name[32], unsigned char key[32], size_t * n) {
   GSEC_Result a;
   GSEC_Result b;
   if (hash == GSEC_HMAC_SHA256) {
-    a = gsec_sha256(issuer->subject, issuer->subject_len, name);
+    a = gsec_sha256(dn, dn_len, name);
     b = gsec_sha256(issuer->key_bits, issuer->key_bits_len, key);
     *n = 32;
   } else {
-    a = gsec_sha1(issuer->subject, issuer->subject_len, name);
+    a = gsec_sha1(dn, dn_len, name);
     b = gsec_sha1(issuer->key_bits, issuer->key_bits_len, key);
     *n = 20;
   }
@@ -175,6 +180,9 @@ GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer
   const GCERT_X509 * signer = issuer;
   GCERT_Ocsp_Single single;
   static const uint32_t HASHES[2] = {GSEC_HMAC_SHA256, GSEC_HMAC_SHA1};
+  const unsigned char * names[2];
+  size_t name_lens[2];
+  size_t name_count;
   int found = 0;
   size_t i;
 
@@ -208,15 +216,25 @@ GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer
     unusable(out, GCERT_REVOCATION_BAD_SIGNATURE);
     return GCERT_OK;
   }
-  for (i = 0; i < 2 && !found; i++) {
+  /* RFC 6960 4.1.1 hashes the issuer field of the certificate being
+   * checked. issued_by compares names as RFC 5280 7.1 does, so that field
+   * can be encoded differently from the issuer's subject; a responder may
+   * hash either, so both are tried when they differ. */
+  names[0] = cert->issuer;
+  name_lens[0] = cert->issuer_len;
+  names[1] = issuer->subject;
+  name_lens[1] = issuer->subject_len;
+  name_count = gcert_der_eq(names[0], name_lens[0], names[1], name_lens[1]) ? 1 : 2;
+  for (i = 0; i < 2u * name_count && !found; i++) {
     unsigned char name[32];
     unsigned char key[32];
     size_t n = 0;
     GCERT_Result result;
-    if (!cert_id_hashes(HASHES[i], issuer, name, key, &n)) {
+    if (!cert_id_hashes(HASHES[i % 2u], names[i / 2u], name_lens[i / 2u], issuer, name,
+        key, &n)) {
       return GCERT_ERR_INTERNAL;
     }
-    result = gcert_ocsp_status(ocsp, HASHES[i], name, n, key, n, cert->serial,
+    result = gcert_ocsp_status(ocsp, HASHES[i % 2u], name, n, key, n, cert->serial,
         cert->serial_len, &single);
     if (result == GCERT_OK) {
       found = 1;

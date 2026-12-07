@@ -56,6 +56,21 @@ extern "C" {
 /** Intermediates ::gcert_x509_path will walk, not counting the leaf or the anchor. */
 #define GCERT_X509_CHAIN_MAX 16u
 
+/**
+ * Longest attribute value ::gcert_x509_name_equal prepares, in code points,
+ * at every stage of the preparation. It bounds only values that are not
+ * byte-identical and not ASCII on both sides; a longer one is
+ * ::GCERT_ERR_LIMIT, which is never equality.
+ */
+#define GCERT_X509_NAME_VALUE_MAX 256u
+
+/**
+ * Most attributes in one RDN ::gcert_x509_name_equal matches against
+ * another RDN's, when the two are not byte-identical. More is
+ * ::GCERT_ERR_LIMIT, which is never equality.
+ */
+#define GCERT_X509_NAME_RDN_ATTRS_MAX 16u
+
 /** RSA public key. */
 #define GCERT_X509_RSA 1u
 
@@ -235,11 +250,29 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  * The anchor is trusted as a CA even when it has no basicConstraints.
  * An anchor that says it is not a CA is rejected. An intermediate must
  * be a CA and, when keyUsage is present, must have keyCertSign. Both
- * ends of the validity period are inclusive. Name constraints on dNSName
- * and directoryName are applied; directoryName constraints are applied to
- * the subject only, and not as RFC 5280 says: the library's design document
- * lists how, under what is open. Any other name-constraint type is
- * ::GCERT_ERR_UNSUPPORTED.
+ * ends of the validity period are inclusive. Each issuer's name must equal
+ * the subject of the certificate above it by ::gcert_x509_name_equal.
+ *
+ * Name constraints on dNSName and directoryName are applied as RFC 5280
+ * section 4.2.1.10 and 6.1.3 (b) say, from the anchor's and every
+ * intermediate's nameConstraints to every certificate below it:
+ *
+ * - **directoryName** constrains the subject, when it has at least one RDN,
+ *   and every directoryName in subjectAltName. A name is within a subtree
+ *   when the subtree's RDNs match its *first* RDNs by the comparison of
+ *   ::gcert_x509_name_equal; a subtree of no RDNs holds every name. A name
+ *   must be within at least one permitted subtree, when there are any, and
+ *   within none of the excluded ones.
+ * - **dNSName** constrains every dNSName in subjectAltName the same way,
+ *   with the base matching the name or a suffix of it at a label boundary.
+ * - **A self-issued intermediate** (subject equals issuer) is exempt, and
+ *   the leaf never is. Its own constraints still apply below it.
+ * - A comparison that cannot be decided (a value the RFC 4518 preparation
+ *   refuses, a malformed name, a bound exceeded) refuses the certificate
+ *   with that result, never passes it.
+ *
+ * Any other name-constraint type (rfc822Name, URI, iPAddress and the rest),
+ * and a minimum or maximum, is ::GCERT_ERR_UNSUPPORTED wherever it appears.
  *
  * What it refuses that RFC 5280's algorithm does not require, each
  * because a caller of this function is making a trust decision and the
@@ -269,6 +302,65 @@ GCERT_API GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
     const void * const * mids, const size_t * mid_lens, size_t mid_count,
     const void * anchor, size_t anchor_len, int64_t unix_time,
     unsigned purpose);
+
+/**
+ * @brief Report whether two distinguished names are the same name, as RFC
+ * 5280 section 7.1 compares them.
+ *
+ * Each argument is a Name, the whole SEQUENCE (GCERT_X509::subject or
+ * ::issuer, or a directoryName's value). Two names are the same when they
+ * have as many RDNs and the RDNs match in order; two RDNs match when they
+ * have as many attributes and each attribute of one matches a different
+ * attribute of the other; two attributes match when their types are the
+ * same OID and their values are equal.
+ *
+ * Values are equal when their encodings are identical, or when both are
+ * UTF8String, PrintableString, IA5String, TeletexString, BMPString or
+ * UniversalString and their RFC 4518 preparations are identical. That
+ * preparation, with RFC 5280 7.1's clarifications, is: transcode to
+ * Unicode; map RFC 4518 2.2's listed code points to nothing or to SPACE;
+ * normalize to NFKC, case fold (full, not Turkic) and normalize to NFKC
+ * again; refuse unassigned code points (under the Unicode version the
+ * unicode library implements), private use, noncharacters, U+FFFD and RFC
+ * 3454's tables C.8 and C.9; and drop leading and trailing spaces and
+ * collapse inner runs, so that `Foo  Bar`, ` foo bar` and `FOO BAR` are
+ * one value and an all-space value equals an empty one. The preparation
+ * applies by the value's string type, whatever the attribute: RFC 5280
+ * requires caseIgnoreMatch and makes other matching rules optional. Any
+ * other value type is equal only to an identical encoding.
+ *
+ * Refused as encodings rather than guessed at: a PrintableString byte
+ * outside X.680's repertoire, an IA5String or TeletexString byte above
+ * 0x7F (T.61 is not Latin-1), ill-formed UTF-8, a surrogate in a
+ * BMPString or UniversalString, and a UniversalString value above U+10FFFF.
+ *
+ * Byte-identical names are settled by a check of their shape alone, and
+ * values that are ASCII on both sides are compared as they are read. The
+ * rest go through the unicode library in fixed buffers of
+ * ::GCERT_X509_NAME_VALUE_MAX code points; nothing allocates. Every pair of
+ * attributes in two RDNs is compared once, so the work is linear in the
+ * names' lengths plus at most ::GCERT_X509_NAME_RDN_ATTRS_MAX squared
+ * attribute comparisons per RDN.
+ *
+ * Path validation, ::gcert_chain_build, the trust store's issuer search and
+ * the revocation checks all compare names with this.
+ *
+ * @return ::GCERT_OK when they are the same name; ::GCERT_ERR_MISMATCH when
+ *   they are certainly not; ::GCERT_ERR_CORRUPT when either is not a
+ *   well-formed Name (a SEQUENCE of non-empty SETs of SEQUENCE { OID, value }
+ *   with nothing after it); ::GCERT_ERR_UNSUPPORTED when a value that would
+ *   decide it is refused by the preparation; ::GCERT_ERR_LIMIT when a bound
+ *   above was passed; ::GCERT_ERR_INVALID for a null pointer. Only
+ *   ::GCERT_OK means equal. A definite difference anywhere is
+ *   ::GCERT_ERR_MISMATCH even when something else could not be decided
+ *   (in an RDN, an attribute that can pair with nothing on the other side,
+ *   even counting the pairs that could not be decided). When several
+ *   undecided results meet, the most serious is reported: CORRUPT, then
+ *   UNSUPPORTED, then LIMIT. The answer is the same with the arguments
+ *   swapped.
+ */
+GCERT_API GCERT_Result gcert_x509_name_equal(const void * a, size_t a_len,
+    const void * b, size_t b_len);
 
 /**
  * @brief Report whether @p cert's extendedKeyUsage permits @p purpose.
@@ -311,7 +403,10 @@ GCERT_API GCERT_Result gcert_x509_purpose(const GCERT_X509 * cert,
  * extension; the check matters for a view the caller filled in itself, which
  * must not change during a walk. A view whose @p eku_set and @p eku_value
  * disagree (one says there is an extension and the other does not) is
- * ::GCERT_ERR_CORRUPT.
+ * ::GCERT_ERR_CORRUPT, and so is a cursor past the end of the extension. A
+ * cursor inside it that no call left there is not detected: it is read as if
+ * a purpose started there, which can report one that is not in the
+ * extension.
  *
  * On any result but ::GCERT_OK, @p *cursor, @p *oid and @p *len are left as
  * they were.
@@ -322,7 +417,7 @@ GCERT_API GCERT_Result gcert_x509_purpose(const GCERT_X509 * cert,
  * @param len Receives its length, at least 1.
  * @return ::GCERT_OK; ::GCERT_ERR_FORMAT at the end, and at once when there
  *   is no extendedKeyUsage; ::GCERT_ERR_CORRUPT when the extension is
- *   malformed or the cursor is not a position in it; or ::GCERT_ERR_INVALID.
+ *   malformed or the cursor is past its end; or ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_x509_eku_next(const GCERT_X509 * cert,
     size_t * cursor, const unsigned char ** oid, size_t * len);

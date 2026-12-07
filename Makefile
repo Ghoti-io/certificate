@@ -1,6 +1,6 @@
 # Copied from security's Makefile, which was copied from font's, which
-# was copied from model's, per CONVENTIONS.md section 12. SUITE, PROJECT,
-# the dependency block (security as well as cutil) and the gates that are
+# was copied from model's. SUITE, PROJECT,
+# the dependency block (security and unicode as well as cutil) and the gates that are
 # this library's are the parts that changed. security's constant-time
 # gate is not carried over: it drives gsec_equal and the primitives, and
 # none of the code that moved is among them.
@@ -89,12 +89,12 @@ else ifeq ($(UNAME_S), Darwin)
 
 # TODO(windows): the Windows branches in this file were adapted from
 # security's, which were adapted from font's. They have run once, on
-# 2026-10-06: the workspace's tools/xwin/certificate.sh cross-builds the DLL
+# 2026-10-06: the suite's tools/xwin/certificate.sh cross-builds the DLL
 # and the archive with them, under a shim that makes the container answer
 # MINGW64_NT, and runs every unit test under wine, the root-store enumeration included. That is an imitation of MSYS2
 # and wine is not Windows. What has not run: GCERT_API's dllimport arm, since
 # the tests link the archive and take the GCERT_STATIC arm; `make install` into
-# /mingw64; and a real MSYS2. Check list: notes/suite/WINDOWS-TODO.md.
+# /mingw64; and a real MSYS2.
 else ifeq ($(findstring MINGW32_NT,$(UNAME_S)),MINGW32_NT)
 	OS_NAME := Windows
 	LIB_EXTENSION := dll
@@ -223,7 +223,7 @@ CUTIL_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --c
 CUTIL_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs $(CUTIL_PC) 2>/dev/null)
 ifeq ($(strip $(CUTIL_CFLAGS)),)
 ifndef SKIP_DEP_CHECK
-$(error ghoti.io-cutil was not found by pkg-config. Run ./bootstrap.sh at the root of the workspace - two levels up, the directory holding libs/ - to build and install the suite into a local prefix, then pass the same PREFIX here - or point PKG_CONFIG_PATH at the directory holding its .pc file. There is deliberately no sibling-checkout fallback.)
+$(error ghoti.io-cutil was not found by pkg-config. Install it - the suite's install.sh (https://github.com/Ghoti-io/suite) builds and installs every library in dependency order - and pass the same PREFIX here, or point PKG_CONFIG_PATH at the directory holding its .pc file. There is deliberately no sibling-checkout fallback.)
 endif
 endif
 INCLUDE += $(CUTIL_CFLAGS)
@@ -234,10 +234,22 @@ SECURITY_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config 
 SECURITY_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs $(SECURITY_PC) 2>/dev/null)
 ifeq ($(strip $(SECURITY_CFLAGS)),)
 ifndef SKIP_DEP_CHECK
-$(error ghoti.io-security was not found by pkg-config. Run ./bootstrap.sh at the root of the workspace - two levels up, the directory holding libs/ - to build and install the suite into a local prefix, then pass the same PREFIX here - or point PKG_CONFIG_PATH at the directory holding its .pc file. There is deliberately no sibling-checkout fallback.)
+$(error ghoti.io-security was not found by pkg-config. Install it - the suite's install.sh (https://github.com/Ghoti-io/suite) builds and installs every library in dependency order - and pass the same PREFIX here, or point PKG_CONFIG_PATH at the directory holding its .pc file. There is deliberately no sibling-checkout fallback.)
 endif
 endif
 INCLUDE += $(SECURITY_CFLAGS)
+
+# Normalization and case folding, for comparing names as RFC 5280 section 7.1
+# says (src/names/dn.c). The name carries $(BRANCH) for the same reason.
+UNICODE_PC ?= ghoti.io-unicode$(BRANCH)
+UNICODE_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --cflags $(UNICODE_PC) 2>/dev/null)
+UNICODE_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs $(UNICODE_PC) 2>/dev/null)
+ifeq ($(strip $(UNICODE_CFLAGS)),)
+ifndef SKIP_DEP_CHECK
+$(error ghoti.io-unicode was not found by pkg-config. Install it - the suite's install.sh (https://github.com/Ghoti-io/suite) builds and installs every library in dependency order - and pass the same PREFIX here, or point PKG_CONFIG_PATH at the directory holding its .pc file. There is deliberately no sibling-checkout fallback.)
+endif
+endif
+INCLUDE += $(UNICODE_CFLAGS)
 
 # System libraries the archive needs, named AFTER it and after the libraries
 # above on a link line: a static import library is searched once, in order
@@ -248,9 +260,10 @@ ifeq ($(OS_NAME), Windows)
 SYS_LIBS := -lcrypt32
 endif
 
-# security's own dependency on cutil is in its .pc file, so the order here
-# is the order the linker wants: this library, then security, then cutil.
-DEP_LIBS := $(SECURITY_LIBS) $(CUTIL_LIBS) $(SYS_LIBS)
+# security's and unicode's own dependency on cutil is in their .pc files, so
+# the order here is the order the linker wants: this library, then security
+# and unicode, then cutil.
+DEP_LIBS := $(SECURITY_LIBS) $(UNICODE_LIBS) $(CUTIL_LIBS) $(SYS_LIBS)
 
 SOURCES := $(shell find src -type f -name '*.c')
 LIBOBJECTS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SOURCES))
@@ -311,7 +324,7 @@ $(LIBVER_GEN): force-libver
 	fi
 	@mkdir -p $(@D)
 	@printf '%s\n' \
-		'// Generated by the Makefile. Do not edit; see CONVENTIONS.md section 4.' \
+		'// Generated by the Makefile on every build. Do not edit.' \
 		'#ifndef GHOTI_IO_GCERT_LIBVER_GEN_H' \
 		'#define GHOTI_IO_GCERT_LIBVER_GEN_H' \
 		'' \
@@ -826,8 +839,9 @@ $(eval $(call fuzz-rule,fuzz_identity,identity))
 $(eval $(call fuzz-rule,fuzz_trust,trust))
 $(eval $(call fuzz-rule,fuzz_chain,chain))
 $(eval $(call fuzz-rule,fuzz_key,key))
+$(eval $(call fuzz-rule,fuzz_dn,dn))
 
-FUZZERS := chain crl der identity key names ocsp pem pkcs12 pkcs8 trust x509
+FUZZERS := chain crl der dn identity key names ocsp pem pkcs12 pkcs8 trust x509
 
 fuzz: $(addprefix fuzz-run-,$(FUZZERS)) ## Build and run every fuzzer
 
@@ -869,7 +883,7 @@ check-oracle: $(APP_DIR)/examples/x509$(EXE_EXTENSION) 		$(APP_DIR)/examples/pem
 ####################################################################
 
 LDCONF_INSTALL_PATH ?= /etc/ld.so.conf.d
-PC_REQUIRES := $(CUTIL_PC) $(SECURITY_PC)
+PC_REQUIRES := $(CUTIL_PC) $(SECURITY_PC) $(UNICODE_PC)
 PKGCONFIG_INSTALL_PATH ?= $(PC_INSTALL_PATH)
 
 install: all ## Install the library

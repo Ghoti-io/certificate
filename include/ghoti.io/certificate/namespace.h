@@ -112,6 +112,7 @@
 #define gcert_x509_hostname GHOTIIO_CERTIFICATE(gcert_x509_hostname)
 #define gcert_x509_issue GHOTIIO_CERTIFICATE(gcert_x509_issue)
 #define gcert_x509_name_attr GHOTIIO_CERTIFICATE(gcert_x509_name_attr)
+#define gcert_x509_name_equal GHOTIIO_CERTIFICATE(gcert_x509_name_equal)
 #define gcert_x509_parse GHOTIIO_CERTIFICATE(gcert_x509_parse)
 #define gcert_x509_path GHOTIIO_CERTIFICATE(gcert_x509_path)
 #define gcert_x509_purpose GHOTIIO_CERTIFICATE(gcert_x509_purpose)

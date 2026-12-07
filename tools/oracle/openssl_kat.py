@@ -690,9 +690,13 @@ class Pki:
              "genpkey " + name)
 
     def cert(self, name, subject, signer=None, ca=False, pathlen=None, eku=None,
-             nc=None, days=3650, algo="ec", digest="sha256", san=None, key_of=None):
+             nc=None, days=3650, algo="ec", digest="sha256", san=None, key_of=None,
+             sections=None, printable=False):
         """Issue `name`. `signer` is another name, or None for self-signed.
-        `key_of` reuses another certificate's key (a reissue)."""
+        `key_of` reuses another certificate's key (a reissue). `sections`
+        maps a section name to its lines, for the dirName forms of `nc` and
+        `san`. `printable` asks the request for PrintableString where a
+        value allows it (the reference's default mask is UTF8String only)."""
         keyname = key_of or name
         if key_of is None:
             self.key(name, algo)
@@ -712,9 +716,17 @@ class Pki:
         lines.append("subjectKeyIdentifier = hash")
         if signer:
             lines.append("authorityKeyIdentifier = keyid")
+        for section, body in (sections or {}).items():
+            lines.append("[%s]" % section)
+            lines.extend(body)
         write(self.path(name, "cnf"), "\n".join(lines) + "\n")
-        must(ossl(["req", "-new", "-key", self.path(keyname, "key"), "-subj", subject,
-                   "-out", self.path(name, "csr")], self.dir), "req " + name)
+        req = ["req", "-new", "-key", self.path(keyname, "key"), "-subj", subject,
+               "-out", self.path(name, "csr")]
+        if printable:
+            write(self.path(name, "req"),
+                  "[req]\ndistinguished_name = dn\nstring_mask = default\n[dn]\n")
+            req += ["-config", self.path(name, "req")]
+        must(ossl(req, self.dir), "req " + name)
         self.serial += 1
         if signer:
             args = ["x509", "-req", "-in", self.path(name, "csr"),
@@ -747,7 +759,6 @@ def diff_chain():
     scratch = tempfile.mkdtemp(prefix="gcert-chain-")
     try:
         pki = Pki(scratch)
-        now = int(time.time())
         pki.cert("root", "/CN=root", ca=True)
         pki.cert("i1", "/CN=i1", "root", ca=True)
         pki.cert("i2", "/CN=i2", "i1", ca=True)
@@ -770,6 +781,41 @@ def diff_chain():
         pki.cert("nc1", "/CN=nc1", "root", ca=True, nc="permitted;DNS:example.org")
         pki.cert("nc_ok", "/CN=nc-ok", "nc1", san="DNS:www.example.org")
         pki.cert("nc_bad", "/CN=nc-bad", "nc1", san="DNS:www.evil.example")
+        # directoryName constraints: a subtree is the first RDNs of a name.
+        pki.cert("dn1", "/O=Example/CN=dn1", "root", ca=True, nc="permitted;dirName:p",
+                 sections={"p": ["O = Example"]})
+        pki.cert("dn1_in", "/O=Example/OU=Unit/CN=in", "dn1")
+        pki.cert("dn1_case", "/O=EXAMPLE/OU=Unit/CN=case", "dn1")
+        pki.cert("dn1_out", "/O=Other/CN=out", "dn1")
+        pki.cert("dn1_tail", "/CN=tail/O=Example", "dn1")
+        pki.cert("dn1_san", "/O=Example/CN=san", "dn1", san="dirName:s",
+                 sections={"s": ["O = Other", "CN = san"]})
+        pki.cert("dn1_san_in", "/O=Example/CN=san-in", "dn1", san="dirName:s",
+                 sections={"s": ["O = Example", "CN = elsewhere"]})
+        # Two permitted subtrees: a name in either is permitted.
+        pki.cert("dn2", "/CN=dn2", "root", ca=True,
+                 nc="permitted;dirName:a,permitted;dirName:b",
+                 sections={"a": ["O = Alpha"], "b": ["O = Beta"]})
+        pki.cert("dn2_a", "/O=Alpha/CN=a", "dn2")
+        pki.cert("dn2_b", "/O=Beta/CN=b", "dn2")
+        pki.cert("dn2_c", "/O=Gamma/CN=c", "dn2")
+        # An excluded subtree under a permitted one.
+        pki.cert("dn3", "/CN=dn3", "root", ca=True,
+                 nc="permitted;dirName:p,excluded;dirName:x",
+                 sections={"p": ["O = Example"], "x": ["O = Example", "OU = Bad"]})
+        pki.cert("dn3_good", "/O=Example/OU=Good/CN=g", "dn3")
+        pki.cert("dn3_bad", "/O=Example/OU=Bad/CN=b", "dn3")
+        pki.cert("dn3_bad_case", "/O=example/OU=bad/CN=b", "dn3")
+        # One issuer name written two ways by two certificates for one key:
+        # the leaf names its issuer in capitals with a doubled space, and as
+        # a PrintableString, where the CA in the pool calls itself
+        # "Mixed Case CA" in a UTF8String. RFC 5280 7.1 makes them one name.
+        pki.cert("mix", "/O=Example/CN=Mixed Case CA", "root", ca=True)
+        pki.cert("mix_alias", "/O=EXAMPLE/CN=MIXED  CASE CA", "root", ca=True, key_of="mix",
+                 printable=True)
+        pki.cert("mix_leaf", "/CN=mix-leaf", "mix_alias")
+        pki.cert("mix_other", "/O=Example/CN=Mixed Case CB", "root", ca=True, key_of="mix")
+        pki.cert("mix_other_leaf", "/CN=mix-other-leaf", "mix_other")
         # Purposes.
         pki.cert("eku_client", "/CN=eku-client", "i2", eku="clientAuth")
         pki.cert("eku_server", "/CN=eku-server", "i2", eku="serverAuth")
@@ -788,6 +834,10 @@ def diff_chain():
         pki.cert("sha1_i", "/CN=sha1-i", "rsa_root", ca=True, algo="rsa2048", digest="sha1")
         pki.cert("sha1_leaf", "/CN=sha1-leaf", "sha1_i")
 
+        # Taken once every certificate exists: issuing them through the
+        # container takes long enough that a clock read first would put the
+        # last ones' notBefore after "now".
+        now = int(time.time())
         declared = Declared("chain", {
             "weak RSA key": "OpenSSL accepts a 1024-bit key at its default level; this library requires 2048",
             "SHA-1 signature": "OpenSSL accepts a SHA-1 link at its default level; this library refuses it",
@@ -858,6 +908,29 @@ def diff_chain():
         case("pathlen 0 with a CA below", ["root"], "pl_leaf", ["pl2", "pl1"], expect=False)
         case("name constraint, permitted", ["root"], "nc_ok", ["nc1"], expect=True)
         case("name constraint, excluded", ["root"], "nc_bad", ["nc1"], expect=False)
+        case("dirName constraint, inside", ["root"], "dn1_in", ["dn1"], expect=True)
+        case("dirName constraint, inside in other case", ["root"], "dn1_case", ["dn1"],
+             expect=True)
+        case("dirName constraint, outside", ["root"], "dn1_out", ["dn1"], expect=False)
+        case("dirName constraint, matched only by the last RDN", ["root"], "dn1_tail", ["dn1"],
+             expect=False)
+        case("dirName constraint, a SAN directoryName outside", ["root"], "dn1_san", ["dn1"],
+             expect=False)
+        case("dirName constraint, a SAN directoryName inside", ["root"], "dn1_san_in", ["dn1"],
+             expect=True)
+        case("two permitted dirNames, the first", ["root"], "dn2_a", ["dn2"], expect=True)
+        case("two permitted dirNames, the second", ["root"], "dn2_b", ["dn2"], expect=True)
+        case("two permitted dirNames, neither", ["root"], "dn2_c", ["dn2"], expect=False)
+        case("excluded dirName inside permitted, clear", ["root"], "dn3_good", ["dn3"],
+             expect=True)
+        case("excluded dirName inside permitted, hit", ["root"], "dn3_bad", ["dn3"],
+             expect=False)
+        case("excluded dirName inside permitted, hit in other case", ["root"], "dn3_bad_case",
+             ["dn3"], expect=False)
+        case("issuer named in another case, spacing and string type", ["root"], "mix_leaf",
+             ["mix"], expect=True)
+        case("issuer whose name differs by a letter", ["root"], "mix_other_leaf", ["mix"],
+             expect=False)
         case("client auth, asked for server", ["root"], "eku_client", ["i2", "i1"],
              purpose="server", expect=False)
         case("client auth, asked for client", ["root"], "eku_client", ["i2", "i1"],

@@ -11,3 +11,6 @@ docs
 # Python
 **/__pycache__
 *.pyc
+
+# The PKITS suite, downloaded and checked by tools/pkits/fetch.sh
+tools/pkits/data

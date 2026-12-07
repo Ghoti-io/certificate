@@ -15,8 +15,11 @@
 
 #include "test_helpers.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -41,6 +44,9 @@ inline Key key(unsigned char tag) {
 
 inline void len(Bytes & out, size_t n) {
   if (n < 128) {
+    out.push_back(static_cast<unsigned char>(n));
+  } else if (n < 256) {
+    out.push_back(0x81);  /* DER: the shortest length form */
     out.push_back(static_cast<unsigned char>(n));
   } else {
     out.push_back(0x82);
@@ -159,6 +165,173 @@ inline Bytes signed_by(const std::string & cn, const Key & k,
     s.aki = Bytes(4, aki);
   }
   return issue(s);
+}
+
+/* --- Hand-built certificates ---------------------------------------------
+ * gcert_x509_issue writes a fixed set of extensions. Name constraints and a
+ * subjectAltName directoryName need certificates it cannot make, so these
+ * build the TBSCertificate directly, with any names and extensions, and sign
+ * it with Ed25519. */
+
+inline Bytes cat(std::initializer_list<Bytes> parts) {
+  Bytes out;
+  for (const Bytes & p : parts) {
+    out.insert(out.end(), p.begin(), p.end());
+  }
+  return out;
+}
+
+const Bytes kOidC{0x55, 0x04, 0x06};
+const Bytes kOidO{0x55, 0x04, 0x0a};
+const Bytes kOidOU{0x55, 0x04, 0x0b};
+const Bytes kOidCN{0x55, 0x04, 0x03};
+
+/** One AttributeTypeAndValue; @p tag is the string type (0x0c UTF8String,
+ *  0x13 PrintableString, 0x1e BMPString, ...), @p value its raw contents. */
+struct Atv {
+  Bytes oid;
+  unsigned char tag;
+  Bytes value;
+};
+
+inline Atv utf8(const Bytes & oid, const std::string & v) {
+  return Atv{oid, 0x0c, Bytes(v.begin(), v.end())};
+}
+
+inline Atv printable(const Bytes & oid, const std::string & v) {
+  return Atv{oid, 0x13, Bytes(v.begin(), v.end())};
+}
+
+/** A Name from RDNs, each a list of attributes. No RDNs is the empty name.
+ *  A multi-valued RDN's attributes are put in DER order, which the parser
+ *  requires of every SET OF. */
+inline Bytes dn(const std::vector<std::vector<Atv>> & rdns) {
+  Bytes body;
+  for (const auto & rdn : rdns) {
+    std::vector<Bytes> atvs;
+    for (const Atv & a : rdn) {
+      atvs.push_back(tlv(0x30, cat({tlv(0x06, a.oid), tlv(a.tag, a.value)})));
+    }
+    std::sort(atvs.begin(), atvs.end());
+    Bytes set;
+    for (const Bytes & one : atvs) {
+      set.insert(set.end(), one.begin(), one.end());
+    }
+    Bytes r = tlv(0x31, set);
+    body.insert(body.end(), r.begin(), r.end());
+  }
+  return tlv(0x30, body);
+}
+
+/** Extension ::= SEQUENCE { extnID, critical, extnValue }. */
+inline Bytes extension(const Bytes & oid, bool critical, const Bytes & value) {
+  Bytes body = tlv(0x06, oid);
+  if (critical) {
+    body.insert(body.end(), {0x01, 0x01, 0xff});
+  }
+  Bytes v = tlv(0x04, value);
+  body.insert(body.end(), v.begin(), v.end());
+  return tlv(0x30, body);
+}
+
+/** basicConstraints, critical, cA TRUE. */
+inline Bytes ca_extension() {
+  return extension(Bytes{0x55, 0x1d, 0x13}, true, tlv(0x30, Bytes{0x01, 0x01, 0xff}));
+}
+
+/** GeneralName directoryName: [4] EXPLICIT Name. */
+inline Bytes gn_dir(const Bytes & name) {
+  return tlv(0xa4, name);
+}
+
+/** GeneralName dNSName: [2] IMPLICIT IA5String. */
+inline Bytes gn_dns(const std::string & host) {
+  return tlv(0x82, Bytes(host.begin(), host.end()));
+}
+
+/** subjectAltName holding @p names (GeneralName encodings). */
+inline Bytes san_extension(const std::vector<Bytes> & names) {
+  Bytes body;
+  for (const Bytes & n : names) {
+    body.insert(body.end(), n.begin(), n.end());
+  }
+  return extension(Bytes{0x55, 0x1d, 0x11}, false, tlv(0x30, body));
+}
+
+/** nameConstraints, critical, with GeneralName bases for each list; an empty
+ *  list is left out. */
+inline Bytes nc_extension(const std::vector<Bytes> & permitted,
+    const std::vector<Bytes> & excluded) {
+  auto subtrees = [](unsigned char tag, const std::vector<Bytes> & bases) {
+    Bytes body;
+    for (const Bytes & b : bases) {
+      Bytes t = tlv(0x30, b);
+      body.insert(body.end(), t.begin(), t.end());
+    }
+    return tlv(tag, body);
+  };
+  Bytes body;
+  if (!permitted.empty()) {
+    Bytes p = subtrees(0xa0, permitted);
+    body.insert(body.end(), p.begin(), p.end());
+  }
+  if (!excluded.empty()) {
+    Bytes e = subtrees(0xa1, excluded);
+    body.insert(body.end(), e.begin(), e.end());
+  }
+  return extension(Bytes{0x55, 0x1d, 0x1e}, true, tlv(0x30, body));
+}
+
+inline Bytes utc_time(int64_t t) {
+  int64_t days = t / 86400;
+  int64_t secs = t % 86400;
+  /* Civil date from days since 1970-01-01 (Howard Hinnant's algorithm). */
+  int64_t z = days + 719468;
+  int64_t era = z / 146097;
+  int64_t doe = z - era * 146097;
+  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  int64_t y = yoe + era * 400;
+  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  int64_t mp = (5 * doy + 2) / 153;
+  int64_t d = doy - (153 * mp + 2) / 5 + 1;
+  int64_t m = mp < 10 ? mp + 3 : mp - 9;
+  y += m <= 2;
+  char buf[16];
+  std::snprintf(buf, sizeof buf, "%02d%02d%02d%02d%02d%02dZ", static_cast<int>(y % 100),
+      static_cast<int>(m), static_cast<int>(d), static_cast<int>(secs / 3600),
+      static_cast<int>(secs / 60 % 60), static_cast<int>(secs % 60));
+  return tlv(0x17, Bytes(buf, buf + 13));
+}
+
+/** A certificate with exactly these names and extensions, signed by
+ *  @p signer with Ed25519. */
+inline Bytes raw_cert(const Bytes & subject, const Bytes & issuer, const Key & subject_key,
+    const Key & signer, const std::vector<Bytes> & extensions, unsigned serial = 7) {
+  /* One serial byte, 1 to 127: a DER INTEGER with no padding to get wrong. */
+  const Bytes alg = tlv(0x30, tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
+  Bytes pub{0x00};
+  pub.insert(pub.end(), subject_key.pub, subject_key.pub + 32);
+  Bytes spki = tlv(0x30, cat({alg, tlv(0x03, pub)}));
+  Bytes exts;
+  for (const Bytes & e : extensions) {
+    exts.insert(exts.end(), e.begin(), e.end());
+  }
+  Bytes tbs_body = cat({
+      tlv(0xa0, tlv(0x02, Bytes{0x02})),
+      tlv(0x02, Bytes{static_cast<unsigned char>(serial & 0x7f)}),
+      alg, issuer,
+      tlv(0x30, cat({utc_time(kNow - 30 * kDay), utc_time(kNow + 30 * kDay)})),
+      subject, spki});
+  if (!exts.empty()) {
+    Bytes e = tlv(0xa3, tlv(0x30, exts));
+    tbs_body.insert(tbs_body.end(), e.begin(), e.end());
+  }
+  Bytes tbs = tlv(0x30, tbs_body);
+  unsigned char sig[64];
+  EXPECT_EQ(gsec_ed25519_sign(signer.seed, tbs.data(), tbs.size(), sig), GSEC_OK);
+  Bytes bits{0x00};
+  bits.insert(bits.end(), sig, sig + 64);
+  return tlv(0x30, cat({tbs, alg, tlv(0x03, bits)}));
 }
 
 } /* namespace pki */

@@ -30,6 +30,7 @@
 #include <ghoti.io/certificate/trust.h>
 
 #include "../der/der_int.h"
+#include "../names/dn_int.h"
 #include "trust_int.h"
 
 #include <stdio.h>
@@ -345,8 +346,8 @@ GCERT_Result gcert_trust_find_issuers(const GCERT_TrustStore * s,
   for (rank = 0; rank < 3; rank++) {
     for (i = 0; i < s->n; i++) {
       const GCERT_X509 * x = &s->v[i]->x;
-      if (!gcert_der_eq(x->subject, x->subject_len, cert->issuer, cert->issuer_len) ||
-          rank_of(cert, x) != rank) {
+      if (rank_of(cert, x) != rank ||
+          !gcert_dn_same(x->subject, x->subject_len, cert->issuer, cert->issuer_len)) {
         continue;
       }
       if (total < cap) {

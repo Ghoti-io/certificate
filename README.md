@@ -26,7 +26,7 @@ next to the function.
 | PEM | The first block in, and one block out. |
 | PKCS#8 | An unencrypted key, or PBES2. PBES1 is opened so an old key can be read. A new encrypted key is PBES2 with AES. |
 | PKCS#12 | A PFX, and it must carry a MacData: an archive with none is unauthenticated and is refused. A new encrypted bag is PBES2 with AES. The older schemes are opened so an old archive can be read. |
-| X.509 | One certificate, a signature check, and a path the caller has already arranged, at a time the caller supplies. The path refuses MD5 and SHA-1, an RSA key below 2048 bits, and an expired anchor, and checks the leaf's extendedKeyUsage against a purpose the caller names. |
+| X.509 | One certificate, a signature check, and a path the caller has already arranged, at a time the caller supplies. The path refuses MD5 and SHA-1, an RSA key below 2048 bits, and an expired anchor, checks the leaf's extendedKeyUsage against a purpose the caller names, and applies dNSName and directoryName name constraints. Distinguished names are compared as RFC 5280 section 7.1 and RFC 4518 say, everywhere one is compared, by one function that is also public. |
 | Issuance | A certificate signed with P-256, P-384, Ed25519, or RSA, carrying a basicConstraints, a subjectAltName with a name, an address, a URI and a mailbox, and the key identifiers. |
 | Trust store | A set of anchors, from DER, a PEM bundle, a file, or the operating system's list (a file on Unix, the ROOT store on Windows), found by subject with the key identifiers breaking ties. A bundle load counts what it could not read and carries on. |
 | Path building | From a peer's chain in any order, with extras and gaps: the trust anchors first, then the pool, every candidate that reaches an anchor handed to the path check, whose verdict is the answer. The pool and the search are bounded. A refusal says why. |
@@ -122,8 +122,9 @@ installs `ghoti.io-certificate-dev` instead.
 
 ## Building the library
 
-[cutil](https://github.com/Ghoti-io/cutil) and
-[security](https://github.com/Ghoti-io/security) must already be installed
+[cutil](https://github.com/Ghoti-io/cutil),
+[security](https://github.com/Ghoti-io/security) and
+[unicode](https://github.com/Ghoti-io/unicode) must already be installed
 where pkg-config can see them. A dependency it cannot find is a hard error
 naming the fix.
 
@@ -158,7 +159,9 @@ true - most of them by planting a violation and requiring it to be reported.
 | `make docs` | The Doxygen manual, into `./docs` |
 
 `make test` does not run a container. `make check-oracle` fails if the
-image is missing.
+image is missing. `make test` needs the NIST PKITS data, which
+`tools/pkits/fetch.sh` downloads once and checks against a pinned hash;
+without it the PKITS test fails and says to run the script.
 
 ## The API
 
@@ -185,6 +188,9 @@ program that links `ghoti.io-certificate-0` links these too.
 - [ghoti.io-security](https://github.com/Ghoti-io/security) — the hashes,
   HMAC, PBKDF2, the ciphers the old schemes name, and the signature
   algorithms a certificate is checked and issued with.
+- [ghoti.io-unicode](https://github.com/Ghoti-io/unicode) — the
+  normalization, case folding and character properties RFC 4518's
+  comparison of distinguished names needs.
 - [ghoti.io-cutil](https://github.com/Ghoti-io/cutil) — the allocator.
 
 ## Documentation
@@ -205,14 +211,18 @@ as RFC 9525 has them, identity extraction, the revocation checks and their
 decision, and keys that sign by scheme. Since then, ECDSA certificate
 signatures are verified with SHA-256, SHA-384 or SHA-512 on either curve, and
 keys sign and verify by the TLS 1.2 reading of a scheme as well as the
-TLS 1.3 one.
+TLS 1.3 one, and distinguished names are compared by RFC 4518's preparation
+rather than byte for byte, with directoryName name constraints applied as
+RFC 5280 says (they were matched against the wrong end of the name). The NIST
+PKITS name-chaining and name-constraint paths are part of `make test`.
 
-What is measured: `make test` is 189 tests in 19 binaries and nine gates;
-`make test-asan` and `make test-valgrind` are clean; `make check-oracle`
+What is measured: `make test` is 231 tests in 22 binaries and nine gates;
+`make test-asan` and `make test-valgrind` were clean before the RFC 4518
+comparison was added and have not been run since; `make check-oracle`
 agrees with OpenSSL 3.5.7 except where a difference is declared (see
-[oracles.md](documentation/oracles.md)); twelve fuzz harnesses run from their
-seeds without a trap; `make coverage` is 83.0% of 4,659 lines, the new files
-86% to 97%; the library exports 61 functions.
+[oracles.md](documentation/oracles.md)); thirteen fuzz harnesses run from their
+seeds without a trap; `make coverage` is 85.5% of 5,026 lines, the name
+comparison 95.8%; the library exports 62 functions.
 
 What building the new pieces found in code that was already here, all fixed:
 the documented order of `gcert_x509_path`'s intermediates was backwards (a

@@ -162,8 +162,9 @@ GCERT_API GCERT_Result gcert_trust_get(const GCERT_TrustStore * store, size_t in
 /**
  * @brief Which anchors could have signed @p cert.
  *
- * An anchor is a candidate when its subject is @p cert's issuer, byte for
- * byte. Candidates whose subjectKeyIdentifier equals @p cert's
+ * An anchor is a candidate when its subject is @p cert's issuer, as
+ * ::gcert_x509_name_equal compares names (RFC 5280 section 7.1; a name
+ * that cannot be compared is not a match). Candidates whose subjectKeyIdentifier equals @p cert's
  * authorityKeyIdentifier come first, then those where either is absent,
  * then those where both are present and differ, because a mismatch is the
  * strongest sign the key is wrong but not proof the certificate is. Only

@@ -37,7 +37,10 @@
  * The pool is untrusted input and the search is bounded:
  * ::GCERT_Limits::max_chain_pool certificates are read and
  * ::GCERT_Limits::max_chain_attempts signature checks and path validations
- * are spent, then the answer is ::GCERT_ERR_LIMIT. A pool entry that does
+ * are spent, then the answer is ::GCERT_ERR_LIMIT. Names are compared as
+ * ::gcert_x509_name_equal compares them, each pair at most once per call,
+ * so the name work grows with the square of the pool and not with the
+ * attempts; the memory for that is allocated per call. A pool entry that does
  * not parse is ignored, which is what a client wants of a peer's stray
  * bytes; the leaf must parse.
  */

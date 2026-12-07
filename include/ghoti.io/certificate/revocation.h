@@ -115,7 +115,9 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * @brief Check @p cert against a CRL from @p issuer.
  *
  * Tests, in this order: that @p cert was issued by @p issuer and the list
- * names @p issuer; that @p issuer may sign lists (cRLSign when keyUsage is
+ * names @p issuer (names compared as ::gcert_x509_name_equal does, so an
+ * issuer whose name was re-encoded still matches, and one that cannot be
+ * compared does not); that @p issuer may sign lists (cRLSign when keyUsage is
  * present, and a CA when basicConstraints is); that its key signed it; that
  * it is fresh at @p now; and then whether the serial is on it.
  *
@@ -135,7 +137,10 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 *
  * @p now, and carry extendedKeyUsage id-kp-OCSPSigning (a certificate with no
  * extendedKeyUsage is not a responder, whatever ::gcert_x509_purpose says
  * about it). The CertID is looked up with SHA-256 and then SHA-1, since
- * responders echo the hash of the request they were sent. Freshness is
+ * responders echo the hash of the request they were sent, and its issuer
+ * name hash over both @p cert's issuer field and @p issuer's subject when
+ * their encodings differ (RFC 6960 4.1.1 hashes the issuer's name, which
+ * both are). Freshness is
  * thisUpdate against the skew and nextUpdate, or the age limit when there is
  * no nextUpdate. A status of unknown is unusable, not good.
  *

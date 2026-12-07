@@ -97,9 +97,12 @@ typedef enum GCERT_NameAttr {
  * The call that starts a walk checks every entry. A malformed extension is
  * ::GCERT_ERR_CORRUPT there and yields no entries, never the ones before the
  * defect; later calls read one entry each, so a whole walk is linear in the
- * extension's size. A cursor that is not a position in the extension is
- * ::GCERT_ERR_CORRUPT. The view must not change during a walk. On any result
- * but ::GCERT_OK, the outputs and @p *cursor are left as they were.
+ * extension's size. A cursor past the end of the extension is
+ * ::GCERT_ERR_CORRUPT. One inside it that no call left there is not
+ * detected: it is read as if an entry started there, which can report an
+ * entry that is not in the extension. The view must not change during a
+ * walk. On any result but ::GCERT_OK, the outputs and @p *cursor are left as
+ * they were.
  *
  * @param choice Receives the entry's `GCERT_SAN_*` choice number.
  * @param value Receives the entry's value; for the ASCII kinds, the string

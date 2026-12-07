@@ -5,7 +5,9 @@ key travel in. It was the certificate half of `security` until 2026-10-06,
 when the code was moved here without a change in behaviour (`security`
 commit `7c810c2` is the last state it was in there). The prefix is `GCERT_` /
 `gcert_`. The package is `ghoti.io-certificate-0`, the include path
-`<ghoti.io/certificate/...>`. It depends on `cutil` and on `security`.
+`<ghoti.io/certificate/...>`. It depends on `cutil`, on `security`, and on
+`unicode`, whose normalization and case folding the comparison of
+distinguished names needs (see "How names are compared").
 
 It is a library of its own because the code had no dependent outside
 `security`, so the extraction was as cheap as it would ever be; `archive`, `color` and `audio`
@@ -40,12 +42,13 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_pkcs8_parse`, `gcert_pkcs8_decrypt` | An unencrypted PrivateKeyInfo, and an EncryptedPrivateKeyInfo under PBES2 or PBES1. The result is the RSA factors or the elliptic scalar. An Ed25519 seed is the raw 32 bytes or one octet string around them, which is what OpenSSL and RFC 8410 write. The password bytes are used as given. |
 | `gcert_pkcs12_open` | A PFX, RFC 7292, and MacData is required rather than optional: an archive with none is `GCERT_ERR_UNSUPPORTED`, because nothing about it is authenticated and any success would read as approval. The MAC turns the UTF-8 password into the BMP string with the trailing two zero bytes; a PBES2 or PBES1 bag uses the UTF-8 bytes themselves. A wrong password fails the MAC. The key and the certificates are views of the caller's scratch buffer, or of the input where a bag was not encrypted. |
 | `gcert_x509_parse`, `gcert_x509_signed_by` | One certificate, viewed in the caller's buffer, and its signature checked with the primitives. A critical extension this parser does not understand is rejected. certificatePolicies is read and not enforced. |
-| `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1, an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints on dNSName and directoryName are applied and any other type is `GCERT_ERR_UNSUPPORTED`; directoryName constraints are applied wrongly, as item 4 of section 7 says. The path does not check revocation. A wildcard is only the entire leftmost label. |
+| `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1, an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints on dNSName and directoryName are applied and any other type is `GCERT_ERR_UNSUPPORTED`. A directoryName subtree contains a name whose first RDNs equal it, compared as below, and an empty subtree contains every name; a name within any permitted subtree of its type is permitted, and one within any excluded subtree is refused. The constraints apply to the subject (unless it is empty) and to every dNSName and directoryName in subjectAltName, of every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. The path does not check revocation. A wildcard is only the entire leftmost label. |
+| `gcert_x509_name_equal` | Whether two distinguished names are the same name, as RFC 5280 section 7.1 says, over RFC 4518's string preparation: see "How names are compared". `GCERT_OK` is equal and `GCERT_ERR_MISMATCH` is not; `GCERT_ERR_CORRUPT`, `GCERT_ERR_UNSUPPORTED` and `GCERT_ERR_LIMIT` mean it could not be decided, and none of them is equality. It is the comparison every other function here uses. |
 | `gcert_x509_issue` | A certificate built and signed with P-256, P-384, Ed25519, or RSA. The result parses with `gcert_x509_parse`. A failure wipes the output. |
 | `gcert_crl_parse`, `gcert_crl_signed_by`, `gcert_crl_contains` | A revocation list, its signature, and a serial lookup where a hit is `GCERT_OK` and an absent serial is `GCERT_ERR_MISMATCH`. Fetching the list stays with the caller. |
 | `gcert_ocsp_parse`, `gcert_ocsp_signed_by`, `gcert_ocsp_status` | A basic response, RFC 6960. The caller supplies the issuer-name and issuer-key hashes; a CertID that is not in the response is `GCERT_ERR_MISMATCH`. `GCERT_Ocsp::produced_at` and `GCERT_Ocsp_Single`'s `this_update` and `next_update` are what make the response's age visible. Fetching the response, comparing those times against a clock, and a responder the issuer delegated to all stay with the caller; a delegated response fails closed. |
 | `gcert_trust_*` | A store of anchors, each a copy of the caller's bytes. `add_der` is strict and de-duplicates; `add_pem` and `add_file` read a bundle and **count** what they could not use (`skipped`) without failing, because an operating system's bundle always has a few; `add_system` reads the first of `SSL_CERT_FILE` (not when setuid), the Debian, Fedora, openSUSE and BSD/macOS bundle paths, or the Windows ROOT store. `find_issuers` returns candidates by subject, key-identifier matches first, then unknown, then mismatches, which are ordered last and not excluded because a mismatch is a sign of a wrong key and not proof. |
-| `gcert_chain_build` | A path from a leaf through a pool to a trust anchor. Search depth first, anchors before pool entries; every candidate that reaches an anchor is handed to `gcert_x509_path` and **that answer is the verdict**, so the builder cannot accept what the path check would refuse. Bounded by `GCERT_Limits::max_chain_pool` and `max_chain_attempts`. A refusal carries the most informative reason found. A root the peer sent is never trusted for being sent. An intermediate may be an anchor. |
+| `gcert_chain_build` | A path from a leaf through a pool to a trust anchor. Search depth first, anchors before pool entries; every candidate that reaches an anchor is handed to `gcert_x509_path` and **that answer is the verdict**, so the builder cannot accept what the path check would refuse. Bounded by `GCERT_Limits::max_chain_pool` and `max_chain_attempts`; each name comparison is made once per build. A refusal carries the most informative reason found. A root the peer sent is never trusted for being sent. An intermediate may be an anchor. |
 | `gcert_x509_verify_dns`, `_ip`, `_uri`, `_email`, `_host`, `gcert_ip_parse` | RFC 9525. A reference of one type is matched against entries of that type only, so `192.0.2.1` never matches a dNSName that spells it. A wildcard is the whole leftmost label, matches exactly one label, and needs `wildcard_min_labels` (default 2) after the star; there is no public-suffix list. The common name is read only if the caller asks. |
 | `gcert_crl_check`, `gcert_ocsp_check`, `gcert_revocation_verdict` | The checks around crl.h and ocsp.h. Each returns good, revoked or unusable-with-a-reason and never an error for evidence it cannot use; the verdict is one function: any revoked refuses, otherwise any good accepts, otherwise the policy (hard fail by default). A delegated OCSP responder must be signed by the issuer, in force, and carry id-kp-OCSPSigning itself. Delta, indirect and partitioned CRLs are refused by the parser, not misread here. |
 | `gcert_key_from_pkcs8`, `gcert_key_from_pem`, `gcert_key_sign`, `gcert_key_matches`, `gcert_key_public`, `gcert_x509_verify_signature` | A private key and signing by TLS 1.3 scheme (RSA PKCS#1 and PSS, ECDSA P-256/P-384, Ed25519) with DER ECDSA signatures; the matching verify against a certificate; the key's public half, in the form `gcert_x509_issue` takes. The key is wiped on free and on a failed load; an RSA key is round-tripped at load. |
@@ -59,27 +62,86 @@ The public umbrella is `certificate.h`.
 
 ### How names are compared
 
-Every comparison of two distinguished names here is byte for byte over the
-DER: a certificate's issuer against a candidate's subject in path building
-and in the trust store's issuer search, a CRL's issuer against its
-certificate's issuer, and a directoryName name constraint against a subject,
-RDN by RDN. RFC 5280 section 4.1.2.6 requires a CA to encode its subject in
-the issuer field of everything it issues exactly as it is encoded in its own
-certificate, and in a PKI that does so byte equality and the RFC 4518
-comparison of section 7.1 give the same answer.
+Every comparison of two distinguished names here is one function,
+`gcert_x509_name_equal`, internally `gcert_dn_equal`: a certificate's issuer
+against its issuer's subject in path validation, the trust store's issuer
+search and path building; the subject against the issuer to decide that a
+certificate is self-issued; a CRL's issuer against the certificate's issuer
+and the issuer's subject; a directoryName name constraint against a subject
+or a subjectAltName directoryName; and the OCSP CertID, whose issuer-name hash
+is tried over both the certificate's issuer field and the issuer's subject
+when their bytes differ (RFC 6960 section 4.1.1 hashes "the issuer's
+distinguished name", which RFC 5280 says the two fields both are).
 
-TLS's `certificate_authorities` (RFC 8446 4.2.4, RFC 5246 7.4.4) is matched
-the same way, and this library adds no other comparison for it. The list
-exists so a client can pick a chain the server will accept. A server built
-on this library fills it from its anchors' subjects and validates by byte
-equality, so a byte-equal match predicts its verdict exactly, and a looser
-match would prefer chains that server refuses. Against a server that compares
-more loosely, a name that differs only in encoding costs a preference the
-RFCs make a SHOULD, never a wrong verdict.
+It follows RFC 5280 section 7.1. Two names are equal when they have as many
+RDNs and the RDNs are equal in order. Two RDNs are equal when they have as
+many attributes and the attributes can be paired one to one, each with an
+equal one of the other (a perfect matching, found by augmenting paths over a
+table of every pair). Two attributes are equal when their types are the same
+OID and their values are equal. A value in UTF8String, PrintableString,
+TeletexString (ASCII only), IA5String, UniversalString or BMPString is
+compared after RFC 4518's preparation:
 
-Byte equality refuses some chains RFC 5280 section 7.1 would accept: a CA
-whose name was re-encoded does not chain. That fails closed. Where it does
-not is item 4 of section 7.
+1. **Transcode** to code points. A value that is not valid in its type (a
+   PrintableString with a character outside its set, a TeletexString with a
+   byte above 0x7F, a surrogate, an odd BMPString length) is not compared.
+2. **Map**: the characters RFC 4518 section 2.2 maps to nothing are removed,
+   and those it maps to SPACE become SPACE.
+3. **Fold and normalize**: section 2.2 case folds by RFC 3454's table B.2,
+   which is case folding made stable under NFKC, and section 2.3 normalizes
+   to NFKC. Here that is NFKC, full case folding (not the Turkic variant),
+   and NFKC again, using `unicode`'s tables (Unicode 17.0.0).
+4. **Prohibit**: unassigned code points, private use, noncharacters, U+FFFD,
+   and the RFC's tables C.8 and C.9. A prohibited value is not compared.
+5. **Insignificant space**: leading and trailing spaces are dropped and runs
+   of spaces become one, so a value of spaces equals an empty value; a space
+   before a combining mark is kept, as section 2.6.1 says.
+
+A value of any other type is equal only to the same type with the same
+bytes.
+
+Three things keep the work bounded and the answer deterministic:
+
+- **Byte-equal fast paths.** Byte-identical names, RDNs and attributes are
+  equal once the names' shape is checked, which is every name in a PKI that
+  follows RFC 5280 section 4.1.2.6. Two values that are both ASCII are
+  compared by a streaming pass that applies the same mapping, folding and
+  space rules and needs no buffer; a test compares it with the full pipeline
+  over thousands of random pairs.
+- **Bounds.** A value is prepared into fixed buffers of
+  `GCERT_X509_NAME_VALUE_MAX` (256) code points, and an RDN may hold
+  `GCERT_X509_NAME_RDN_ATTRS_MAX` (16) attributes. Exceeding either is
+  `GCERT_ERR_LIMIT`. Comparing two names is linear in their length plus at
+  most 256 attribute comparisons per RDN, and nothing allocates. The worst
+  RDN, 16 attributes of 256 non-ASCII code points on each side with no pair
+  equal, takes 3.3 ms at `-O2` on an x86-64 host; a name at the size limit
+  holds about five of them. Path building therefore makes each comparison
+  once per build: the search can reach one certificate by hundreds of
+  paths, and asking again on every visit let a pool of a few such names
+  cost seconds. It remembers whether each pool certificate's subject is
+  each reached certificate's issuer, and which anchors each reached
+  certificate's issuer names, so the name work is bounded by the pool's
+  size squared and not by `max_chain_attempts`; a test builds that pool
+  and holds the cost under a bound measured against one comparison.
+- **Undecided is never equal.** A malformed name is `GCERT_ERR_CORRUPT`; a
+  value that cannot be prepared is `GCERT_ERR_UNSUPPORTED`; a bound is
+  `GCERT_ERR_LIMIT`. A definite difference anywhere outweighs all three: an
+  RDN with an attribute that certainly pairs with nothing makes the names
+  unequal. When several undecided results meet, the most serious (corrupt,
+  then unsupported, then a limit) is reported, so the answer is the same
+  whichever name is asked first. Path building, the trust store and the
+  revocation checks treat an undecided comparison as "not the same name";
+  a name constraint that cannot be decided refuses the certificate.
+
+The comparison is an equivalence over the names it decides, which is what
+the attribute matching and every caller rely on; the fuzz target for it
+checks reflexivity, symmetry and transitivity.
+
+TLS's `certificate_authorities` (RFC 8446 4.2.4, RFC 5246 7.4.4) exists so a
+peer can pick a chain the other side will accept. A peer built on this
+library should match it with `gcert_x509_name_equal`, since that is how this
+library will compare the issuer when it validates; byte equality would miss
+a CA whose name was re-encoded and that this library would accept.
 
 ### TLS 1.2 signature schemes
 
@@ -130,11 +192,15 @@ on.
 ## 3. The stack an embedder has to have
 
 Everything works in automatic storage. Measured with `-fstack-usage` at `-O2`
-in `security` before the move: `gcert_x509_path` 5,712 bytes in one frame. The
-signature check under it is `security`'s, and the deepest chain through a
-private-key operation is recorded in `security`'s design document; issuance
-signs, so it is on that chain. A thread with a small stack that issues
-certificates needs to read that number.
+under GCC 16.2: `gcert_x509_path` takes 7,744 bytes in its own frame. The
+deepest chain under it is a name comparison (a name constraint or an issuer
+match): `check_link` 352, `rdns_equal` 1,328, `gcert_dn_values` 3,184 (its
+three buffers of `GCERT_X509_NAME_VALUE_MAX` code points), the preparation
+144 and `unicode`'s normalization about 350, for about 13 KB in all. The
+signature check under the path is `security`'s, and the deepest chain through
+a private-key operation is recorded in `security`'s design document; issuance
+signs, so it is on that chain. A thread with a small stack that validates or
+issues certificates needs to read those numbers.
 
 ## 4. The corpus and the oracle
 
@@ -151,16 +217,26 @@ declared in `tools/oracle/openssl_kat.py` and happens (see
 [oracles.md](oracles.md)).
 
 The fuzz targets under `tests/fuzz/` are libFuzzer with ASan and UBSan, one for
-each parser and one each for names, identities, the trust store, path building
-and key loading; the last two check properties (a built path is accepted by the
-path check; a loaded key signs with every scheme that fits it, under both the
-TLS 1.3 and the TLS 1.2 reading, and is refused every scheme that does not;
-each signature verifies, under the reading it was made for, against a
-certificate issued for the key's public half (`gcert_key_public`), and does
-not verify over another message). The seeds of
-the first seven moved with them. `make fuzz-run-<name>` hands that
+each parser and one each for names, identities, distinguished-name equality,
+the trust store, path building and key loading. Several check properties: a
+built path is accepted by the path check; name equality is reflexive on
+well-formed names, symmetric and transitive; a loaded key signs with every
+scheme that fits it, under both the TLS 1.3 and the TLS 1.2 reading, and is
+refused every scheme that does not; each signature verifies, under the
+reading it was made for, against a certificate issued for the key's public
+half (`gcert_key_public`), and does not verify over another message). The
+seeds of the first seven moved with them. `make fuzz-run-<name>` hands that
 directory to libFuzzer as its corpus, so a campaign writes its own units there
 too.
+
+The NIST Public Key Interoperability Test Suite is a third population:
+`tools/pkits/fetch.sh` downloads it and checks it against a SHA-256 pin, and
+`tests/unit/test_pkits.cpp` runs the paths of its sections 4.3 (name
+chaining) and 4.13 (name constraints), and the section 4.3 CRLs, failing
+rather than skipping when the data is missing. Every path PKITS calls invalid
+is refused, and every one it calls valid is accepted, except those whose
+constraints are rfc822Name or URI forms, which this library refuses as
+unsupported; the test lists them with that result.
 
 ## 5. Departures from the suite conventions
 
@@ -184,7 +260,13 @@ Done since the move: the trust store, path building, names, identity
 extraction, the revocation checks, key loading, ECDSA certificate signatures
 with SHA-256, SHA-384 or SHA-512 on either curve (a P-384 root signed with
 SHA-256 used to be reported as unsupported), signing and verifying by the
-TLS 1.2 reading of the signature schemes, and the two audit items (`host_ok` was shadowed and is gone, with its comment; the
+TLS 1.2 reading of the signature schemes, names compared as RFC 5280 section
+7.1 and RFC 4518 say (they were compared byte for byte), directoryName name
+constraints applied as section 4.2.1.10 says (they were matched against the
+last RDNs instead of the first, required every permitted subtree, skipped
+subjectAltName directoryNames, and applied to an empty subject and to a
+self-issued intermediate), a subjectAltName walk linear in the extension
+(each call used to re-check the whole extension), and the two audit items (`host_ok` was shadowed and is gone, with its comment; the
 `sig_key` check is tested by what it does read, under ASan).
 
 Open:
@@ -200,30 +282,3 @@ Open:
    primitives and none of the code that moved. A harness that decrypts a PBES2
    fixture with poisoned plaintext, and a planted leak that it must see, is the
    missing half.
-4. **directoryName name constraints.** They are applied to the subject
-   only, and wrongly. Found while settling how names are compared (section 2, "How names are compared"),
-   and not fixed yet; each refuses or accepts against RFC 5280 section 4.2.1.10
-   as said:
-   - **The wrong end of the name.** A subtree's RDNs are compared with the
-     *last* RDNs of the subject, where RFC 5280 means the first. An excluded
-     `C=US, O=Evil` therefore does not exclude `C=US, O=Evil, CN=x`, and does
-     exclude `CN=x, C=US, O=Evil`; a permitted subtree refuses and accepts the
-     same two the other way round. Measured against OpenSSL 3.5's `verify`,
-     which refuses the first and accepts the second. This is the one that
-     accepts what it should refuse in ordinary use.
-   - **Several permitted subtrees** are all required, where a name within any
-     one of them is permitted.
-   - **directoryName entries in subjectAltName** are not checked against
-     either list.
-   - **An empty subject** is refused by a permitted subtree, where the
-     constraint does not apply to it; and a self-issued intermediate is
-     constrained, where section 6.1.3 (b) exempts it. Both refuse.
-   - **Byte equality** (section 2, "How names are compared"): an attribute re-encoded (a
-     PrintableString as a UTF8String) or re-cased (`Evil` as `EVIL`) escapes
-     an exclusion. The fix is the RFC 4518 comparison, or a canonical form at
-     least as strict as OpenSSL's, for PrintableString and UTF8String
-     attributes; RFC 4518 needs Unicode normalization and case folding, which
-     this library does not have today.
-
-   Nothing tests a directoryName constraint, and the OpenSSL differential's
-   population has none, which is how all of this stood.

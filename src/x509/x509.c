@@ -35,6 +35,7 @@
 #include <ghoti.io/certificate/x509.h>
 
 #include "../der/der_int.h"
+#include "../names/dn_int.h"
 #include "signed.h"
 
 #include <string.h>
@@ -442,72 +443,6 @@ static int dns_in(const unsigned char * name, size_t nn, const unsigned char * b
   return 0;
 }
 
-static GCERT_Result dn_suffix(const unsigned char * name, size_t name_len,
-    const unsigned char * base, size_t base_len) {
-  GCERT_Der name_seq;
-  GCERT_Der base_seq;
-  const unsigned char * nr[16];
-  size_t nl[16];
-  const unsigned char * br[16];
-  size_t bl[16];
-  size_t nn;
-  size_t bn;
-  size_t i;
-  GCERT_Result result;
-  const unsigned char * p;
-  size_t left;
-
-  result = whole(name, name_len, &name_seq);
-  if (result != GCERT_OK || !gcert_der_is(&name_seq, GCERT_DER_UNIVERSAL, 1, 16)) {
-    return GCERT_ERR_CORRUPT;
-  }
-  result = whole(base, base_len, &base_seq);
-  if (result != GCERT_OK || !gcert_der_is(&base_seq, GCERT_DER_UNIVERSAL, 1, 16)) {
-    return GCERT_ERR_CORRUPT;
-  }
-  nn = 0;
-  p = name_seq.value;
-  left = name_seq.value_len;
-  while (left != 0) {
-    GCERT_Der rdn;
-    if (nn == 16) {
-      return GCERT_ERR_LIMIT;
-    }
-    result = gcert_der_next(&p, &left, &rdn);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    nr[nn] = p - rdn.total_len;
-    nl[nn] = rdn.total_len;
-    nn++;
-  }
-  bn = 0;
-  p = base_seq.value;
-  left = base_seq.value_len;
-  while (left != 0) {
-    GCERT_Der rdn;
-    if (bn == 16) {
-      return GCERT_ERR_LIMIT;
-    }
-    result = gcert_der_next(&p, &left, &rdn);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    br[bn] = p - rdn.total_len;
-    bl[bn] = rdn.total_len;
-    bn++;
-  }
-  if (bn == 0 || bn > nn) {
-    return GCERT_ERR_MISMATCH;
-  }
-  for (i = 0; i < bn; i++) {
-    if (!gcert_der_eq(nr[nn - bn + i], nl[nn - bn + i], br[i], bl[i])) {
-      return GCERT_ERR_MISMATCH;
-    }
-  }
-  return GCERT_OK;
-}
-
 /* [0] and [1] are IMPLICIT. Their contents are the GeneralSubtree values.
  * An EXPLICIT encoding wraps those values in one more SEQUENCE. */
 static GCERT_Result general_subtrees(const GCERT_Der * choice,
@@ -540,197 +475,226 @@ static GCERT_Result general_subtrees(const GCERT_Der * choice,
   return GCERT_OK;
 }
 
-static GCERT_Result apply_one_nc(const GCERT_X509 * cert, const unsigned char * nc,
-    size_t nc_len) {
+/* One nameConstraints extension, split into its permitted and excluded
+ * GeneralSubtrees (either may be absent: n == 0). */
+typedef struct {
+  const unsigned char * p;
+  size_t n;
+} Subtrees;
+
+static int is_dns_base(const GCERT_Der * base) {
+  return base->tag_class == GCERT_DER_CONTEXT && base->constructed == 0 &&
+      base->number == 2;
+}
+
+static int is_dir_base(const GCERT_Der * base) {
+  return base->tag_class == GCERT_DER_CONTEXT && base->constructed == 1 &&
+      base->number == 4;
+}
+
+/* The base of the next GeneralSubtree in @p *p. */
+static GCERT_Result next_base(const unsigned char ** p, size_t * left, GCERT_Der * base) {
+  GCERT_Der tree;
+  const unsigned char * tp;
+  size_t tleft;
+  GCERT_Result result;
+
+  result = gcert_der_next(p, left, &tree);
+  if (result != GCERT_OK || !gcert_der_is(&tree, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  tp = tree.value;
+  tleft = tree.value_len;
+  result = gcert_der_next(&tp, &tleft, base);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (tleft != 0) {
+    GCERT_Der extra;
+    result = gcert_der_next(&tp, &tleft, &extra);
+    if (result != GCERT_OK) {
+      return result;
+    }
+    if (!(extra.tag_class == GCERT_DER_CONTEXT && extra.number == 0 &&
+        extra.value_len == 3 && extra.value[0] == 0x02 &&
+        extra.value[1] == 0x01 && extra.value[2] == 0x00) || tleft != 0) {
+      return GCERT_ERR_UNSUPPORTED;  /* a minimum other than 0, or a maximum */
+    }
+  }
+  return GCERT_OK;
+}
+
+/* Split and check the whole extension before any name is compared with it,
+ * so that what it refuses does not depend on the certificate below: every
+ * subtree is a dNSName or a directoryName holding a well-formed Name, or the
+ * extension is refused. */
+static GCERT_Result nc_split(const unsigned char * nc, size_t nc_len, Subtrees * permitted,
+    Subtrees * excluded) {
   GCERT_Der seq;
   GCERT_Result result;
   const unsigned char * p;
   size_t left;
-  int saw_permit_dns;
-  int dns_permitted;
-  int san_dns;
+  int last = -1;
 
+  permitted->p = NULL;
+  permitted->n = 0;
+  excluded->p = NULL;
+  excluded->n = 0;
   result = whole(nc, nc_len, &seq);
   if (result != GCERT_OK || !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16)) {
     return GCERT_ERR_CORRUPT;
   }
-  saw_permit_dns = 0;
-  dns_permitted = 0;
-  san_dns = 0;
   p = seq.value;
   left = seq.value_len;
   while (left != 0) {
     GCERT_Der choice;
+    Subtrees * into;
     const unsigned char * sp;
     size_t sleft;
-    int excluded;
     result = gcert_der_next(&p, &left, &choice);
     if (result != GCERT_OK || choice.tag_class != GCERT_DER_CONTEXT ||
-        choice.constructed == 0 || choice.number > 1) {
-      return GCERT_ERR_CORRUPT;
+        choice.constructed == 0 || choice.number > 1 || (int)choice.number <= last) {
+      return GCERT_ERR_CORRUPT;  /* [0] then [1], each at most once */
     }
-    excluded = choice.number == 1;
-    result = general_subtrees(&choice, &sp, &sleft);
+    last = (int)choice.number;
+    into = choice.number == 0 ? permitted : excluded;
+    result = general_subtrees(&choice, &into->p, &into->n);
     if (result != GCERT_OK) {
       return result;
     }
-    if (sleft == 0) {
+    if (into->n == 0) {
       return GCERT_ERR_CORRUPT;
     }
+    sp = into->p;
+    sleft = into->n;
     while (sleft != 0) {
-      GCERT_Der tree;
       GCERT_Der base;
-      const unsigned char * tp;
-      size_t tleft;
-      result = gcert_der_next(&sp, &sleft, &tree);
-      if (result != GCERT_OK || !gcert_der_is(&tree, GCERT_DER_UNIVERSAL, 1, 16)) {
-        return GCERT_ERR_CORRUPT;
-      }
-      tp = tree.value;
-      tleft = tree.value_len;
-      result = gcert_der_next(&tp, &tleft, &base);
+      result = next_base(&sp, &sleft, &base);
       if (result != GCERT_OK) {
         return result;
       }
-      if (tleft != 0) {
-        GCERT_Der extra;
-        result = gcert_der_next(&tp, &tleft, &extra);
-        if (result != GCERT_OK) {
-          return result;
+      if (is_dir_base(&base)) {
+        if (gcert_dn_check(base.value, base.value_len, NULL) != GCERT_OK) {
+          return GCERT_ERR_CORRUPT;
         }
-        if (!(extra.tag_class == GCERT_DER_CONTEXT && extra.number == 0 &&
-            extra.value_len == 3 && extra.value[0] == 0x02 &&
-            extra.value[1] == 0x01 && extra.value[2] == 0x00) || tleft != 0) {
-          return GCERT_ERR_UNSUPPORTED;
-        }
-      }
-      if (base.tag_class == GCERT_DER_CONTEXT && base.constructed == 0 &&
-          base.number == 2) {
-        int inside = dns_in(NULL, 0, base.value, base.value_len);
-        (void)inside;
-        if (excluded) {
-          if (cert->san != NULL && cert->san_len != 0) {
-            GCERT_Der names;
-            const unsigned char * np;
-            size_t nleft;
-            result = whole(cert->san, cert->san_len, &names);
-            if (result != GCERT_OK) {
-              return result;
-            }
-            np = names.value;
-            nleft = names.value_len;
-            while (nleft != 0) {
-              GCERT_Der gn;
-              result = gcert_der_next(&np, &nleft, &gn);
-              if (result != GCERT_OK) {
-                return result;
-              }
-              if (gn.tag_class == GCERT_DER_CONTEXT && gn.constructed == 0 &&
-                  gn.number == 2 &&
-                  dns_in(gn.value, gn.value_len, base.value, base.value_len)) {
-                return GCERT_ERR_MISMATCH;
-              }
-            }
-          }
-        } else {
-          saw_permit_dns = 1;
-        }
-      } else if (base.tag_class == GCERT_DER_CONTEXT && base.constructed == 1 &&
-          base.number == 4) {
-        result = dn_suffix(cert->subject, cert->subject_len, base.value,
-            base.value_len);
-        if (excluded) {
-          if (result == GCERT_OK) {
-            return GCERT_ERR_MISMATCH;
-          }
-          if (result != GCERT_ERR_MISMATCH) {
-            return result;
-          }
-        } else if (result != GCERT_OK) {
-          return result;
-        }
-      } else {
+      } else if (!is_dns_base(&base)) {
         return GCERT_ERR_UNSUPPORTED;
       }
     }
   }
-  if (saw_permit_dns) {
-    if (cert->san == NULL) {
-      return GCERT_OK;
+  return GCERT_OK;
+}
+
+/* Is the dNSName @p name, or the directoryName @p name, within any subtree of
+ * its own type in @p t? GCERT_OK when within one, GCERT_ERR_MISMATCH when
+ * within none, and a comparison that could not be decided otherwise (only
+ * when no subtree held the name). @p any is set when @p t has at least one
+ * subtree of the type. */
+static GCERT_Result within_any(const Subtrees * t, int dir, const unsigned char * name,
+    size_t name_len, int * any) {
+  const unsigned char * p = t->p;
+  size_t left = t->n;
+  GCERT_Result undecided = GCERT_OK;
+
+  *any = 0;
+  while (left != 0) {
+    GCERT_Der base;
+    (void)next_base(&p, &left, &base);  /* checked by nc_split */
+    if (dir && is_dir_base(&base)) {
+      GCERT_Result r;
+      *any = 1;
+      r = gcert_dn_within(name, name_len, base.value, base.value_len);
+      if (r == GCERT_OK) {
+        return GCERT_OK;
+      }
+      if (r != GCERT_ERR_MISMATCH && undecided == GCERT_OK) {
+        undecided = r;
+      }
+    } else if (!dir && is_dns_base(&base)) {
+      *any = 1;
+      if (dns_in(name, name_len, base.value, base.value_len)) {
+        return GCERT_OK;
+      }
     }
-    {
-      GCERT_Der names;
-      const unsigned char * np;
-      size_t nleft;
-      result = whole(cert->san, cert->san_len, &names);
-      if (result != GCERT_OK || !gcert_der_is(&names, GCERT_DER_UNIVERSAL, 1, 16)) {
+  }
+  return undecided != GCERT_OK ? undecided : GCERT_ERR_MISMATCH;
+}
+
+/* One name of one type against one extension: within a permitted subtree
+ * when there are any of its type, and within no excluded one. */
+static GCERT_Result nc_name(const Subtrees * permitted, const Subtrees * excluded, int dir,
+    const unsigned char * name, size_t name_len) {
+  GCERT_Result r;
+  int any;
+
+  r = within_any(excluded, dir, name, name_len, &any);
+  if (r == GCERT_OK) {
+    return GCERT_ERR_MISMATCH;
+  }
+  if (r != GCERT_ERR_MISMATCH) {
+    return r;
+  }
+  r = within_any(permitted, dir, name, name_len, &any);
+  if (any && r != GCERT_OK) {
+    return r;
+  }
+  return GCERT_OK;
+}
+
+/* RFC 5280 4.2.1.10 and 6.1.3 (b)(c): @p cert's names against one CA's
+ * nameConstraints. The directoryNames are the subject, when it has an RDN
+ * (a constraint applies only to a name form that is present), and every
+ * directoryName in subjectAltName; the dNSNames are subjectAltName's. */
+static GCERT_Result apply_one_nc(const GCERT_X509 * cert, const unsigned char * nc,
+    size_t nc_len) {
+  Subtrees permitted;
+  Subtrees excluded;
+  GCERT_Result result;
+  size_t rdns = 0;
+
+  result = nc_split(nc, nc_len, &permitted, &excluded);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (gcert_dn_check(cert->subject, cert->subject_len, &rdns) != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (rdns != 0) {
+    result = nc_name(&permitted, &excluded, 1, cert->subject, cert->subject_len);
+    if (result != GCERT_OK) {
+      return result;
+    }
+  }
+  if (cert->san != NULL && cert->san_len != 0) {
+    GCERT_Der names;
+    const unsigned char * np;
+    size_t nleft;
+    result = whole(cert->san, cert->san_len, &names);
+    if (result != GCERT_OK || !gcert_der_is(&names, GCERT_DER_UNIVERSAL, 1, 16)) {
+      return GCERT_ERR_CORRUPT;
+    }
+    np = names.value;
+    nleft = names.value_len;
+    while (nleft != 0) {
+      GCERT_Der gn;
+      result = gcert_der_next(&np, &nleft, &gn);
+      if (result != GCERT_OK) {
         return GCERT_ERR_CORRUPT;
       }
-      np = names.value;
-      nleft = names.value_len;
-      while (nleft != 0) {
-        GCERT_Der gn;
-        int matched;
-        result = gcert_der_next(&np, &nleft, &gn);
-        if (result != GCERT_OK) {
-          return result;
-        }
-        if (!(gn.tag_class == GCERT_DER_CONTEXT && gn.constructed == 0 &&
-            gn.number == 2)) {
-          continue;
-        }
-        san_dns = 1;
-        matched = 0;
-        {
-          const unsigned char * cp = seq.value;
-          size_t cleft = seq.value_len;
-          while (cleft != 0) {
-            GCERT_Der choice;
-            result = gcert_der_next(&cp, &cleft, &choice);
-            if (result != GCERT_OK) {
-              return result;
-            }
-            if (choice.number != 0) {
-              continue;
-            }
-            {
-              const unsigned char * tp;
-              size_t tleft;
-              result = general_subtrees(&choice, &tp, &tleft);
-              if (result != GCERT_OK) {
-                return result;
-              }
-              while (tleft != 0) {
-                GCERT_Der tree;
-                GCERT_Der base;
-                const unsigned char * ip;
-                size_t ileft;
-                result = gcert_der_next(&tp, &tleft, &tree);
-                if (result != GCERT_OK) {
-                  return result;
-                }
-                ip = tree.value;
-                ileft = tree.value_len;
-                result = gcert_der_next(&ip, &ileft, &base);
-                if (result != GCERT_OK) {
-                  return result;
-                }
-                if (base.number == 2 && base.tag_class == GCERT_DER_CONTEXT &&
-                    dns_in(gn.value, gn.value_len, base.value, base.value_len)) {
-                  matched = 1;
-                }
-              }
-            }
-          }
-        }
-        if (!matched) {
-          return GCERT_ERR_MISMATCH;
-        }
-        dns_permitted = 1;
+      if (gn.tag_class != GCERT_DER_CONTEXT) {
+        return GCERT_ERR_CORRUPT;
+      }
+      if (gn.constructed == 0 && gn.number == 2) {
+        result = nc_name(&permitted, &excluded, 0, gn.value, gn.value_len);
+      } else if (gn.constructed == 1 && gn.number == 4) {
+        result = nc_name(&permitted, &excluded, 1, gn.value, gn.value_len);
+      } else {
+        result = GCERT_OK;
+      }
+      if (result != GCERT_OK) {
+        return result;
       }
     }
-    (void)dns_permitted;
-    (void)san_dns;
   }
   return GCERT_OK;
 }
@@ -1229,7 +1193,7 @@ GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert, const GCERT_X509 * is
 }
 
 static int names_eq(const GCERT_X509 * a_subject, const GCERT_X509 * b_issuer) {
-  return gcert_der_eq(a_subject->subject, a_subject->subject_len,
+  return gcert_dn_same(a_subject->subject, a_subject->subject_len,
       b_issuer->issuer, b_issuer->issuer_len);
 }
 
@@ -1237,8 +1201,11 @@ static int in_force(const GCERT_X509 * cert, int64_t unix_time) {
   return cert->not_before <= unix_time && unix_time <= cert->not_after;
 }
 
+/* RFC 5280 6.1: issuer and subject are the same name. A comparison that
+ * cannot be decided is "not self-issued", which counts against
+ * pathLenConstraint and keeps name constraints applied. */
 static int self_issued(const GCERT_X509 * cert) {
-  return gcert_der_eq(cert->subject, cert->subject_len, cert->issuer,
+  return gcert_dn_same(cert->subject, cert->subject_len, cert->issuer,
       cert->issuer_len);
 }
 
@@ -1267,7 +1234,7 @@ static GCERT_Result key_big_enough(const GCERT_X509 * cert) {
 
 static GCERT_Result check_link(const GCERT_X509 * cert, const GCERT_X509 * parent,
     int64_t unix_time, const GCERT_X509 * const * prior, size_t prior_n,
-    int require_ca) {
+    int require_ca, int constrained) {
   GCERT_Result result;
   size_t i;
 
@@ -1289,7 +1256,7 @@ static GCERT_Result check_link(const GCERT_X509 * cert, const GCERT_X509 * paren
   if (!in_force(cert, unix_time)) {
     return GCERT_ERR_MISMATCH;
   }
-  for (i = 0; i < prior_n; i++) {
+  for (i = 0; constrained && i < prior_n; i++) {
     if (prior[i]->name_constraints_len == 0) {
       continue;
     }
@@ -1322,6 +1289,7 @@ GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
   size_t prior_n;
   size_t i;
   int room;
+  int si;
 
   if (leaf == NULL || anchor == NULL || (mids == NULL && mid_count != 0) ||
       (mid_lens == NULL && mid_count != 0)) {
@@ -1354,19 +1322,24 @@ GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
   prior_n = 1;
   room = trust.path_len_set ? (int)trust.path_len : -1;
   for (i = 0; i < mid_count; i++) {
-    if (room == 0) {
-      return GCERT_ERR_MISMATCH;
-    }
     result = gcert_x509_parse(mids[i], mid_lens[i], &chain[i]);
     if (result != GCERT_OK) {
       return result;
     }
+    /* RFC 5280 6.1.4 (l): only a certificate that is not self-issued needs
+     * room left under pathLenConstraint, and only it uses some up. And
+     * 6.1.3 (b) and (c): a self-issued intermediate is exempt from the name
+     * constraints above it. The leaf never is. */
+    si = self_issued(&chain[i]);
+    if (!si && room == 0) {
+      return GCERT_ERR_MISMATCH;
+    }
     result = check_link(&chain[i], prior[prior_n - 1u], unix_time, prior,
-        prior_n, 1);
+        prior_n, 1, !si);
     if (result != GCERT_OK) {
       return result;
     }
-    if (!self_issued(&chain[i]) && room > 0) {
+    if (!si && room > 0) {
       room--;
     }
     if (chain[i].path_len_set && (room < 0 || (int)chain[i].path_len < room)) {
@@ -1378,7 +1351,7 @@ GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
   if (result != GCERT_OK) {
     return result;
   }
-  result = check_link(&end, prior[prior_n - 1u], unix_time, prior, prior_n, 0);
+  result = check_link(&end, prior[prior_n - 1u], unix_time, prior, prior_n, 0, 1);
   if (result != GCERT_OK) {
     return result;
   }

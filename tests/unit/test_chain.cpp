@@ -2,14 +2,16 @@
  * @file
  *
  * Path building (chain.h): the pool in any order, extras, a missing link, a
- * re-issued intermediate that has expired, a cycle, and a pool built to make
- * the search cost more than it is allowed to.
+ * re-issued intermediate that has expired, a cycle, and pools built to make
+ * the search, or its name comparisons, cost more than they are allowed to.
  *
  * Copyright 2026 by Corey Pennycuff
  */
 
 #include "pki.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -387,6 +389,85 @@ TEST(Chain, ASearchBuiltToBeExpensiveStopsAtTheBudget) {
   limits.max_chain_attempts = 1000000;
   EXPECT_EQ(build(st, leaf, pool, &c, pki::kNow, 0, &limits), GCERT_ERR_MISMATCH);
   EXPECT_EQ(c.failure, GCERT_CHAIN_UNKNOWN_ISSUER);
+}
+
+namespace {
+
+/* One RDN of sixteen UTF8String attributes, each 128 CJK code points, so
+ * that comparing it with a name that differs in every attribute's last code
+ * point prepares all 256 pairs in full. */
+Bytes heavy_name(int salt) {
+  std::vector<pki::Atv> rdn;
+  for (int a = 0; a < 16; a++) {
+    Bytes v;
+    for (int i = 0; i < 128; i++) {
+      unsigned cp = i == 127 ? 0xac00u + static_cast<unsigned>(salt * 16 + a)
+                            : 0x4e00u + static_cast<unsigned>((i * 7 + a) % 500);
+      v.push_back(static_cast<unsigned char>(0xe0 | (cp >> 12)));
+      v.push_back(static_cast<unsigned char>(0x80 | ((cp >> 6) & 0x3f)));
+      v.push_back(static_cast<unsigned char>(0x80 | (cp & 0x3f)));
+    }
+    rdn.push_back(pki::Atv{pki::kOidCN, 0x0c, v});
+  }
+  return pki::dn({rdn});
+}
+
+double seconds_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+} /* namespace */
+
+/* Six re-issues of one self-issued CA can be chained in thousands of
+ * orders, so the search spends its whole budget, and every certificate it
+ * reaches has its issuer name compared with each pool entry. Four decoys
+ * carry a subject that is expensive to tell apart from that name. A
+ * comparison is remembered for the rest of the build, so the decoys are
+ * compared once per certificate reached (7 x 4 times), not once per attempt
+ * (about 256 x 4). What the decoys add is the difference between building
+ * with them and without them, which leaves out the signature checks; the
+ * bound is set against one comparison measured here, so it holds under any
+ * instrumentation that slows both alike. */
+TEST(Chain, EachNameComparisonIsMadeOncePerBuild) {
+  const Bytes h = heavy_name(0);
+  const Key k = pki::key(90);
+  Pool mesh;
+  for (unsigned i = 0; i < 6; i++) {
+    mesh.add(pki::raw_cert(h, h, k, k, {pki::ca_extension()}, 10 + i));
+  }
+  Pool pool = mesh;
+  std::vector<Bytes> decoys;
+  for (int d = 1; d <= 4; d++) {
+    decoys.push_back(heavy_name(d));
+    pool.add(pki::raw_cert(decoys.back(), pki::name("decoy issuer"),
+        pki::key(static_cast<unsigned char>(90 + d)), pki::key(95), {pki::ca_extension()}));
+  }
+  Bytes leaf = pki::raw_cert(pki::name("leaf"), h, pki::key(1), k, {});
+  Store st;
+  st.add(pki::root("elsewhere", pki::key(99)));
+
+  double one = 1e9;
+  for (int r = 0; r < 3; r++) {
+    auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(gcert_x509_name_equal(h.data(), h.size(), decoys[0].data(), decoys[0].size()),
+        GCERT_ERR_MISMATCH);
+    one = std::min(one, seconds_since(t0));
+  }
+
+  GCERT_Chain c;
+  double with = 1e9, without = 1e9;
+  for (int r = 0; r < 2; r++) {
+    auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(build(st, leaf, mesh, &c), GCERT_ERR_LIMIT);
+    without = std::min(without, seconds_since(t0));
+    t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(build(st, leaf, pool, &c), GCERT_ERR_LIMIT);
+    with = std::min(with, seconds_since(t0));
+  }
+  /* 28 comparisons fit well inside 100; one per attempt is about 1000. */
+  EXPECT_LT(with - without, 100 * one)
+      << "with decoys " << with << " s, without " << without << " s, one comparison " << one
+      << " s";
 }
 
 TEST(Chain, ThePoolIsBounded) {
