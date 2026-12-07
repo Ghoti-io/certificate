@@ -634,6 +634,32 @@ TEST(PolicyPath, AnExponentialTreeIsRefused) {
   EXPECT_EQ(big.check(nullptr, &s, &lim), GCERT_OK);
 }
 
+/* The longest path there is: GCERT_X509_CHAIN_MAX intermediates and the
+ * leaf, whose certificatePolicies is the last level of the tree. The path's
+ * own storage for the anchor, the intermediates and the leaf was one slot
+ * short, so the leaf of every such path was written past the end of two
+ * stack arrays (UBSan reported it once the ASan build compiled under GCC
+ * 16). Here the leaf's level must decide the answer, so a leaf that was not
+ * processed, or a path refused for want of room, fails. */
+TEST(PolicyPath, TheLongestPathProcessesItsLeaf) {
+  std::vector<Cert> certs;
+  for (size_t i = 0; i < GCERT_X509_CHAIN_MAX; i++) {
+    certs.push_back({"CA" + std::to_string(i + 1), {cp({P(1), P(2)})}});
+  }
+  certs.push_back({"Leaf", {cp({P(2)})}, false});
+  Path p(certs);
+  ASSERT_EQ(p.mids.size(), GCERT_X509_CHAIN_MAX);
+  EXPECT_EQ(p.plain(), GCERT_OK);
+  GCERT_PolicySet s;
+  ASSERT_EQ(p.check(nullptr, &s), GCERT_OK);
+  EXPECT_EQ(policies_of(s), (std::set<Bytes>{P(2)})) << "the leaf's level is the answer";
+  Inputs p1({P(1)}, true);
+  EXPECT_EQ(p.check(&p1.in, &s), GCERT_ERR_MISMATCH) << "only the leaf leaves P1 out";
+  Inputs p2({P(2)}, true);
+  ASSERT_EQ(p.check(&p2.in, &s), GCERT_OK);
+  EXPECT_EQ(policies_of(s), (std::set<Bytes>{P(2)}));
+}
+
 TEST(PolicyPath, TheSetIsCappedOnlyWhenAskedFor) {
   std::vector<Bytes> many;
   for (unsigned i = 1; i <= GCERT_X509_POLICY_SET_MAX + 1u; i++) {

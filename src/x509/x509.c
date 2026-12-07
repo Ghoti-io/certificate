@@ -971,6 +971,10 @@ GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
       anchor_len, unix_time, purpose, NULL, NULL, NULL, NULL);
 }
 
+/* Slots for a whole path: the anchor, GCERT_X509_CHAIN_MAX intermediates
+ * and the leaf. */
+#define PATH_SLOTS (GCERT_X509_CHAIN_MAX + 2u)
+
 GCERT_Result gcert_x509_path_policy(const void * leaf, size_t leaf_len,
     const void * const * mids, const size_t * mid_lens, size_t mid_count,
     const void * anchor, size_t anchor_len, int64_t unix_time,
@@ -981,8 +985,10 @@ GCERT_Result gcert_x509_path_policy(const void * leaf, size_t leaf_len,
   GCERT_X509 chain[GCERT_X509_CHAIN_MAX];
   GCERT_X509 end;
   GCERT_Result result;
-  const GCERT_X509 * prior[GCERT_X509_CHAIN_MAX + 1u];
-  int prior_si[GCERT_X509_CHAIN_MAX + 1u];
+  /* The anchor, every intermediate, and the leaf, which the policy
+   * processing below needs in the same array as the rest. */
+  const GCERT_X509 * prior[PATH_SLOTS];
+  int prior_si[PATH_SLOTS];
   uint32_t max_nodes;
   size_t prior_n;
   size_t i;
@@ -1068,7 +1074,12 @@ GCERT_Result gcert_x509_path_policy(const void * leaf, size_t leaf_len,
     return result;
   }
   /* RFC 5280 section 6.1's policy processing runs over the certificates
-   * below the anchor: prior[1..] and the leaf. */
+   * below the anchor: prior[1..] and the leaf. With GCERT_X509_CHAIN_MAX
+   * intermediates the leaf is the last slot; an array one short of that
+   * was written past its end by every such path. */
+  if (prior_n >= PATH_SLOTS) {
+    return GCERT_ERR_INTERNAL;
+  }
   prior_si[prior_n] = 0;
   prior[prior_n] = &end;
   result = gcert_policy_process(&prior[1], &prior_si[1], prior_n, policy, max_nodes,

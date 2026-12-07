@@ -393,8 +393,9 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  *   server certificate as far as this function is concerned.
  * @return ::GCERT_OK, ::GCERT_ERR_MISMATCH, ::GCERT_ERR_CORRUPT,
  *   ::GCERT_ERR_UNSUPPORTED, ::GCERT_ERR_LIMIT, ::GCERT_ERR_OOM,
- *   ::GCERT_ERR_INVALID, or ::GCERT_ERR_INTERNAL if an internal bound of
- *   the policy tree is found broken (a defect, never an answer).
+ *   ::GCERT_ERR_INVALID, or ::GCERT_ERR_INTERNAL if an internal bound (of
+ *   the policy tree, or of the path's own storage) is found broken (a
+ *   defect, never an answer).
  */
 GCERT_API GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
     const void * const * mids, const size_t * mid_lens, size_t mid_count,
