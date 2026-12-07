@@ -309,9 +309,11 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  * Certificate policies are processed as ::gcert_x509_path_policy processes
  * them with the default inputs (any policy, nothing required or inhibited)
  * and the default ::GCERT_Limits::max_policy_nodes, and the set is not
- * returned. With those inputs a path is refused on policy grounds only
- * when one of its own certificates requires an explicit policy
- * (policyConstraints) and the path is valid for none.
+ * returned. With those inputs a path is refused on policy grounds when one
+ * of its own certificates requires an explicit policy (policyConstraints)
+ * and the path is valid for none (::GCERT_ERR_MISMATCH), when its tree
+ * passes the bound (::GCERT_ERR_LIMIT), and when a certificate names a
+ * policy twice (::GCERT_ERR_CORRUPT).
  *
  * What it refuses that RFC 5280's algorithm does not require, each
  * because a caller of this function is making a trust decision and the
@@ -335,8 +337,9 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  *   instead: a certificate issued for e-mail is otherwise a valid TLS
  *   server certificate as far as this function is concerned.
  * @return ::GCERT_OK, ::GCERT_ERR_MISMATCH, ::GCERT_ERR_CORRUPT,
- *   ::GCERT_ERR_UNSUPPORTED, ::GCERT_ERR_LIMIT, ::GCERT_ERR_OOM, or
- *   ::GCERT_ERR_INVALID.
+ *   ::GCERT_ERR_UNSUPPORTED, ::GCERT_ERR_LIMIT, ::GCERT_ERR_OOM,
+ *   ::GCERT_ERR_INVALID, or ::GCERT_ERR_INTERNAL if an internal bound of
+ *   the policy tree is found broken (a defect, never an answer).
  */
 GCERT_API GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
     const void * const * mids, const size_t * mid_lens, size_t mid_count,

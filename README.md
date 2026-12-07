@@ -30,6 +30,7 @@ next to the function.
 | Issuance | A certificate signed with P-256, P-384, Ed25519, or RSA, carrying a basicConstraints, a subjectAltName with a name, an address, a URI and a mailbox, and the key identifiers. |
 | Trust store | A set of anchors, from DER, a PEM bundle, a file, or the operating system's list (a file on Unix, the ROOT store on Windows), found by subject with the key identifiers breaking ties. A bundle load counts what it could not read and carries on. |
 | Path building | From a peer's chain in any order, with extras and gaps: the trust anchors first, then the pool, every candidate that reaches an anchor handed to the path check, whose verdict is the answer. The pool and the search are bounded. A refusal says why. |
+| Certificate policies | RFC 5280 section 6.1's valid-policy tree over a path, with the caller's initial policy set and its three inhibit and explicit flags; the answer is the set of policies the path is valid for. certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy are checked against RFC 5280's profile. The tree is bounded. |
 | Names | RFC 9525: a DNS name, an IP address, a URI, a mailbox. A wildcard is the whole leftmost label and matches one, and needs two labels after the star. The common name is not read unless asked. |
 | CRL | Parse, check the signature, look up a serial, and check it for a certificate: the right issuer, allowed to sign, fresh. |
 | OCSP | A basic response, with `producedAt`, `thisUpdate` and `nextUpdate`. Checked for a certificate: the right issuer or a delegated responder that is authorised, fresh, and a status that is not unknown. |
@@ -44,6 +45,7 @@ pointers in a parsed result address the caller's buffer.
 
 - Results are `GCERT_Result`. The primitives under this library return `GSEC_Result`, and nothing here hands one to the caller: a signature that does not verify is `GCERT_ERR_MISMATCH`, and `GCERT_OK` is the only success. The two enums have the same members, and `src/core/sec_result.h` is the one place one becomes the other.
 - `gcert_x509_path` is where a trust policy lives: MD5 and SHA-1 links, RSA keys below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own validity period are `GCERT_ERR_UNSUPPORTED` or `GCERT_ERR_MISMATCH` there, while `gcert_x509_signed_by` still verifies a weak signature so an old certificate can be identified before it is refused. Pass a `GCERT_X509_EKU_*` purpose, or check it yourself with `gcert_x509_purpose`: without one, a certificate issued for e-mail is a valid TLS certificate as far as the path is concerned.
+- `gcert_x509_path` and `gcert_chain_build` process certificate policies with RFC 5280's default inputs, so a certificate's own requireExplicitPolicy can refuse a path. To ask which policies a path is valid for, or to require some, call `gcert_x509_path_policy` or `gcert_chain_build_policy`. A path whose policy tree passes `GCERT_Limits::max_policy_nodes` is `GCERT_ERR_LIMIT`.
 - `gcert_x509_path` takes exactly one anchor and an ordered path, **anchor's side first**. A verifier has a store and a peer's chain in any order: that is `gcert_chain_build`, and its answer is `gcert_x509_path`'s.
 - A path says the chain is good. It does not say the certificate is for the host you meant: `gcert_x509_verify_host` does, and a client needs both. It does not say the certificate is not revoked: `gcert_crl_check` and `gcert_ocsp_check` look at evidence the caller fetched, and `gcert_revocation_verdict` is where "no usable evidence" becomes a decision, **refuse** unless the policy says otherwise.
 - Names compare ASCII, and a name that is not ASCII is `GCERT_ERR_INVALID`. Turning an internationalised name into its A-label is the caller's. `*.co.uk` is a wildcard that matches `a.co.uk`: there is no public-suffix list here.
@@ -214,15 +216,17 @@ keys sign and verify by the TLS 1.2 reading of a scheme as well as the
 TLS 1.3 one, and distinguished names are compared by RFC 4518's preparation
 rather than byte for byte, with directoryName name constraints applied as
 RFC 5280 says (they were matched against the wrong end of the name). The NIST
-PKITS name-chaining and name-constraint paths are part of `make test`.
+PKITS name-chaining, name-constraint and certificate-policy paths are part of
+`make test`, the policy paths with each sub-test's initial inputs.
 
-What is measured: `make test` is 231 tests in 22 binaries and nine gates;
+What is measured: `make test` is 265 tests in 23 binaries and nine gates;
 `make test-asan` and `make test-valgrind` were clean before the RFC 4518
 comparison was added and have not been run since; `make check-oracle`
 agrees with OpenSSL 3.5.7 except where a difference is declared (see
 [oracles.md](documentation/oracles.md)); thirteen fuzz harnesses run from their
 seeds without a trap; `make coverage` is 85.5% of 5,026 lines, the name
-comparison 95.8%; the library exports 62 functions.
+comparison 95.8% (both measured before certificate policies were added); the
+library exports 65 functions.
 
 What building the new pieces found in code that was already here, all fixed:
 the documented order of `gcert_x509_path`'s intermediates was backwards (a

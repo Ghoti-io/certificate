@@ -72,6 +72,19 @@ static int is_seq(const GCERT_Der * v) {
   return gcert_der_is(v, GCERT_DER_UNIVERSAL, 1, 16);
 }
 
+/* An INTEGER's contents are DER: present, and not padded with a byte that
+ * only repeats the next one's sign. The value is not read. */
+static int integer_minimal(const GCERT_Der * v) {
+  if (v->value_len == 0) {
+    return 0;
+  }
+  if (v->value_len >= 2 && ((v->value[0] == 0x00 && (v->value[1] & 0x80u) == 0) ||
+      (v->value[0] == 0xff && (v->value[1] & 0x80u) != 0))) {
+    return 0;
+  }
+  return 1;
+}
+
 static int is_any_policy(const GCERT_Der * oid) {
   return gcert_der_eq(oid->value, oid->value_len, OID_ANY_POLICY, sizeof OID_ANY_POLICY);
 }
@@ -121,7 +134,7 @@ static GCERT_Result check_user_notice(const GCERT_Der * notice) {
     while (rleft != 0) {
       GCERT_Der number;
       if (gcert_der_next(&rp, &rleft, &number) != GCERT_OK ||
-          !gcert_der_is(&number, GCERT_DER_UNIVERSAL, 0, 2) || number.value_len == 0) {
+          !gcert_der_is(&number, GCERT_DER_UNIVERSAL, 0, 2) || !integer_minimal(&number)) {
         return GCERT_ERR_CORRUPT;
       }
     }
@@ -418,6 +431,8 @@ typedef struct Tree {
   size_t scratch_used;
 } Tree;
 
+static int add_size(size_t * total, size_t count, size_t size);
+
 static GCERT_Result new_node(Tree * t, uint32_t valid, uint32_t parent, uint32_t depth,
     uint32_t * index) {
   if (t->count >= t->max) {
@@ -425,11 +440,16 @@ static GCERT_Result new_node(Tree * t, uint32_t valid, uint32_t parent, uint32_t
   }
   if (t->count == t->cap) {
     uint32_t cap = t->cap == 0 ? 64u : t->cap * 2u;
+    size_t bytes = 0;
     Node * grown;
     if (cap > t->max || cap < t->cap) {
       cap = t->max;
     }
-    grown = t->alloc->realloc_fn(t->alloc->ctx, t->v, (size_t)cap * sizeof *t->v);
+    /* Only a 32-bit size_t can fail this, with a raised bound. */
+    if (!add_size(&bytes, cap, sizeof *t->v)) {
+      return GCERT_ERR_OOM;
+    }
+    grown = t->alloc->realloc_fn(t->alloc->ctx, t->v, bytes);
     if (grown == NULL) {
       return GCERT_ERR_OOM;
     }
@@ -983,9 +1003,10 @@ GCERT_Result gcert_policy_process(const GCERT_X509 * const * certs,
         !add_size(&bytes, map_total, sizeof(Pair)) || !align_size(&bytes) ||
         !add_size(&bytes, pol_total + user_n, sizeof(uint32_t)) ||
         /* rep, in_cert, matched, mark, memo_at, memo_off, memo_n: per id */
-        !add_size(&bytes, (ref_total + 1u) * 7u, sizeof(uint32_t)) ||
+        !add_size(&bytes, ref_total + 1u, 7u * sizeof(uint32_t)) ||
         /* scratch: the memo lists of one depth */
-        !add_size(&bytes, map_total + ref_total + 1u, sizeof(uint32_t)) ||
+        !add_size(&bytes, map_total, sizeof(uint32_t)) ||
+        !add_size(&bytes, ref_total + 1u, sizeof(uint32_t)) ||
         !align_size(&bytes)) {
       return GCERT_ERR_LIMIT;
     }

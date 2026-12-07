@@ -178,12 +178,21 @@ The answer is the user-constrained set, computed as PKITS describes it over
 the tree after 6.1.5 (g): any-policy when an anyPolicy node survives at the
 leaf's depth, otherwise the valid_policy of every node whose parent is an
 anyPolicy node (the policies named in the issuer's domain, after mapping).
-The authorities-constrained set is the same call with the default inputs. An
-initial set that is empty or names anyPolicy is any-policy. The default
-inputs (a null pointer, or all zeros) are any-policy and three false flags,
-which is what `gcert_x509_path` and `gcert_chain_build` run: the only change
-for their callers is that a certificate's own policyConstraints now apply,
-and the node bound.
+The authorities-constrained set is the same call with an any-policy initial
+set and the same three flags. An initial set that is empty or names
+anyPolicy is any-policy. The default inputs (a null pointer, or all zeros)
+are any-policy and three false flags, which is what `gcert_x509_path` and
+`gcert_chain_build` run. What their callers see change: a certificate's own
+policyConstraints now apply (`GCERT_ERR_MISMATCH`); a path whose tree passes
+the node bound is `GCERT_ERR_LIMIT`; a policy named twice in one certificate
+is `GCERT_ERR_CORRUPT`; the tree's allocation can fail (`GCERT_ERR_OOM`);
+`gcert_x509_parse` is stricter about the policy extensions (it refuses a
+qualifier of the wrong shape, a mapping from or to anyPolicy, an empty
+policyConstraints), and accepts a critical policyMappings,
+policyConstraints or inhibitAnyPolicy it used to refuse as unknown; and
+`gcert_chain_build` answers `GCERT_ERR_LIMIT` rather than
+`GCERT_ERR_MISMATCH` when a bound (policy tree or name comparison) is why no
+path was accepted.
 
 The tree costs time and memory linear in the nodes it creates plus the
 extensions' sizes. Every policy OID in the path is interned to a small
@@ -266,15 +275,16 @@ with no container, and `MANIFEST` is their SHA-256. The container is OpenSSL
 [oracles.md](oracles.md). A difference fails the target.
 
 The oracle is a differential as well as a set of known answers: for names,
-chains, signatures and revocation it builds a population with OpenSSL, runs
-both, and requires the answers to agree except where the difference is
-declared in `tools/oracle/openssl_kat.py` and happens (see
+chains, certificate policies, signatures and revocation it builds a
+population with OpenSSL, runs both, and requires the answers to agree except
+where the difference is declared in `tools/oracle/openssl_kat.py` and happens (see
 [oracles.md](oracles.md)).
 
 The fuzz targets under `tests/fuzz/` are libFuzzer with ASan and UBSan, one for
 each parser and one each for names, identities, distinguished-name equality,
 the trust store, path building and key loading. Several check properties: a
-built path is accepted by the path check; name equality is reflexive on
+built path is accepted by the path check, under certificate-policy inputs
+the input chooses, with the same policy set and explicit-policy indicator; name equality is reflexive on
 well-formed names, symmetric and transitive; a loaded key signs with every
 scheme that fits it, under both the TLS 1.3 and the TLS 1.2 reading, and is
 refused every scheme that does not; each signature verifies, under the

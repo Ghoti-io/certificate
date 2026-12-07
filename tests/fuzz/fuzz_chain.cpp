@@ -13,14 +13,67 @@
  * it must never be able to accept what the verdict would not. A refusal says
  * why, and the reason has to be one of the defined ones.
  *
+ * Certificate policies are fuzzed through the same input: the last byte
+ * chooses RFC 5280's three initial flags and a user-initial-policy-set drawn
+ * from the policies the certificates assert (so it can match), plus one
+ * that none does. The build runs gcert_chain_build_policy with a small
+ * tree bound, and an accepted path must be accepted by
+ * gcert_x509_path_policy with the same inputs, with the same policy set and
+ * explicit-policy indicator.
+ *
  * Copyright 2026 by Corey Pennycuff
  */
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include <ghoti.io/certificate/chain.h>
+#include <ghoti.io/certificate/der.h>
+
+namespace {
+
+/* Every policy OID @p der (a certificatePolicies value) names, appended to
+ * @p out up to @p cap. A malformed value adds what it reached. */
+void policies_in(const unsigned char * der, size_t len,
+    std::vector<std::pair<const unsigned char *, size_t>> & out, size_t cap) {
+  GCERT_Der seq;
+  if (der == nullptr || gcert_der_tlv(der, len, &seq) != GCERT_OK) {
+    return;
+  }
+  size_t at = 0;
+  while (at < seq.value_len && out.size() < cap) {
+    GCERT_Der info;
+    GCERT_Der oid;
+    if (gcert_der_tlv(seq.value + at, seq.value_len - at, &info) != GCERT_OK ||
+        gcert_der_tlv(info.value, info.value_len, &oid) != GCERT_OK) {
+      return;
+    }
+    out.push_back({oid.value, oid.value_len});
+    at += info.total_len;
+  }
+}
+
+bool same_set(const GCERT_PolicySet & a, const GCERT_PolicySet & b) {
+  if (a.any_policy != b.any_policy || a.explicit_policy != b.explicit_policy ||
+      a.count != b.count) {
+    return false;
+  }
+  for (size_t i = 0; i < a.count; i++) {
+    size_t j = 0;
+    while (j < b.count && (a.oid_len[i] != b.oid_len[j] ||
+        std::memcmp(a.oid[i], b.oid[j], a.oid_len[i]) != 0)) {
+      j++;
+    }
+    if (j == b.count) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   std::vector<std::pair<const uint8_t *, size_t>> certs;
@@ -41,6 +94,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   gcert_limits_default(&limits);
   limits.max_chain_pool = 8;
   limits.max_chain_attempts = 64;
+  limits.max_policy_nodes = 64;
   GCERT_TrustStore * s = nullptr;
   if (gcert_trust_new(nullptr, &limits, &s) != GCERT_OK) {
     return 0;
@@ -61,9 +115,43 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   if (certs[1].second != 0 && gcert_x509_parse(certs[1].first, certs[1].second, &leaf) == GCERT_OK) {
     t = leaf.not_before + (leaf.not_after - leaf.not_before) / 2;
   }
+  /* The policy inputs, from the last byte. */
+  const unsigned char control = size > 0 ? data[size - 1] : 0;
+  std::vector<std::pair<const unsigned char *, size_t>> named;
+  for (size_t i = 1; i < certs.size() && named.size() < 8; i++) {
+    GCERT_X509 x;
+    if (certs[i].second != 0 && gcert_x509_parse(certs[i].first, certs[i].second, &x) == GCERT_OK) {
+      policies_in(x.policies, x.policies_len, named, 8);
+    }
+  }
+  static const unsigned char kForeign[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x7f};
+  const unsigned char * initial[9];
+  size_t initial_lens[9];
+  size_t initial_count = 0;
+  for (size_t i = 0; i < named.size(); i++) {
+    if ((control >> 4) & (1u << (i % 3))) {
+      initial[initial_count] = named[i].first;
+      initial_lens[initial_count] = named[i].second;
+      initial_count++;
+    }
+  }
+  if (control & 0x80) {
+    initial[initial_count] = kForeign;
+    initial_lens[initial_count] = sizeof kForeign;
+    initial_count++;
+  }
+  GCERT_PolicyInputs in{};
+  in.initial_policies = initial;
+  in.initial_policy_lens = initial_lens;
+  in.initial_policy_count = initial_count;
+  in.initial_explicit_policy = control & 1;
+  in.initial_policy_mapping_inhibit = (control >> 1) & 1;
+  in.initial_any_policy_inhibit = (control >> 2) & 1;
+  const bool want_set = (control & 8) != 0;
+  GCERT_PolicySet set;
   GCERT_Chain c;
-  GCERT_Result r = gcert_chain_build(s, certs[1].first, certs[1].second, pool, lens,
-      pool_count, t, 0, &limits, &c);
+  GCERT_Result r = gcert_chain_build_policy(s, certs[1].first, certs[1].second, pool, lens,
+      pool_count, t, 0, &in, &limits, &c, want_set ? &set : nullptr);
   if (r != GCERT_OK && r != GCERT_ERR_MISMATCH && r != GCERT_ERR_LIMIT &&
       r != GCERT_ERR_CORRUPT && r != GCERT_ERR_UNSUPPORTED && r != GCERT_ERR_INVALID) {
     __builtin_trap();
@@ -87,10 +175,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     }
     const unsigned char * a;
     size_t an;
+    GCERT_PolicySet again;
     if (gcert_trust_get(s, c.anchor, &a, &an) != GCERT_OK ||
-        gcert_x509_path(certs[1].first, certs[1].second, mids, mlens, c.mid_count, a, an, t,
-            0) != GCERT_OK) {
+        gcert_x509_path_policy(certs[1].first, certs[1].second, mids, mlens, c.mid_count, a,
+            an, t, 0, &in, &limits, nullptr, want_set ? &again : nullptr) != GCERT_OK) {
       __builtin_trap();
+    }
+    if (want_set && !same_set(set, again)) {
+      __builtin_trap();
+    }
+    if (want_set && set.explicit_policy && !set.any_policy && set.count == 0) {
+      __builtin_trap();  /* accepted under an explicit policy for no policy */
     }
   } else if (c.failure == GCERT_CHAIN_NONE && r == GCERT_ERR_MISMATCH) {
     __builtin_trap();  /* a refusal with no reason */

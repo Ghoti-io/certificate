@@ -17,8 +17,8 @@
 
 #include "pki.h"
 
-#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <string>
 #include <utility>
@@ -282,6 +282,15 @@ TEST(PolicyParse, QualifiersAreCheckedForShapeOnly) {
       GCERT_ERR_CORRUPT) << "noticeRef without its numbers";
   EXPECT_EQ(parse({with(qual(kQtUnotice, tlv(0x30, tlv(0x30, cat({tlv(0x16, Bytes{'o'}),
       tlv(0x30, tlv(0x04, Bytes{1}))})))))}), GCERT_ERR_CORRUPT) << "a number not an INTEGER";
+  auto numbered = [&](const Bytes & n) {
+    return parse({with(qual(kQtUnotice, tlv(0x30, tlv(0x30, cat({tlv(0x16, Bytes{'o'}),
+        tlv(0x30, tlv(0x02, n))})))))});
+  };
+  EXPECT_EQ(numbered(Bytes{0x00, 0x80}), GCERT_OK);
+  EXPECT_EQ(numbered(Bytes{0xff, 0x7f}), GCERT_OK) << "negative is still an INTEGER";
+  EXPECT_EQ(numbered(Bytes{0x00, 0x01}), GCERT_ERR_CORRUPT) << "padded positive";
+  EXPECT_EQ(numbered(Bytes{0xff, 0x80}), GCERT_ERR_CORRUPT) << "padded negative";
+  EXPECT_EQ(numbered(Bytes{}), GCERT_ERR_CORRUPT) << "empty";
   EXPECT_EQ(parse({with(qual(kQtUnotice, text))}), GCERT_ERR_CORRUPT)
       << "a UserNotice is a SEQUENCE";
   /* explicitText longer than the 200 the profile allows: RFC 5280 asks for
@@ -569,6 +578,7 @@ TEST(PolicyPath, AnyPolicyAllTheWayDown) {
 TEST(PolicyPath, APolicyNamedTwiceInACertificate) {
   Path p({{"CA1", {cp({P(1), P(2), P(1)})}}, {"Leaf", {cp({P(1)})}, false}});
   EXPECT_EQ(p.check(), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(p.plain(), GCERT_ERR_CORRUPT) << "the default entry point too";
   Path any({{"CA1", {cp({kAny, kAny})}}, {"Leaf", {cp({P(1)})}, false}});
   EXPECT_EQ(any.check(), GCERT_ERR_CORRUPT);
   /* The same policy in two certificates, or in a mapping, is not that. */
@@ -610,15 +620,13 @@ TEST(PolicyPath, TheTreeIsBounded) {
 }
 
 /* The planted unbounded tree: sixteen doubling CAs ask for 2^17 nodes. It
- * must be refused, by the default bound, and quickly. */
-TEST(PolicyPath, AnExponentialTreeIsRefusedQuickly) {
+ * must be refused by the default bound (the memory it was allowed is
+ * asserted by TheBoundHoldsTheMemoryToo). */
+TEST(PolicyPath, AnExponentialTreeIsRefused) {
   Path big(doubling(GCERT_X509_CHAIN_MAX));
-  auto t0 = std::chrono::steady_clock::now();
   EXPECT_EQ(big.plain(), GCERT_ERR_LIMIT);
   GCERT_PolicySet s;
   EXPECT_EQ(big.check(nullptr, &s), GCERT_ERR_LIMIT);
-  double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  EXPECT_LT(secs, 0.5) << "the bound should stop it within a thousand nodes";
   /* Raised far enough it is built, which is what a caller who asks gets. */
   GCERT_Limits lim;
   gcert_limits_default(&lim);
@@ -647,6 +655,12 @@ TEST(PolicyPath, BadInputs) {
   Path p({{"CA1", {cp({P(1)})}}, {"Leaf", {cp({P(1)})}, false}});
   Inputs bad({Bytes{0x80, 0x01}});
   EXPECT_EQ(p.check(&bad.in), GCERT_ERR_INVALID);
+  GCERT_PolicySet s;
+  std::memset(&s, 0xab, sizeof s);
+  EXPECT_EQ(p.check(&bad.in, &s), GCERT_ERR_INVALID);
+  EXPECT_EQ(s.count, 0u) << "zeroed on INVALID";
+  EXPECT_EQ(s.any_policy, 0);
+  EXPECT_EQ(s.explicit_policy, 0);
   Inputs empty_oid({Bytes{}});
   EXPECT_EQ(p.check(&empty_oid.in), GCERT_ERR_INVALID);
   Inputs cut({Bytes{0x2b, 0x86}});
@@ -693,10 +707,12 @@ struct Counter {
   size_t calls = 0;
   size_t fail_at = 0;
   size_t live = 0;
+  size_t biggest = 0;
 };
 
 void * c_malloc(void * ctx, size_t n) {
   auto * f = static_cast<Counter *>(ctx);
+  if (n > f->biggest) f->biggest = n;
   if (++f->calls == f->fail_at) return nullptr;
   void * p = std::malloc(n == 0 ? 1 : n);
   if (p) f->live++;
@@ -705,6 +721,7 @@ void * c_malloc(void * ctx, size_t n) {
 
 void * c_calloc(void * ctx, size_t a, size_t b) {
   auto * f = static_cast<Counter *>(ctx);
+  if (a * b > f->biggest) f->biggest = a * b;
   if (++f->calls == f->fail_at) return nullptr;
   void * p = std::calloc(a == 0 ? 1 : a, b == 0 ? 1 : b);
   if (p) f->live++;
@@ -713,6 +730,7 @@ void * c_calloc(void * ctx, size_t a, size_t b) {
 
 void * c_realloc(void * ctx, void * old, size_t n) {
   auto * f = static_cast<Counter *>(ctx);
+  if (n > f->biggest) f->biggest = n;
   if (++f->calls == f->fail_at) return nullptr;
   void * p = std::realloc(old, n == 0 ? 1 : n);
   if (p && !old) f->live++;
@@ -750,6 +768,40 @@ TEST(PolicyPath, EveryAllocationFailureIsOomAndLeaksNothing) {
   GCERT_Allocator na = {&none, c_malloc, c_calloc, c_realloc, c_free};
   EXPECT_EQ(bare.check(nullptr, &s, nullptr, &na), GCERT_OK);
   EXPECT_EQ(none.calls, 0u);
+}
+
+/* The exponential tree asks for 2^17 nodes; the default bound lets it have
+ * about a thousand, and no single allocation is larger than that many
+ * nodes can need. A planted unbounded tree fails this (and takes seconds). */
+TEST(PolicyPath, TheBoundHoldsTheMemoryToo) {
+  Path big(doubling(GCERT_X509_CHAIN_MAX));
+  Counter c;
+  GCERT_Allocator a = {&c, c_malloc, c_calloc, c_realloc, c_free};
+  GCERT_PolicySet s;
+  EXPECT_EQ(big.check(nullptr, &s, nullptr, &a), GCERT_ERR_LIMIT);
+  EXPECT_EQ(c.live, 0u);
+  EXPECT_GT(c.biggest, 0u);
+  EXPECT_LE(c.biggest, size_t{GCERT_POLICY_NODES_DEFAULT} * 32u)
+      << "the node array, at most the bound's worth of 16-byte nodes, is the largest piece";
+}
+
+/* The purpose check comes after the policies, and its refusal zeroes the set
+ * the policies had filled. */
+TEST(PolicyPath, APurposeRefusalZeroesTheSet) {
+  const Bytes email_eku = pki::extension(Bytes{0x55, 0x1d, 0x25}, false,
+      tlv(0x30, tlv(0x06, Bytes{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04})));
+  Path p({{"CA1", {cp({P(1)})}}, {"Leaf", {cp({P(1)}), email_eku}, false}});
+  GCERT_PolicySet s;
+  ASSERT_EQ(gcert_x509_path_policy(p.leaf.data(), p.leaf.size(), p.ptrs.data(), p.lens.data(),
+      p.mids.size(), p.root.data(), p.root.size(), pki::kNow, 0, nullptr, nullptr, nullptr, &s),
+      GCERT_OK);
+  EXPECT_EQ(s.count, 1u);
+  EXPECT_EQ(gcert_x509_path_policy(p.leaf.data(), p.leaf.size(), p.ptrs.data(), p.lens.data(),
+      p.mids.size(), p.root.data(), p.root.size(), pki::kNow, GCERT_X509_EKU_SERVER_AUTH,
+      nullptr, nullptr, nullptr, &s), GCERT_ERR_MISMATCH);
+  EXPECT_EQ(s.count, 0u);
+  EXPECT_EQ(s.any_policy, 0);
+  EXPECT_EQ(s.explicit_policy, 0);
 }
 
 /* --- Path building ------------------------------------------------------ */
@@ -829,6 +881,24 @@ TEST(PolicyChain, ACandidatePastTheBoundIsLimitUnlessAnotherIsAccepted) {
   EXPECT_EQ(gcert_chain_build(st.s, big.leaf.data(), big.leaf.size(), pool.data(),
       lens.data(), pool.size(), pki::kNow, 0, nullptr, &c), GCERT_OK);
   EXPECT_EQ(c.mid_count, 1u);
+}
+
+TEST(PolicyChain, TheSetCapAppliesThroughTheBuilderOnlyWhenAsked) {
+  std::vector<Bytes> many;
+  for (unsigned i = 1; i <= GCERT_X509_POLICY_SET_MAX + 1u; i++) {
+    many.push_back(P(i));
+  }
+  Path p({{"CA1", {cp(many)}}, {"Leaf", {cp(many)}, false}});
+  Store st;
+  ASSERT_EQ(gcert_trust_add_der(st.s, p.root.data(), p.root.size()), GCERT_OK);
+  GCERT_Chain c;
+  GCERT_PolicySet s;
+  EXPECT_EQ(gcert_chain_build_policy(st.s, p.leaf.data(), p.leaf.size(), p.ptrs.data(),
+      p.lens.data(), p.mids.size(), pki::kNow, 0, nullptr, nullptr, &c, &s), GCERT_ERR_LIMIT);
+  EXPECT_EQ(c.failure, GCERT_CHAIN_REJECTED);
+  EXPECT_EQ(s.count, 0u);
+  EXPECT_EQ(gcert_chain_build_policy(st.s, p.leaf.data(), p.leaf.size(), p.ptrs.data(),
+      p.lens.data(), p.mids.size(), pki::kNow, 0, nullptr, nullptr, &c, nullptr), GCERT_OK);
 }
 
 int main(int argc, char ** argv) {
