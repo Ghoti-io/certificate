@@ -840,8 +840,9 @@ $(eval $(call fuzz-rule,fuzz_trust,trust))
 $(eval $(call fuzz-rule,fuzz_chain,chain))
 $(eval $(call fuzz-rule,fuzz_key,key))
 $(eval $(call fuzz-rule,fuzz_dn,dn))
+$(eval $(call fuzz-rule,fuzz_constraints,constraints))
 
-FUZZERS := chain crl der dn identity key names ocsp pem pkcs12 pkcs8 trust x509
+FUZZERS := chain constraints crl der dn identity key names ocsp pem pkcs12 pkcs8 trust x509
 
 fuzz: $(addprefix fuzz-run-,$(FUZZERS)) ## Build and run every fuzzer
 

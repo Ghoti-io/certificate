@@ -29,6 +29,7 @@
 #include <ghoti.io/certificate/names.h>
 
 #include "../der/der_int.h"
+#include "names_int.h"
 
 #include <string.h>
 
@@ -61,11 +62,9 @@ static int ascii_eq(const unsigned char * a, size_t an, const unsigned char * b,
   return 1;
 }
 
-/* A well-formed host name: letters, digits, hyphen, underscore and the
- * wildcard character, no empty label, a label of at
- * most 63 bytes, at most 253 in all. Both the caller's name and a pattern
- * from a certificate are held to it. */
-static int host_ok(const unsigned char * name, size_t n) {
+/* names_int.h. Name constraints use it too, to decide which commonNames the
+ * fallback below could match. */
+int gcert_name_host_ok(const unsigned char * name, size_t n) {
   size_t i;
   size_t label = 0;
   if (n == 0 || n > 253u) {
@@ -266,7 +265,7 @@ GCERT_Result gcert_x509_verify_dns(const GCERT_X509 * cert, const char * name,
     name_len--;
   }
   c.host_len = name_len;
-  if (!host_ok(c.host, c.host_len) || memchr(c.host, '*', c.host_len) != NULL) {
+  if (!gcert_name_host_ok(c.host, c.host_len) || memchr(c.host, '*', c.host_len) != NULL) {
     return GCERT_ERR_INVALID;
   }
   c.min_labels = GCERT_NAME_WILDCARD_MIN_LABELS;

@@ -26,7 +26,7 @@ next to the function.
 | PEM | The first block in, and one block out. |
 | PKCS#8 | An unencrypted key, or PBES2. PBES1 is opened so an old key can be read. A new encrypted key is PBES2 with AES. |
 | PKCS#12 | A PFX, and it must carry a MacData: an archive with none is unauthenticated and is refused. A new encrypted bag is PBES2 with AES. The older schemes are opened so an old archive can be read. |
-| X.509 | One certificate, a signature check, and a path the caller has already arranged, at a time the caller supplies. The path refuses MD5 and SHA-1, an RSA key below 2048 bits, and an expired anchor, checks the leaf's extendedKeyUsage against a purpose the caller names, and applies dNSName and directoryName name constraints. Distinguished names are compared as RFC 5280 section 7.1 and RFC 4518 say, everywhere one is compared, by one function that is also public. |
+| X.509 | One certificate, a signature check, and a path the caller has already arranged, at a time the caller supplies. The path refuses MD5 and SHA-1, an RSA key below 2048 bits, and an expired anchor, checks the leaf's extendedKeyUsage against a purpose the caller names, and applies name constraints on every form RFC 5280 defines a comparison for (directoryName, dNSName, rfc822Name and RFC 9598 mailboxes, URI, iPAddress), refusing a certificate that carries a name of a form it does not compare only when that form is constrained. Distinguished names are compared as RFC 5280 section 7.1 and RFC 4518 say, everywhere one is compared, by one function that is also public. |
 | Issuance | A certificate signed with P-256, P-384, Ed25519, or RSA, carrying a basicConstraints, a subjectAltName with a name, an address, a URI and a mailbox, and the key identifiers. |
 | Trust store | A set of anchors, from DER, a PEM bundle, a file, or the operating system's list (a file on Unix, the ROOT store on Windows), found by subject with the key identifiers breaking ties. A bundle load counts what it could not read and carries on. |
 | Path building | From a peer's chain in any order, with extras and gaps: the trust anchors first, then the pool, every candidate that reaches an anchor handed to the path check, whose verdict is the answer. The pool and the search are bounded. A refusal says why. |
@@ -215,15 +215,17 @@ signatures are verified with SHA-256, SHA-384 or SHA-512 on either curve, and
 keys sign and verify by the TLS 1.2 reading of a scheme as well as the
 TLS 1.3 one, and distinguished names are compared by RFC 4518's preparation
 rather than byte for byte, with directoryName name constraints applied as
-RFC 5280 says (they were matched against the wrong end of the name). The NIST
+RFC 5280 says (they were matched against the wrong end of the name), and
+rfc822Name, URI and iPAddress name constraints applied (a certificate under
+one was refused as unsupported). The NIST
 PKITS name-chaining, name-constraint and certificate-policy paths are part of
 `make test`, the policy paths with each sub-test's initial inputs.
 
-What is measured: `make test` is 265 tests in 23 binaries and nine gates;
+What is measured: `make test` is 278 tests in 23 binaries and nine gates;
 `make test-asan` and `make test-valgrind` were clean before the RFC 4518
 comparison was added and have not been run since; `make check-oracle`
 agrees with OpenSSL 3.5.7 except where a difference is declared (see
-[oracles.md](documentation/oracles.md)); thirteen fuzz harnesses run from their
+[oracles.md](documentation/oracles.md)); fourteen fuzz harnesses run from their
 seeds without a trap; `make coverage` is 85.5% of 5,026 lines, the name
 comparison 95.8% (both measured before certificate policies were added); the
 library exports 65 functions.

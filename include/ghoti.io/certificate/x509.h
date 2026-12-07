@@ -285,26 +285,81 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  * ends of the validity period are inclusive. Each issuer's name must equal
  * the subject of the certificate above it by ::gcert_x509_name_equal.
  *
- * Name constraints on dNSName and directoryName are applied as RFC 5280
- * section 4.2.1.10 and 6.1.3 (b) say, from the anchor's and every
- * intermediate's nameConstraints to every certificate below it:
+ * Name constraints are applied as RFC 5280 sections 4.2.1.10 and 6.1.3 (b)
+ * say, with RFC 9598 section 6 for internationalized mailboxes, from the
+ * anchor's and every intermediate's nameConstraints to every certificate
+ * below it. A form is constrained only when the extension has a subtree of
+ * that form; a name must then be within at least one permitted subtree of
+ * its form, when there are any, and within none of the excluded ones. Every
+ * base is checked when the extension is read, before any name, and a
+ * malformed one, or an extension with no subtrees, is ::GCERT_ERR_CORRUPT.
+ * Host names compare in ASCII without regard to case, and one trailing dot
+ * is ignored on a name and a base. A host whose last label is a number
+ * (decimal, or 0x and hex) is an address written as a name, never a domain.
  *
  * - **directoryName** constrains the subject, when it has at least one RDN,
  *   and every directoryName in subjectAltName. A name is within a subtree
  *   when the subtree's RDNs match its *first* RDNs by the comparison of
- *   ::gcert_x509_name_equal; a subtree of no RDNs holds every name. A name
- *   must be within at least one permitted subtree, when there are any, and
- *   within none of the excluded ones.
- * - **dNSName** constrains every dNSName in subjectAltName the same way,
- *   with the base matching the name or a suffix of it at a label boundary.
+ *   ::gcert_x509_name_equal; a subtree of no RDNs holds every name.
+ * - **dNSName** constrains every dNSName in subjectAltName: a base holds
+ *   itself and every name below it at a label boundary, and the empty base
+ *   holds every name. RFC 5280 gives a dNSName base no leading dot; one with
+ *   a leading dot, ".example.com", permits only the names below
+ *   example.com but excludes example.com as well (the narrow reading for a
+ *   permission and the wide one for an exclusion). A wildcard "*.D" is
+ *   permitted only when D is within a permitted subtree, and excluded also
+ *   when an excluded base is exactly one label left of D, a name the
+ *   wildcard stands for. For the leaf, when it has no dNSName in
+ *   subjectAltName, each subject commonName that is a host name by the test
+ *   ::gcert_x509_hostname holds a reference name to (so every commonName its
+ *   fallback could match), less one trailing dot, is constrained too: a
+ *   dotted one by both lists, a single label (a user name, say) by the
+ *   excluded ones only.
+ * - **rfc822Name** constrains every rfc822Name in subjectAltName and every
+ *   emailAddress attribute of the subject (RFC 5280 requires the attribute
+ *   only when there is no subjectAltName; it is a name the certificate
+ *   asserts either way). A base is a mailbox (that mailbox: local-part
+ *   byte for byte once a quoted string is read as what it quotes, host in
+ *   any case), a host (every mailbox at it, and only at it), or ".domain"
+ *   (every mailbox at a host below it); a mailbox base at an address literal
+ *   holds no name. A name that is not a mailbox is ::GCERT_ERR_CORRUPT; one
+ *   at an address literal or a numeric host is ::GCERT_ERR_MISMATCH, as no
+ *   domain subtree can hold it and no exclusion can name it; a non-ASCII
+ *   emailAddress, or one that is not an IA5String or UTF8String, is
+ *   ::GCERT_ERR_UNSUPPORTED.
+ * - **SmtpUTF8Mailbox** otherNames are constrained by the rfc822Name
+ *   subtrees: a host or domain base compares the mailbox's domain; a
+ *   permitted mailbox base never holds one (its local-part is not ASCII),
+ *   and an excluded mailbox base excludes its domain. An ASCII local-part or
+ *   ill-formed UTF-8 is ::GCERT_ERR_CORRUPT; a domain that is not A-labels
+ *   is ::GCERT_ERR_UNSUPPORTED (comparing it needs IDNA2008's conversion).
+ * - **uniformResourceIdentifier** constrains every URI in subjectAltName by
+ *   its host: a base is a host (that host only) or ".domain" (the hosts
+ *   below it). A URI with no authority, or whose host is an IP literal, a
+ *   numeric host or not a host name, is ::GCERT_ERR_MISMATCH, as section
+ *   4.2.1.10 requires; so is one whose userinfo holds a character RFC 3986
+ *   does not allow there, which another parser could read as ending it.
+ * - **iPAddress** constrains every iPAddress in subjectAltName: a base is an
+ *   address and a contiguous mask, 8 octets for IPv4 or 32 for IPv6, and
+ *   holds the addresses that agree with it under the mask. IPv4 and IPv6
+ *   never hold each other's addresses, except that to an exclusion an
+ *   IPv4-mapped IPv6 address and the IPv4 address are the same address. An
+ *   address of another length is ::GCERT_ERR_CORRUPT.
+ * - **otherName, x400Address, ediPartyName and registeredID** are not
+ *   compared. A base of one is checked for shape (otherName a type and a
+ *   value, registeredID an OID, the other two DER values end to end), and
+ *   the certificate is
+ *   ::GCERT_ERR_UNSUPPORTED only when its subjectAltName carries a name of
+ *   that form (an SmtpUTF8Mailbox under an otherName base included): section
+ *   4.2.1.10 says to process such a constraint or reject that certificate.
  * - **A self-issued intermediate** (subject equals issuer) is exempt, and
  *   the leaf never is. Its own constraints still apply below it.
  * - A comparison that cannot be decided (a value the RFC 4518 preparation
  *   refuses, a malformed name, a bound exceeded) refuses the certificate
- *   with that result, never passes it.
- *
- * Any other name-constraint type (rfc822Name, URI, iPAddress and the rest),
- * and a minimum or maximum, is ::GCERT_ERR_UNSUPPORTED wherever it appears.
+ *   with that result, never passes it. A minimum other than 0, or a maximum,
+ *   in a subtree is ::GCERT_ERR_UNSUPPORTED. Of several undecided results
+ *   the most serious is reported (corrupt, unsupported, then a limit), so
+ *   the order of the subtrees does not change the answer.
  *
  * Certificate policies are processed as ::gcert_x509_path_policy processes
  * them with the default inputs (any policy, nothing required or inhibited)

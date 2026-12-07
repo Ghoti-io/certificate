@@ -12,12 +12,12 @@
  * the ones PKITS lists, from TrustAnchorRootCertificate down to the end
  * entity, validated at 2011-06-01, inside every certificate's validity.
  *
- * PKITS's own expectations are "valid" or "invalid". Rows whose constraints
- * are rfc822Name or uniformResourceIdentifier forms are refused with
- * GCERT_ERR_UNSUPPORTED whatever PKITS expects, because gcert_x509_path
- * applies only the directoryName and dNSName forms and refuses a
- * certificate under any other form rather than ignore it; those rows are
- * declared below with that result, so a change in either direction shows.
+ * PKITS's own expectations are "valid" or "invalid", and every row here
+ * gets the one PKITS gives: the directoryName, dNSName, rfc822Name (in
+ * subjectAltName and in the subject's emailAddress) and
+ * uniformResourceIdentifier forms are all applied. An invalid row must be
+ * refused as a constraint violation (GCERT_ERR_MISMATCH), not for some
+ * other reason.
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -83,7 +83,6 @@ const char * const kAnchor = "TrustAnchorRootCertificate.crt";
 
 const GCERT_Result OK = GCERT_OK;
 const GCERT_Result NO = GCERT_ERR_MISMATCH;
-const GCERT_Result UNS = GCERT_ERR_UNSUPPORTED;
 
 const std::vector<Row> & rows() {
   static const std::vector<Row> r = {
@@ -133,26 +132,26 @@ const std::vector<Row> & rows() {
     {"4.13.19", true, OK, {"nameConstraintsDN1CACert.crt", "nameConstraintsDN1SelfIssuedCACert.crt"},
         "ValidDNnameConstraintsTest19EE.crt"},
     {"4.13.20", false, NO, {"nameConstraintsDN1CACert.crt"}, "InvalidDNnameConstraintsTest20EE.crt"},
-    {"4.13.21", true, UNS, {"nameConstraintsRFC822CA1Cert.crt"}, "ValidRFC822nameConstraintsTest21EE.crt"},
-    {"4.13.22", false, UNS, {"nameConstraintsRFC822CA1Cert.crt"}, "InvalidRFC822nameConstraintsTest22EE.crt"},
-    {"4.13.23", true, UNS, {"nameConstraintsRFC822CA2Cert.crt"}, "ValidRFC822nameConstraintsTest23EE.crt"},
-    {"4.13.24", false, UNS, {"nameConstraintsRFC822CA2Cert.crt"}, "InvalidRFC822nameConstraintsTest24EE.crt"},
-    {"4.13.25", true, UNS, {"nameConstraintsRFC822CA3Cert.crt"}, "ValidRFC822nameConstraintsTest25EE.crt"},
-    {"4.13.26", false, UNS, {"nameConstraintsRFC822CA3Cert.crt"}, "InvalidRFC822nameConstraintsTest26EE.crt"},
-    {"4.13.27", true, UNS, {"nameConstraintsDN1CACert.crt", "nameConstraintsDN1subCA3Cert.crt"},
+    {"4.13.21", true, OK, {"nameConstraintsRFC822CA1Cert.crt"}, "ValidRFC822nameConstraintsTest21EE.crt"},
+    {"4.13.22", false, NO, {"nameConstraintsRFC822CA1Cert.crt"}, "InvalidRFC822nameConstraintsTest22EE.crt"},
+    {"4.13.23", true, OK, {"nameConstraintsRFC822CA2Cert.crt"}, "ValidRFC822nameConstraintsTest23EE.crt"},
+    {"4.13.24", false, NO, {"nameConstraintsRFC822CA2Cert.crt"}, "InvalidRFC822nameConstraintsTest24EE.crt"},
+    {"4.13.25", true, OK, {"nameConstraintsRFC822CA3Cert.crt"}, "ValidRFC822nameConstraintsTest25EE.crt"},
+    {"4.13.26", false, NO, {"nameConstraintsRFC822CA3Cert.crt"}, "InvalidRFC822nameConstraintsTest26EE.crt"},
+    {"4.13.27", true, OK, {"nameConstraintsDN1CACert.crt", "nameConstraintsDN1subCA3Cert.crt"},
         "ValidDNandRFC822nameConstraintsTest27EE.crt"},
-    {"4.13.28", false, UNS, {"nameConstraintsDN1CACert.crt", "nameConstraintsDN1subCA3Cert.crt"},
+    {"4.13.28", false, NO, {"nameConstraintsDN1CACert.crt", "nameConstraintsDN1subCA3Cert.crt"},
         "InvalidDNandRFC822nameConstraintsTest28EE.crt"},
-    {"4.13.29", false, UNS, {"nameConstraintsDN1CACert.crt", "nameConstraintsDN1subCA3Cert.crt"},
+    {"4.13.29", false, NO, {"nameConstraintsDN1CACert.crt", "nameConstraintsDN1subCA3Cert.crt"},
         "InvalidDNandRFC822nameConstraintsTest29EE.crt"},
     {"4.13.30", true, OK, {"nameConstraintsDNS1CACert.crt"}, "ValidDNSnameConstraintsTest30EE.crt"},
     {"4.13.31", false, NO, {"nameConstraintsDNS1CACert.crt"}, "InvalidDNSnameConstraintsTest31EE.crt"},
     {"4.13.32", true, OK, {"nameConstraintsDNS2CACert.crt"}, "ValidDNSnameConstraintsTest32EE.crt"},
     {"4.13.33", false, NO, {"nameConstraintsDNS2CACert.crt"}, "InvalidDNSnameConstraintsTest33EE.crt"},
-    {"4.13.34", true, UNS, {"nameConstraintsURI1CACert.crt"}, "ValidURInameConstraintsTest34EE.crt"},
-    {"4.13.35", false, UNS, {"nameConstraintsURI1CACert.crt"}, "InvalidURInameConstraintsTest35EE.crt"},
-    {"4.13.36", true, UNS, {"nameConstraintsURI2CACert.crt"}, "ValidURInameConstraintsTest36EE.crt"},
-    {"4.13.37", false, UNS, {"nameConstraintsURI2CACert.crt"}, "InvalidURInameConstraintsTest37EE.crt"},
+    {"4.13.34", true, OK, {"nameConstraintsURI1CACert.crt"}, "ValidURInameConstraintsTest34EE.crt"},
+    {"4.13.35", false, NO, {"nameConstraintsURI1CACert.crt"}, "InvalidURInameConstraintsTest35EE.crt"},
+    {"4.13.36", true, OK, {"nameConstraintsURI2CACert.crt"}, "ValidURInameConstraintsTest36EE.crt"},
+    {"4.13.37", false, NO, {"nameConstraintsURI2CACert.crt"}, "InvalidURInameConstraintsTest37EE.crt"},
     {"4.13.38", false, NO, {"nameConstraintsDNS1CACert.crt"}, "InvalidDNSnameConstraintsTest38EE.crt"},
   };
   return r;

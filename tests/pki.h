@@ -185,6 +185,8 @@ const Bytes kOidC{0x55, 0x04, 0x06};
 const Bytes kOidO{0x55, 0x04, 0x0a};
 const Bytes kOidOU{0x55, 0x04, 0x0b};
 const Bytes kOidCN{0x55, 0x04, 0x03};
+/** PKCS #9 emailAddress. */
+const Bytes kOidEmail{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01};
 
 /** One AttributeTypeAndValue; @p tag is the string type (0x0c UTF8String,
  *  0x13 PrintableString, 0x1e BMPString, ...), @p value its raw contents. */
@@ -200,6 +202,10 @@ inline Atv utf8(const Bytes & oid, const std::string & v) {
 
 inline Atv printable(const Bytes & oid, const std::string & v) {
   return Atv{oid, 0x13, Bytes(v.begin(), v.end())};
+}
+
+inline Atv ia5(const Bytes & oid, const std::string & v) {
+  return Atv{oid, 0x16, Bytes(v.begin(), v.end())};
 }
 
 /** A Name from RDNs, each a list of attributes. No RDNs is the empty name.
@@ -247,6 +253,38 @@ inline Bytes gn_dir(const Bytes & name) {
 /** GeneralName dNSName: [2] IMPLICIT IA5String. */
 inline Bytes gn_dns(const std::string & host) {
   return tlv(0x82, Bytes(host.begin(), host.end()));
+}
+
+/** GeneralName rfc822Name: [1] IMPLICIT IA5String. */
+inline Bytes gn_email(const std::string & mailbox) {
+  return tlv(0x81, Bytes(mailbox.begin(), mailbox.end()));
+}
+
+/** GeneralName uniformResourceIdentifier: [6] IMPLICIT IA5String. */
+inline Bytes gn_uri(const std::string & uri) {
+  return tlv(0x86, Bytes(uri.begin(), uri.end()));
+}
+
+/** GeneralName iPAddress: [7] IMPLICIT OCTET STRING (an address, or an
+ *  address and mask in a constraint). */
+inline Bytes gn_ip(const Bytes & octets) {
+  return tlv(0x87, octets);
+}
+
+/** GeneralName registeredID: [8] IMPLICIT OBJECT IDENTIFIER. */
+inline Bytes gn_rid(const Bytes & oid) {
+  return tlv(0x88, oid);
+}
+
+/** GeneralName otherName: [0] { type-id, [0] EXPLICIT value }. */
+inline Bytes gn_other(const Bytes & oid, const Bytes & value) {
+  return tlv(0xa0, cat({tlv(0x06, oid), tlv(0xa0, value)}));
+}
+
+/** An SmtpUTF8Mailbox otherName (RFC 9598) holding @p mailbox, UTF-8. */
+inline Bytes gn_smtputf8(const std::string & mailbox) {
+  return gn_other(Bytes{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x08, 0x09},
+      tlv(0x0c, Bytes(mailbox.begin(), mailbox.end())));
 }
 
 /** subjectAltName holding @p names (GeneralName encodings). */

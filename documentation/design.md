@@ -42,7 +42,7 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_pkcs8_parse`, `gcert_pkcs8_decrypt` | An unencrypted PrivateKeyInfo, and an EncryptedPrivateKeyInfo under PBES2 or PBES1. The result is the RSA factors or the elliptic scalar. An Ed25519 seed is the raw 32 bytes or one octet string around them, which is what OpenSSL and RFC 8410 write. The password bytes are used as given. |
 | `gcert_pkcs12_open` | A PFX, RFC 7292, and MacData is required rather than optional: an archive with none is `GCERT_ERR_UNSUPPORTED`, because nothing about it is authenticated and any success would read as approval. The MAC turns the UTF-8 password into the BMP string with the trailing two zero bytes; a PBES2 or PBES1 bag uses the UTF-8 bytes themselves. A wrong password fails the MAC. The key and the certificates are views of the caller's scratch buffer, or of the input where a bag was not encrypted. |
 | `gcert_x509_parse`, `gcert_x509_signed_by` | One certificate, viewed in the caller's buffer, and its signature checked with the primitives. A critical extension this parser does not understand is rejected. certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy are checked against RFC 5280's profile and kept for the path; see "Certificate policies". |
-| `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1, an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints on dNSName and directoryName are applied and any other type is `GCERT_ERR_UNSUPPORTED`. A directoryName subtree contains a name whose first RDNs equal it, compared as below, and an empty subtree contains every name; a name within any permitted subtree of its type is permitted, and one within any excluded subtree is refused. The constraints apply to the subject (unless it is empty) and to every dNSName and directoryName in subjectAltName, of every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. Certificate policies are processed as section 6.1 says, with the default inputs (see "Certificate policies"), so a certificate's own requireExplicitPolicy is honored. The path does not check revocation. A wildcard is only the entire leftmost label. |
+| `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1, an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints are applied to every form RFC 5280 section 4.2.1.10 defines a comparison for (directoryName, dNSName, rfc822Name with RFC 9598's SmtpUTF8Mailbox, uniformResourceIdentifier, iPAddress), as "Name constraints" below says; a constraint on otherName, x400Address, ediPartyName or registeredID refuses (`GCERT_ERR_UNSUPPORTED`) only a certificate that carries a name of that form. They apply to every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. Certificate policies are processed as section 6.1 says, with the default inputs (see "Certificate policies"), so a certificate's own requireExplicitPolicy is honored. The path does not check revocation. A wildcard is only the entire leftmost label. |
 | `gcert_x509_path_policy`, `gcert_policy_set_next` | The same path check with the four policy inputs of section 6.1.1 (`GCERT_PolicyInputs`), limits and an allocator, and the user-constrained policy set as its answer (`GCERT_PolicySet`): any-policy, or up to `GCERT_X509_POLICY_SET_MAX` OIDs viewed in the caller's certificates or inputs, and whether an explicit policy was required. `set_next` walks the OIDs. See "Certificate policies". |
 | `gcert_x509_name_equal` | Whether two distinguished names are the same name, as RFC 5280 section 7.1 says, over RFC 4518's string preparation: see "How names are compared". `GCERT_OK` is equal and `GCERT_ERR_MISMATCH` is not; `GCERT_ERR_CORRUPT`, `GCERT_ERR_UNSUPPORTED` and `GCERT_ERR_LIMIT` mean it could not be decided, and none of them is equality. It is the comparison every other function here uses. |
 | `gcert_x509_issue` | A certificate built and signed with P-256, P-384, Ed25519, or RSA. The result parses with `gcert_x509_parse`. A failure wipes the output. |
@@ -143,6 +143,114 @@ peer can pick a chain the other side will accept. A peer built on this
 library should match it with `gcert_x509_name_equal`, since that is how this
 library will compare the issuer when it validates; byte equality would miss
 a CA whose name was re-encoded and that this library would accept.
+
+### Name constraints
+
+`src/x509/constraints.c`. The whole extension is read and every base checked
+before any name is compared with it, so what it refuses does not depend on
+the certificate below; a malformed base, or an extension with no subtrees
+(which RFC 5280 forbids), is `GCERT_ERR_CORRUPT`. A form is
+constrained only when the extension has a subtree of that form (a constraint
+applies to a name form that is present), and then a name must be within at
+least one permitted subtree of its form, when there are any, and within none
+of the excluded ones. Host names, wherever they appear, compare as ASCII
+without regard to case (they hold A-labels), and one trailing dot is dropped
+from a name and a base first, since it names the same host. A host whose
+last label is a number, decimal or "0x" and hex, is an address that URL
+parsers would read as one, and never a domain name.
+
+- **directoryName**: the subject (when it has an RDN) and each subjectAltName
+  directoryName; a subtree holds a name whose first RDNs equal its RDNs, by
+  the comparison above, and an empty subtree holds every name.
+- **dNSName**: each subjectAltName dNSName; a base holds itself and every
+  name below it at a label boundary, and the empty base (the root) holds
+  every name, as "zero or more labels" says.
+- **rfc822Name** (section 4.2.1.10, and 7.5 for case): each subjectAltName
+  rfc822Name and each emailAddress attribute of the subject. A base is a
+  mailbox (local-part byte for byte, host in any case), a host (every
+  mailbox at that host, and only there) or ".domain" (every mailbox at a host
+  below it). A name is split at its last "@" (a quoted local-part may hold
+  one; a domain never does), and a quoted local-part is compared as the
+  characters it quotes, since `"root"@example.com` is the mailbox
+  `root@example.com`.
+- **SmtpUTF8Mailbox** (RFC 9598 section 6): constrained by rfc822Name
+  subtrees, which compare its domain.
+- **uniformResourceIdentifier**: each subjectAltName URI, by the host of its
+  authority (`scheme://[userinfo@]host[:port]`); a base is a host (that host
+  only) or ".domain" (the hosts below it), and a fully qualified domain name.
+  The userinfo may hold only what RFC 3986 allows there: a URL parser reads a
+  backslash as ending the authority, so `http://evil.com\@good.com/` would
+  otherwise have one host here and another in a browser.
+- **iPAddress**: each subjectAltName iPAddress; a base is an address and a
+  contiguous mask (8 octets, or 32 for IPv6; CIDR, as section 4.2.1.10 says)
+  and holds the addresses equal to it under the mask.
+
+Where RFC 5280 is silent or leaves a choice, each was settled by the RFC's
+text first, OpenSSL's behavior and the CA/Browser Forum's practice next, and
+otherwise by the reading that fails closed, the wide one for an exclusion:
+
+- **A leading-dot dNSName base** is not a DNS name, so the RFC gives it no
+  meaning, but CAs write one. A permitted ".example.com" holds only the names
+  below example.com, as OpenSSL reads it and as the rfc822Name and URI forms
+  define it; an excluded ".evil.com" excludes evil.com as well, where OpenSSL
+  excludes only the names below it.
+- **A wildcard dNSName** "*.D" is a pattern the hostname check expands, and
+  the RFC does not mention it. It is permitted only when D is within a
+  permitted subtree (every name it stands for is), and it is excluded when
+  an excluded base is D or above it, or exactly one label left of D (a name
+  it stands for). OpenSSL accepts the last case.
+- **A leaf's subject commonName** is not a name form RFC 5280 constrains.
+  But when a leaf has no dNSName in subjectAltName, `gcert_x509_hostname`
+  matches a host against its commonName, so a CN-only certificate would
+  otherwise escape a dNSName constraint and still pass the hostname check.
+  For such a leaf each commonName that is a host name, by the very test the
+  hostname check holds a reference name to (one predicate, so the two cannot
+  drift) and less one trailing dot, is constrained as a dNSName: a dotted one by both lists, as OpenSSL does; a single label, which
+  is as likely a user name, by the excluded list only, so a CA permitted a
+  domain can still issue client certificates named "jsmith". An
+  intermediate's commonName is never read as a host name, and is not
+  constrained.
+- **The subject's emailAddress** (an IA5String, as PKCS #9 has it, or a
+  UTF8String) is constrained whenever there are rfc822Name subtrees. Section 4.2.1.10 requires it when the certificate has no
+  subjectAltName; it is a name the certificate asserts either way, and
+  OpenSSL checks it always.
+- **A mailbox at an address literal or a numeric host** cannot be within a
+  domain subtree and cannot be named by an exclusion, so it is refused under
+  any rfc822Name constraint, as section 4.2.1.10 refuses a URI whose host is
+  an IP address. OpenSSL accepts one under an exclusion.
+- **A URI whose host is an IP literal or a numeric host**, or that has no
+  authority, is refused under any URI constraint: section 4.2.1.10 says so.
+  OpenSSL accepts an IP host under an exclusion.
+- **SmtpUTF8Mailbox under a mailbox base**: RFC 9598 compares domains only.
+  A permitted mailbox never holds one (its local-part is non-ASCII and the
+  base's is ASCII, and OpenSSL agrees); an excluded mailbox excludes its
+  domain, which OpenSSL does not do. RFC 9598 requires A-labels in the
+  domain; a non-ASCII domain is `GCERT_ERR_UNSUPPORTED`, because comparing it
+  would need IDNA2008's conversion, which this library does not have, and an
+  ASCII local-part (which belongs in rfc822Name) or ill-formed UTF-8 is
+  `GCERT_ERR_CORRUPT`.
+- **An IPv4-mapped IPv6 address** is that IPv4 address, so to an exclusion
+  the two are one: a mapped address is tested against an excluded IPv4 base,
+  and an IPv4 address against an excluded IPv6 base. Neither is permitted by
+  a base of the other family.
+- **A mailbox base at an address literal** is accepted and holds no name,
+  since a name at a literal is refused under any rfc822Name subtree; a
+  certificate with no mailbox is not refused for it.
+- **otherName, x400Address, ediPartyName and registeredID** are not compared.
+  Section 4.2.1.10 says that when a critical constraint applies to a form and
+  a name of that form appears, the application must process it or reject
+  the certificate; so the certificate is refused only when its
+  subjectAltName carries a name of a form so constrained (an SmtpUTF8Mailbox
+  under an otherName base included). Until this was settled, any such base
+  refused every certificate. Their bases are still checked for shape.
+- **Several undecided results** (a name that cannot be prepared beside one
+  past a bound, say) are ranked as the name comparison ranks them, corrupt,
+  unsupported, then a limit, so the order of the subtrees never changes the
+  answer; the fuzz target checks that, and that removing subtrees never
+  refuses more.
+
+The OpenSSL differential (`make check-oracle`) declares each of the
+differences named above; every other name-constraint case agrees.
 
 ### Certificate policies
 
@@ -301,9 +409,8 @@ chaining), 4.8 to 4.12 (certificate policies, each sub-test with its initial
 inputs and the user-constrained set PKITS gives) and 4.13 (name constraints),
 and the section 4.3 CRLs, failing
 rather than skipping when the data is missing. Every path PKITS calls invalid
-is refused, and every one it calls valid is accepted, except those whose
-constraints are rfc822Name or URI forms, which this library refuses as
-unsupported; the test lists them with that result.
+is refused as a constraint or chaining failure, and every one it calls
+valid is accepted; no row is refused for a reason of this library's own.
 
 ## 5. Departures from the suite conventions
 
@@ -332,8 +439,14 @@ TLS 1.2 reading of the signature schemes, names compared as RFC 5280 section
 constraints applied as section 4.2.1.10 says (they were matched against the
 last RDNs instead of the first, required every permitted subtree, skipped
 subjectAltName directoryNames, and applied to an empty subject and to a
-self-issued intermediate), certificate policies processed as section 6.1
-says (certificatePolicies was read and not enforced, and a critical
+self-issued intermediate), name constraints on rfc822Name (with the
+subject's emailAddress and SmtpUTF8Mailbox), URI and iPAddress applied (a
+certificate under any of them was refused as unsupported), the dNSName
+questions RFC 5280 leaves open settled (a leading-dot base excluded nothing,
+a wildcard could stand for an excluded host, and a CN-only leaf escaped
+dNSName constraints that `gcert_x509_hostname` then matched it under), the
+other forms refused only where a certificate carries one, certificate
+policies processed as section 6.1 says (certificatePolicies was read and not enforced, and a critical
 policyMappings, policyConstraints or inhibitAnyPolicy was refused as unknown
 while a non-critical requireExplicitPolicy was ignored), a subjectAltName walk linear in the extension
 (each call used to re-check the whole extension), and the two audit items (`host_ok` was shadowed and is gone, with its comment; the
