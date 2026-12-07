@@ -21,6 +21,7 @@ The primitives under these encodings are judged in `security`, against
 OpenSSL and Wycheproof there. This file judges the encodings.
 """
 
+import base64
 import datetime
 import ipaddress
 import os
@@ -86,7 +87,7 @@ def main():
     if only:
         # A development aid: run just these comparisons. It never reports
         # success for the target, because coverage is not checked.
-        known = {"names": diff_names, "chain": diff_chain,
+        known = {"names": diff_names, "chain": diff_chain, "policy": diff_policy,
                  "signature": diff_signature, "revocation": diff_revocation}
         for name in only:
             if known[name]() != 0:
@@ -231,7 +232,8 @@ def diff_certs():
             shutil.rmtree(scratch)
     if diff_pkcs8_encrypted() != 0 or diff_pkcs12() != 0 \
             or diff_crl() != 0 or diff_ocsp() != 0 or diff_names() != 0 \
-            or diff_chain() != 0 or diff_signature() != 0 or diff_revocation() != 0:
+            or diff_chain() != 0 or diff_policy() != 0 or diff_signature() != 0 \
+            or diff_revocation() != 0:
         return 1
     return finish()
 
@@ -691,12 +693,13 @@ class Pki:
 
     def cert(self, name, subject, signer=None, ca=False, pathlen=None, eku=None,
              nc=None, days=3650, algo="ec", digest="sha256", san=None, key_of=None,
-             sections=None, printable=False):
+             sections=None, printable=False, extra=None):
         """Issue `name`. `signer` is another name, or None for self-signed.
         `key_of` reuses another certificate's key (a reissue). `sections`
         maps a section name to its lines, for the dirName forms of `nc` and
         `san`. `printable` asks the request for PrintableString where a
-        value allows it (the reference's default mask is UTF8String only)."""
+        value allows it (the reference's default mask is UTF8String only).
+        `extra` is more extension lines, as the configuration spells them."""
         keyname = key_of or name
         if key_of is None:
             self.key(name, algo)
@@ -713,6 +716,7 @@ class Pki:
             lines.append("subjectAltName = " + san)
         if nc:
             lines.append("nameConstraints = critical," + nc)
+        lines.extend(extra or [])
         lines.append("subjectKeyIdentifier = hash")
         if signer:
             lines.append("authorityKeyIdentifier = keyid")
@@ -951,6 +955,431 @@ def diff_chain():
         case("1024-bit RSA intermediate", ["rsa_root"], "rsa_weak_leaf", ["rsa_weak"],
              why="weak RSA key")
         case("SHA-1 intermediate", ["rsa_root"], "sha1_leaf", ["sha1_i"], why="SHA-1 signature")
+        declared.finish()
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return 0
+
+
+# RFC 5280 6.1's policy inputs as `openssl verify` spells them, and the PKITS
+# paths of sections 4.8 to 4.12. Each path is run under every input below:
+# the PKITS sub-tests are among them, and the rest are free.
+NIST = "2.16.840.1.101.3.2.1.48."
+ANY_POLICY = "2.5.29.32.0"
+POLICY_INPUTS = (
+    ("default", [], ()),
+    ("explicit", [], ("-explicit_policy",)),
+    ("{P1}", ["1"], ()),
+    ("{P2}", ["2"], ()),
+    ("{P6}", ["6"], ()),
+    ("explicit {P1,P2}", ["1", "2"], ("-explicit_policy",)),
+    ("explicit {P2}", ["2"], ("-explicit_policy",)),
+    ("inhibit_map", [], ("-inhibit_map",)),
+    ("inhibit_any", [], ("-inhibit_any",)),
+    ("{P1} inhibit_map inhibit_any", ["1"], ("-inhibit_map", "-inhibit_any")),
+)
+
+# Each PKITS policy path: intermediates from the anchor's end, then the leaf.
+PKITS_POLICY_PATHS = (
+    ("GoodCACert", "ValidCertificatePathTest1EE"),
+    ("NoPoliciesCACert", "AllCertificatesNoPoliciesTest2EE"),
+    ("GoodCACert PoliciesP2subCACert", "DifferentPoliciesTest3EE"),
+    ("GoodCACert GoodsubCACert", "DifferentPoliciesTest4EE"),
+    ("GoodCACert PoliciesP2subCA2Cert", "DifferentPoliciesTest5EE"),
+    ("PoliciesP1234CACert PoliciesP1234subCAP123Cert PoliciesP1234subsubCAP123P12Cert",
+     "OverlappingPoliciesTest6EE"),
+    ("PoliciesP123CACert PoliciesP123subCAP12Cert PoliciesP123subsubCAP12P1Cert",
+     "DifferentPoliciesTest7EE"),
+    ("PoliciesP12CACert PoliciesP12subCAP1Cert PoliciesP12subsubCAP1P2Cert",
+     "DifferentPoliciesTest8EE"),
+    ("PoliciesP123CACert PoliciesP123subCAP12Cert PoliciesP123subsubCAP12P2Cert "
+     "PoliciesP123subsubsubCAP12P2P1Cert", "DifferentPoliciesTest9EE"),
+    ("PoliciesP12CACert", "AllCertificatesSamePoliciesTest10EE"),
+    ("anyPolicyCACert", "AllCertificatesanyPolicyTest11EE"),
+    ("PoliciesP3CACert", "DifferentPoliciesTest12EE"),
+    ("PoliciesP123CACert", "AllCertificatesSamePoliciesTest13EE"),
+    ("anyPolicyCACert", "AnyPolicyTest14EE"),
+    ("", "UserNoticeQualifierTest15EE"),
+    ("GoodCACert", "UserNoticeQualifierTest16EE"),
+    ("GoodCACert", "UserNoticeQualifierTest17EE"),
+    ("PoliciesP12CACert", "UserNoticeQualifierTest18EE"),
+    ("", "UserNoticeQualifierTest19EE"),
+    ("GoodCACert", "CPSPointerQualifierTest20EE"),
+    ("requireExplicitPolicy10CACert requireExplicitPolicy10subCACert "
+     "requireExplicitPolicy10subsubCACert requireExplicitPolicy10subsubsubCACert",
+     "ValidrequireExplicitPolicyTest1EE"),
+    ("requireExplicitPolicy5CACert requireExplicitPolicy5subCACert "
+     "requireExplicitPolicy5subsubCACert requireExplicitPolicy5subsubsubCACert",
+     "ValidrequireExplicitPolicyTest2EE"),
+    ("requireExplicitPolicy4CACert requireExplicitPolicy4subCACert "
+     "requireExplicitPolicy4subsubCACert requireExplicitPolicy4subsubsubCACert",
+     "InvalidrequireExplicitPolicyTest3EE"),
+    ("requireExplicitPolicy0CACert requireExplicitPolicy0subCACert "
+     "requireExplicitPolicy0subsubCACert requireExplicitPolicy0subsubsubCACert",
+     "ValidrequireExplicitPolicyTest4EE"),
+    ("requireExplicitPolicy7CACert requireExplicitPolicy7subCARE2Cert "
+     "requireExplicitPolicy7subsubCARE2RE4Cert requireExplicitPolicy7subsubsubCARE2RE4Cert",
+     "InvalidrequireExplicitPolicyTest5EE"),
+    ("requireExplicitPolicy2CACert requireExplicitPolicy2SelfIssuedCACert",
+     "ValidSelfIssuedrequireExplicitPolicyTest6EE"),
+    ("requireExplicitPolicy2CACert requireExplicitPolicy2SelfIssuedCACert "
+     "requireExplicitPolicy2subCACert", "InvalidSelfIssuedrequireExplicitPolicyTest7EE"),
+    ("requireExplicitPolicy2CACert requireExplicitPolicy2SelfIssuedCACert "
+     "requireExplicitPolicy2subCACert requireExplicitPolicy2SelfIssuedsubCACert",
+     "InvalidSelfIssuedrequireExplicitPolicyTest8EE"),
+    ("Mapping1to2CACert", "ValidPolicyMappingTest1EE"),
+    ("Mapping1to2CACert", "InvalidPolicyMappingTest2EE"),
+    ("P12Mapping1to3CACert P12Mapping1to3subCACert P12Mapping1to3subsubCACert",
+     "ValidPolicyMappingTest3EE"),
+    ("P12Mapping1to3CACert P12Mapping1to3subCACert P12Mapping1to3subsubCACert",
+     "InvalidPolicyMappingTest4EE"),
+    ("P1Mapping1to234CACert P1Mapping1to234subCACert", "ValidPolicyMappingTest5EE"),
+    ("P1Mapping1to234CACert P1Mapping1to234subCACert", "ValidPolicyMappingTest6EE"),
+    ("MappingFromanyPolicyCACert", "InvalidMappingFromanyPolicyTest7EE"),
+    ("MappingToanyPolicyCACert", "InvalidMappingToanyPolicyTest8EE"),
+    ("PanyPolicyMapping1to2CACert", "ValidPolicyMappingTest9EE"),
+    ("GoodCACert GoodsubCAPanyPolicyMapping1to2CACert", "InvalidPolicyMappingTest10EE"),
+    ("GoodCACert GoodsubCAPanyPolicyMapping1to2CACert", "ValidPolicyMappingTest11EE"),
+    ("P12Mapping1to3CACert", "ValidPolicyMappingTest12EE"),
+    ("P1anyPolicyMapping1to2CACert", "ValidPolicyMappingTest13EE"),
+    ("P1anyPolicyMapping1to2CACert", "ValidPolicyMappingTest14EE"),
+    ("inhibitPolicyMapping0CACert inhibitPolicyMapping0subCACert",
+     "InvalidinhibitPolicyMappingTest1EE"),
+    ("inhibitPolicyMapping1P12CACert inhibitPolicyMapping1P12subCACert",
+     "ValidinhibitPolicyMappingTest2EE"),
+    ("inhibitPolicyMapping1P12CACert inhibitPolicyMapping1P12subCACert "
+     "inhibitPolicyMapping1P12subsubCACert", "InvalidinhibitPolicyMappingTest3EE"),
+    ("inhibitPolicyMapping1P12CACert inhibitPolicyMapping1P12subCACert "
+     "inhibitPolicyMapping1P12subsubCACert", "ValidinhibitPolicyMappingTest4EE"),
+    ("inhibitPolicyMapping5CACert inhibitPolicyMapping5subCACert "
+     "inhibitPolicyMapping5subsubCACert inhibitPolicyMapping5subsubsubCACert",
+     "InvalidinhibitPolicyMappingTest5EE"),
+    ("inhibitPolicyMapping1P12CACert inhibitPolicyMapping1P12subCAIPM5Cert "
+     "inhibitPolicyMapping1P12subsubCAIPM5Cert", "InvalidinhibitPolicyMappingTest6EE"),
+    ("inhibitPolicyMapping1P1CACert inhibitPolicyMapping1P1SelfIssuedCACert "
+     "inhibitPolicyMapping1P1subCACert", "ValidSelfIssuedinhibitPolicyMappingTest7EE"),
+    ("inhibitPolicyMapping1P1CACert inhibitPolicyMapping1P1SelfIssuedCACert "
+     "inhibitPolicyMapping1P1subCACert inhibitPolicyMapping1P1subsubCACert",
+     "InvalidSelfIssuedinhibitPolicyMappingTest8EE"),
+    ("inhibitPolicyMapping1P1CACert inhibitPolicyMapping1P1SelfIssuedCACert "
+     "inhibitPolicyMapping1P1subCACert inhibitPolicyMapping1P1subsubCACert",
+     "InvalidSelfIssuedinhibitPolicyMappingTest9EE"),
+    ("inhibitPolicyMapping1P1CACert inhibitPolicyMapping1P1SelfIssuedCACert "
+     "inhibitPolicyMapping1P1subCACert inhibitPolicyMapping1P1SelfIssuedsubCACert",
+     "InvalidSelfIssuedinhibitPolicyMappingTest10EE"),
+    ("inhibitPolicyMapping1P1CACert inhibitPolicyMapping1P1SelfIssuedCACert "
+     "inhibitPolicyMapping1P1subCACert inhibitPolicyMapping1P1SelfIssuedsubCACert",
+     "InvalidSelfIssuedinhibitPolicyMappingTest11EE"),
+    ("inhibitAnyPolicy0CACert", "InvalidinhibitAnyPolicyTest1EE"),
+    ("inhibitAnyPolicy0CACert", "ValidinhibitAnyPolicyTest2EE"),
+    ("inhibitAnyPolicy1CACert inhibitAnyPolicy1subCA1Cert", "inhibitAnyPolicyTest3EE"),
+    ("inhibitAnyPolicy1CACert inhibitAnyPolicy1subCA1Cert", "InvalidinhibitAnyPolicyTest4EE"),
+    ("inhibitAnyPolicy5CACert inhibitAnyPolicy5subCACert inhibitAnyPolicy5subsubCACert",
+     "InvalidinhibitAnyPolicyTest5EE"),
+    ("inhibitAnyPolicy1CACert inhibitAnyPolicy1subCAIAP5Cert",
+     "InvalidinhibitAnyPolicyTest6EE"),
+    ("inhibitAnyPolicy1CACert inhibitAnyPolicy1SelfIssuedCACert inhibitAnyPolicy1subCA2Cert",
+     "ValidSelfIssuedinhibitAnyPolicyTest7EE"),
+    ("inhibitAnyPolicy1CACert inhibitAnyPolicy1SelfIssuedCACert inhibitAnyPolicy1subCA2Cert "
+     "inhibitAnyPolicy1subsubCA2Cert", "InvalidSelfIssuedinhibitAnyPolicyTest8EE"),
+    ("inhibitAnyPolicy1CACert inhibitAnyPolicy1SelfIssuedCACert inhibitAnyPolicy1subCA2Cert "
+     "inhibitAnyPolicy1SelfIssuedsubCA2Cert", "ValidSelfIssuedinhibitAnyPolicyTest9EE"),
+    ("inhibitAnyPolicy1CACert inhibitAnyPolicy1SelfIssuedCACert inhibitAnyPolicy1subCA2Cert",
+     "InvalidSelfIssuedinhibitAnyPolicyTest10EE"),
+)
+
+PKITS_WHEN = 1306886400
+
+# Where OpenSSL is more permissive than this library (it accepts a path this
+# library refuses, or accepts it for more policies), by the run's label, with
+# the reason. Each must happen.
+POLICY_DIFFERENCES = {
+    "anyPolicy beside a mapping under inhibit": (
+        ("PKITS ValidPolicyMappingTest11EE inhibit_any",
+         "anchor's policy extensions inhibit_any"),
+        "the intermediate asserts only anyPolicy and maps P1 to P2; with "
+        "anyPolicy inhibited RFC 5280 6.1.3 (d)(2) does not let it match P1, "
+        "so the tree ends there (the path is refused if an explicit policy is "
+        "required, and otherwise valid for no policy). OpenSSL counts the "
+        "mapped issuer-domain policy as asserted and reports P1."),
+}
+# When both refuse: this library's reason and OpenSSL's verify error number.
+POLICY_REFUSALS = {
+    ("rejected", 43): "no policy survives where one is required: this "
+    "library's chain refusal and OpenSSL's 'no explicit policy'",
+    ("unknown-issuer", 42): "PKITS 4.10.7 and 4.10.8, whose CA maps from or "
+    "to anyPolicy (RFC 5280 4.2.1.5 forbids it): this library refuses that "
+    "certificate at parse, so the builder finds no issuer for the leaf, and "
+    "OpenSSL refuses it at verification as an invalid policy extension",
+    ("Limit exceeded", "check_policy"): "a tree that triples at every level: "
+    "this library stops at max_policy_nodes and OpenSSL at its own bound, "
+    "which it reports as a library error with no verify code",
+}
+POLICY_DECLARED = {name: reason for name, (_, reason) in POLICY_DIFFERENCES.items()}
+
+
+def der_to_pem(der_path, pem_path):
+    with open(der_path, "rb") as handle:
+        body = base64.b64encode(handle.read()).decode("ascii")
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    write(pem_path, "-----BEGIN CERTIFICATE-----\n" + "\n".join(lines) +
+          "\n-----END CERTIFICATE-----\n")
+
+
+def ours_policy(binary, policies, flags, t, anchors_pem, leaf_der, pool_der):
+    """(accepted, explicit, set) from the example; the set is a sorted tuple
+    of dotted OIDs, or ("any",)."""
+    args = [binary] + [a for p in policies for a in ("-policy", p)] + list(flags)
+    args += ["-policy_print", str(t), "0", anchors_pem, leaf_der] + list(pool_der)
+    done = subprocess.run(args, capture_output=True, text=True)
+    if done.returncode == 2:
+        sys.stderr.write("chain: %s\n" % done.stderr)
+        raise SystemExit(1)
+    lines = done.stdout.strip().splitlines()
+    if done.returncode != 0:
+        # A refusal is exit 1 and one "fail <reason>" line; anything else
+        # (a crash, a signal) must not read as agreeing with a refusal.
+        if done.returncode != 1 or len(lines) != 1 or not lines[0].startswith("fail "):
+            sys.stderr.write("chain exited %d: %r %r\n" % (
+                done.returncode, done.stdout, done.stderr))
+            raise SystemExit(1)
+        return False, None, lines[0][len("fail "):], done.stdout.strip()
+    if len(lines) != 3 or not lines[1].startswith("explicit ") \
+            or not lines[2].startswith("policies"):
+        sys.stderr.write("chain -policy_print printed %r\n" % done.stdout)
+        raise SystemExit(1)
+    found = tuple(lines[2].split()[1:])
+    return True, lines[1] == "explicit 1", found, done.stdout.strip()
+
+
+def theirs_policy(scratch, policies, flags, t, anchors_pem, leaf_pem, pool_pem):
+    """The same from `openssl verify -policy_print`. OpenSSL takes no
+    -policy to mean an empty user-initial-policy-set rather than any-policy
+    (with -explicit_policy it then refuses every path), so the RFC's default
+    input is spelled as -policy anyPolicy."""
+    args = ["verify", "-attime", str(t), "-no-CApath", "-no-CAstore", "-CAfile", anchors_pem]
+    if pool_pem:
+        args += ["-untrusted", pool_pem]
+    for p in policies or [ANY_POLICY]:
+        args += ["-policy", p]
+    args += list(flags) + ["-policy_print", leaf_pem]
+    done = ossl(args, scratch)
+    text = (done.stdout + done.stderr).decode("utf-8", "replace")
+    if done.returncode != 0:
+        # The first "error N at" line names why; a refusal without one is a
+        # load or usage failure, never an answer.
+        code = None
+        for line in text.splitlines():
+            if line.startswith("error ") and " at " in line:
+                code = line.split()[1]
+                break
+        if code is None and any(
+                line.split(":")[4:5] == ["check_policy"] for line in text.splitlines()):
+            # OpenSSL's own bound on the tree (and its out-of-memory) ends
+            # policy checking with a library error and no verify code.
+            return False, None, "check_policy", text
+        if code is None or not code.isdigit():
+            sys.stderr.write("openssl verify refused without a verdict:\n%s\n" % text)
+            raise SystemExit(1)
+        return False, None, int(code), text
+    explicit = None
+    found = []
+    section = None
+    for line in text.splitlines():
+        if line.startswith("Require explicit Policy: "):
+            explicit = line.split(": ", 1)[1].strip() == "True"
+        elif line.startswith("Authority Policies:"):
+            section = "authority"
+        elif line.startswith("User Policies:"):
+            section = "user"
+        elif section == "user" and line.startswith("  Policy: "):
+            value = line.split(": ", 1)[1].strip()
+            found.append("any" if value == "X509v3 Any Policy" else value)
+        elif not line.startswith(" "):
+            section = None
+    if explicit is None:
+        sys.stderr.write("openssl -policy_print printed no indicator:\n%s\n" % text)
+        raise SystemExit(1)
+    return True, explicit, tuple(sorted(found)), text
+
+
+def diff_policy():
+    saw("policy")
+    binary = os.environ["GCERT_CHAIN_BIN"]
+    scratch = tempfile.mkdtemp(prefix="gcert-policy-")
+    declared = Declared("policy", POLICY_DECLARED)
+    undeclared = []
+    refusals = {}
+    try:
+        def compare_one(label, ours, theirs):
+            a_ok, a_exp, a_set, a_text = ours
+            b_ok, b_exp, b_set, b_text = theirs
+            if a_ok and b_ok and a_exp == b_exp and a_set == b_set:
+                declared.agree()
+                return
+            if not a_ok and not b_ok:
+                # Both refused: the reasons must be a pair this table
+                # explains, so a refusal for an unrelated cause on one side
+                # does not count as agreement.
+                pair = (a_set, b_set)
+                if pair in POLICY_REFUSALS:
+                    refusals[pair] = refusals.get(pair, 0) + 1
+                    declared.agree()
+                    return
+            for name, (labels, _) in POLICY_DIFFERENCES.items():
+                if label in labels and b_ok and (not a_ok or (
+                        a_exp == b_exp and set(a_set) < set(b_set))):
+                    declared.differ(name, label)
+                    return
+            # Every undeclared difference is listed before the run fails.
+            undeclared.append(
+                "policy %s: this library %s explicit %s set %s (%s); "
+                "OpenSSL %s explicit %s set %s (%s)" % (
+                    label, a_ok, a_exp, a_set, a_text, b_ok, b_exp, b_set,
+                    " | ".join(x for x in b_text.splitlines()
+                               if x and not x.startswith("Emulate"))))
+
+        # PKITS: every 4.8 to 4.12 path under every input.
+        pkits = os.path.join(os.path.dirname(os.path.dirname(HERE)), "tools", "pkits",
+                             "data", "certs")
+        if not os.path.isfile(os.path.join(pkits, "TrustAnchorRootCertificate.crt")):
+            sys.stderr.write("policy: PKITS is not in %s: run tools/pkits/fetch.sh\n" % pkits)
+            return 1
+
+        def pem_of(name):
+            out = os.path.join(scratch, name + ".pem")
+            if not os.path.exists(out):
+                der_to_pem(os.path.join(pkits, name + ".crt"), out)
+            return out
+
+        anchor = pem_of("TrustAnchorRootCertificate")
+        pkits_runs = 0
+        for mids, leaf in PKITS_POLICY_PATHS:
+            mids = mids.split()
+            pool_pem = None
+            if mids:
+                pool_pem = os.path.join(scratch, "pool.pem")
+                with open(pool_pem, "w", encoding="utf-8") as out:
+                    for m in mids:
+                        with open(pem_of(m), "r", encoding="utf-8") as one:
+                            out.write(one.read())
+            for label, numbers, flags in POLICY_INPUTS:
+                policies = [NIST + n for n in numbers]
+                compare_one(
+                    "PKITS %s %s" % (leaf, label),
+                    ours_policy(binary, policies, flags, PKITS_WHEN, anchor,
+                                os.path.join(pkits, leaf + ".crt"),
+                                [os.path.join(pkits, m + ".crt") for m in mids]),
+                    theirs_policy(scratch, policies, flags, PKITS_WHEN, anchor, pem_of(leaf),
+                                  pool_pem))
+                pkits_runs += 1
+        print("policy: %d PKITS runs" % pkits_runs)
+
+        # Generated: shapes PKITS does not have.
+        pki = Pki(scratch)
+        p = {n: "1.3.6.1.4.1.55555.1.%d" % n for n in range(1, 10)}
+        pki.cert("root", "/CN=policy-root", ca=True)
+        # The anchor's own policy extensions: RFC 5280 6.1 does not process
+        # the anchor, so neither should restrict the path.
+        pki.cert("root_pc", "/CN=policy-root-pc", ca=True, extra=[
+            "certificatePolicies = " + p[9],
+            "policyConstraints = critical,requireExplicitPolicy:0,inhibitPolicyMapping:0",
+            "inhibitAnyPolicy = critical,0"])
+        pki.cert("pc_ca", "/CN=pc-ca", "root_pc", ca=True, extra=[
+            "certificatePolicies = 2.5.29.32.0", "policyMappings = %s:%s" % (p[1], p[2])])
+        pki.cert("pc_leaf", "/CN=pc-leaf", "pc_ca", extra=["certificatePolicies = " + p[2]])
+        pki.cert("pc_bare", "/CN=pc-bare", "pc_ca")
+        # One policy throughout, then a leaf with none.
+        pki.cert("a", "/CN=a", "root", ca=True, extra=["certificatePolicies = %s,%s" % (p[1], p[2])])
+        pki.cert("a_leaf", "/CN=a-leaf", "a", extra=["certificatePolicies = " + p[1]])
+        pki.cert("a_any", "/CN=a-any", "a", extra=["certificatePolicies = 2.5.29.32.0"])
+        pki.cert("a_none", "/CN=a-none", "a")
+        # requireExplicitPolicy in an intermediate, counted down.
+        pki.cert("r1", "/CN=r1", "root", ca=True, extra=[
+            "certificatePolicies = " + p[1], "policyConstraints = requireExplicitPolicy:1"])
+        pki.cert("r1_mid", "/CN=r1-mid", "r1", ca=True)
+        pki.cert("r1_leaf", "/CN=r1-leaf", "r1_mid")
+        pki.cert("r1_direct", "/CN=r1-direct", "r1")
+        # A self-issued intermediate between: it does not count.
+        pki.cert("r1_self", "/CN=r1", "r1", ca=True, extra=["certificatePolicies = " + p[1]])
+        pki.cert("r1_self_leaf", "/CN=r1-self-leaf", "r1_self")
+        # Mapping, one to two, and chained.
+        pki.cert("m", "/CN=m", "root", ca=True, extra=[
+            "certificatePolicies = %s,%s" % (p[1], p[3]),
+            "policyMappings = critical,%s:%s,%s:%s" % (p[1], p[4], p[1], p[5])])
+        pki.cert("m2", "/CN=m2", "m", ca=True, extra=[
+            "certificatePolicies = %s,%s" % (p[5], p[3]), "policyMappings = %s:%s" % (p[5], p[6])])
+        pki.cert("m2_leaf", "/CN=m2-leaf", "m2", extra=["certificatePolicies = %s,%s" % (p[6], p[3])])
+        pki.cert("m_leaf4", "/CN=m-leaf4", "m", extra=["certificatePolicies = " + p[4]])
+        # inhibitPolicyMapping and inhibitAnyPolicy with a skip of one.
+        pki.cert("ipm", "/CN=ipm", "root", ca=True, extra=[
+            "certificatePolicies = 2.5.29.32.0", "policyConstraints = inhibitPolicyMapping:1",
+            "inhibitAnyPolicy = 1"])
+        pki.cert("ipm_map", "/CN=ipm-map", "ipm", ca=True, extra=[
+            "certificatePolicies = 2.5.29.32.0", "policyMappings = %s:%s" % (p[1], p[2])])
+        pki.cert("ipm_map2", "/CN=ipm-map2", "ipm_map", ca=True, extra=[
+            "certificatePolicies = %s" % p[2], "policyMappings = %s:%s" % (p[2], p[3])])
+        pki.cert("ipm_leaf_any", "/CN=ipm-leaf-any", "ipm_map", extra=[
+            "certificatePolicies = 2.5.29.32.0"])
+        pki.cert("ipm_leaf2", "/CN=ipm-leaf2", "ipm_map", extra=["certificatePolicies = " + p[2]])
+        pki.cert("ipm_leaf3", "/CN=ipm-leaf3", "ipm_map2", extra=[
+            "certificatePolicies = %s,%s" % (p[2], p[3])])
+        # A tree that grows by three per level: past both libraries' bounds.
+        pols = ",".join(p[n] for n in (1, 2, 3))
+        maps = ",".join("%s:%s" % (p[a], p[b]) for a in (1, 2, 3) for b in (1, 2, 3))
+        above = "root"
+        wide = []
+        for level in range(8):
+            name = "w%d" % level
+            pki.cert(name, "/CN=%s" % name, above, ca=True, extra=[
+                "certificatePolicies = " + pols, "policyMappings = " + maps])
+            wide.append(name)
+            above = name
+        pki.cert("w_leaf", "/CN=w-leaf", above, extra=["certificatePolicies = " + p[1]])
+        now = int(time.time()) + 60
+
+        generated = [
+            ("anchor's policy extensions", ["root_pc"], "pc_leaf", ["pc_ca"]),
+            ("anchor's policy extensions, bare leaf", ["root_pc"], "pc_bare", ["pc_ca"]),
+            ("one policy", ["root"], "a_leaf", ["a"]),
+            ("anyPolicy leaf", ["root"], "a_any", ["a"]),
+            ("leaf without policies", ["root"], "a_none", ["a"]),
+            ("requireExplicitPolicy 1, two below", ["root"], "r1_leaf", ["r1_mid", "r1"]),
+            ("requireExplicitPolicy 1, one below", ["root"], "r1_direct", ["r1"]),
+            ("requireExplicitPolicy 1, self-issued between", ["root"], "r1_self_leaf",
+             ["r1_self", "r1"]),
+            ("chained mappings", ["root"], "m2_leaf", ["m2", "m"]),
+            ("one to two mapping", ["root"], "m_leaf4", ["m"]),
+            ("inhibitAnyPolicy 1, anyPolicy leaf", ["root"], "ipm_leaf_any", ["ipm_map", "ipm"]),
+            ("inhibitPolicyMapping 1, mapping in reach", ["root"], "ipm_leaf2",
+             ["ipm_map", "ipm"]),
+            ("inhibitPolicyMapping 1, mapping out of reach", ["root"], "ipm_leaf3",
+             ["ipm_map2", "ipm_map", "ipm"]),
+            ("a tree past the bound", ["root"], "w_leaf", list(reversed(wide))),
+        ]
+        generated_runs = 0
+        for label, anchors, leaf, pool in generated:
+            anchors_pem = pki.bundle("anchors", anchors)
+            pool_pem = pki.bundle("pool", pool) if pool else None
+            for input_label, numbers, flags in POLICY_INPUTS:
+                policies = [p[int(n)] for n in numbers]
+                compare_one(
+                    "%s %s" % (label, input_label),
+                    ours_policy(binary, policies, flags, now, anchors_pem, pki.path(leaf, "der"),
+                                [pki.path(x, "der") for x in pool]),
+                    theirs_policy(scratch, policies, flags, now, anchors_pem,
+                                  pki.path(leaf, "pem"), pool_pem))
+                generated_runs += 1
+        print("policy: %d generated runs" % generated_runs)
+        if undeclared:
+            sys.stderr.write("\n".join(undeclared) + "\n")
+            raise SystemExit(1)
+        for pair in POLICY_REFUSALS:
+            if pair not in refusals:
+                sys.stderr.write("policy: refusal pair %r never happened\n" % (pair,))
+                raise SystemExit(1)
+        print("policy: both refused, by reason (this library, OpenSSL error): %s" % ", ".join(
+            "%s/%s x%d" % (a, b, n) for (a, b), n in sorted(refusals.items())))
         declared.finish()
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
