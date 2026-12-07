@@ -110,7 +110,7 @@ static size_t count_labels(const unsigned char * s, size_t n) {
  * decision, not an omission: the host has been, and a pattern matches only by
  * being equal to the host from the first label on, so a malformed pattern
  * cannot match. A check on the pattern could never change an answer, which
- * is how the audit found its predecessor (notes/security/AUDIT.md, L8). */
+ * is why an earlier one was removed as dead code. */
 static int dns_match(const unsigned char * host, size_t hn, const unsigned char * pat,
     size_t pn, unsigned min_labels) {
   size_t i;

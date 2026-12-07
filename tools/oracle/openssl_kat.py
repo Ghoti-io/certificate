@@ -810,6 +810,92 @@ def diff_chain():
         pki.cert("dn3_good", "/O=Example/OU=Good/CN=g", "dn3")
         pki.cert("dn3_bad", "/O=Example/OU=Bad/CN=b", "dn3")
         pki.cert("dn3_bad_case", "/O=example/OU=bad/CN=b", "dn3")
+        # rfc822Name constraints: a host, a domain below a dot, a mailbox.
+        pki.cert("em_host", "/CN=em-host", "root", ca=True, nc="permitted;email:example.com")
+        pki.cert("em_host_ok", "/CN=a", "em_host", san="email:a@EXAMPLE.com")
+        pki.cert("em_host_sub", "/CN=a", "em_host", san="email:a@www.example.com")
+        pki.cert("em_dn_with_san", "/CN=a/emailAddress=b@other.com", "em_host",
+                 san="email:a@example.com")
+        pki.cert("em_dn_only", "/CN=a/emailAddress=a@example.com", "em_host")
+        pki.cert("em_not_mailbox", "/CN=a", "em_host", san="email:example.com")
+        pki.cert("em_utf8_in", "/CN=a", "em_host",
+                 san="otherName:1.3.6.1.5.5.7.8.9;UTF8:\u00fc@example.com")
+        pki.cert("em_utf8_out", "/CN=a", "em_host",
+                 san="otherName:1.3.6.1.5.5.7.8.9;UTF8:\u00fc@other.com")
+        pki.cert("em_utf8_ascii", "/CN=a", "em_host",
+                 san="otherName:1.3.6.1.5.5.7.8.9;UTF8:a@other.com")
+        pki.cert("em_dom", "/CN=em-dom", "root", ca=True, nc="permitted;email:.example.com")
+        pki.cert("em_dom_ok", "/CN=a", "em_dom", san="email:a@mx.example.com")
+        pki.cert("em_dom_apex", "/CN=a", "em_dom", san="email:a@example.com")
+        pki.cert("em_box", "/CN=em-box", "root", ca=True, nc="permitted;email:root@example.com")
+        pki.cert("em_box_ok", "/CN=a", "em_box", san="email:root@Example.COM")
+        pki.cert("em_box_case", "/CN=a", "em_box", san="email:Root@example.com")
+        pki.cert("em_box_utf8", "/CN=a", "em_box",
+                 san="otherName:1.3.6.1.5.5.7.8.9;UTF8:\u00fc@example.com")
+        pki.cert("em_nobox", "/CN=em-nobox", "root", ca=True, nc="excluded;email:root@example.com")
+        pki.cert("em_nobox_utf8", "/CN=a", "em_nobox",
+                 san="otherName:1.3.6.1.5.5.7.8.9;UTF8:\u00fc@example.com")
+        pki.cert("em_nobox_other", "/CN=a", "em_nobox", san="email:admin@example.com")
+        pki.cert("em_noevil", "/CN=em-noevil", "root", ca=True, nc="excluded;email:evil.com")
+        pki.cert("em_noevil_literal", "/CN=a", "em_noevil", san="email:a@[192.0.2.1]")
+        pki.cert("em_noevil_dot", "/CN=a", "em_noevil", san="email:a@evil.com.")
+        pki.cert("em_host_literal", "/CN=a", "em_host", san="email:a@[192.0.2.1]")
+        pki.cert("em_nobox_quoted", "/CN=a", "em_nobox", san='email:\\"root\\"@example.com')
+        # URI constraints.
+        pki.cert("uri_dom", "/CN=uri-dom", "root", ca=True, nc="permitted;URI:.example.com")
+        pki.cert("uri_dom_ok", "/CN=a", "uri_dom", san="URI:https://u@www.example.com:8443/x")
+        pki.cert("uri_dom_apex", "/CN=a", "uri_dom", san="URI:http://example.com/")
+        pki.cert("uri_dom_urn", "/CN=a", "uri_dom", san="URI:urn:example:a")
+        pki.cert("uri_noevil", "/CN=uri-noevil", "root", ca=True, nc="excluded;URI:evil.com")
+        pki.cert("uri_noevil_hit", "/CN=a", "uri_noevil", san="URI:ftp://EVIL.com:21/")
+        pki.cert("uri_noevil_ip", "/CN=a", "uri_noevil", san="URI:http://192.0.2.1/")
+        pki.cert("uri_noevil_dot", "/CN=a", "uri_noevil", san="URI:http://evil.com./")
+        pki.cert("uri_noevil_hex", "/CN=a", "uri_noevil", san="URI:http://0x7f000001/")
+        pki.cert("uri_noevil_backslash", "/CN=a", "uri_noevil",
+                 san="URI:http://evil.com\\\\@good.com/")
+        # iPAddress constraints.
+        pki.cert("ip10", "/CN=ip10", "root", ca=True, nc="permitted;IP:10.0.0.0/255.0.0.0")
+        pki.cert("ip10_ok", "/CN=a", "ip10", san="IP:10.1.2.3")
+        pki.cert("ip10_out", "/CN=a", "ip10", san="IP:11.1.2.3")
+        pki.cert("ip10_v6", "/CN=a", "ip10", san="IP:2001:db8::1")
+        pki.cert("ip_notest3", "/CN=ip-notest3", "root", ca=True,
+                 nc="excluded;IP:203.0.113.0/255.255.255.0")
+        pki.cert("ip_notest3_mapped", "/CN=a", "ip_notest3", san="IP:::ffff:203.0.113.7")
+        pki.cert("ip_nomapped", "/CN=ip-nomapped", "root", ca=True,
+                 nc="excluded;IP:::ffff:203.0.113.0/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ff00")
+        pki.cert("ip_nomapped_v4", "/CN=a", "ip_nomapped", san="IP:203.0.113.4")
+        pki.cert("ip_nodoc6", "/CN=ip-nodoc6", "root", ca=True,
+                 nc="excluded;IP:2001:db8::/ffff:ffff::")
+        pki.cert("ip_nodoc6_hit", "/CN=a", "ip_nodoc6", san="IP:2001:db8::5")
+        pki.cert("ip_nodoc6_miss", "/CN=a", "ip_nodoc6", san="IP:2001:db9::5")
+        pki.cert("ip_sparse", "/CN=ip-sparse", "root", ca=True,
+                 nc="permitted;IP:10.0.0.0/255.0.255.0")
+        pki.cert("ip_sparse_leaf", "/CN=a", "ip_sparse", san="IP:10.1.0.3")
+        # dNSName: leading dot, wildcard, commonName.
+        pki.cert("dns_below", "/CN=dns-below", "root", ca=True, nc="permitted;DNS:.example.com")
+        pki.cert("dns_below_ok", "/CN=a", "dns_below", san="DNS:www.example.com")
+        pki.cert("dns_below_apex", "/CN=a", "dns_below", san="DNS:example.com")
+        pki.cert("dns_noevil_dot", "/CN=dns-noevil-dot", "root", ca=True,
+                 nc="excluded;DNS:.evil.com")
+        pki.cert("dns_noevil_dot_sub", "/CN=a", "dns_noevil_dot", san="DNS:www.evil.com")
+        pki.cert("dns_noevil_dot_apex", "/CN=a", "dns_noevil_dot", san="DNS:evil.com")
+        pki.cert("dns_noevil", "/CN=dns-noevil", "root", ca=True,
+                 nc="excluded;DNS:evil.example.com")
+        pki.cert("dns_noevil_wild", "/CN=a", "dns_noevil", san="DNS:*.example.com")
+        pki.cert("dns_noevil_cn", "/CN=www.evil.example.com", "dns_noevil")
+        pki.cert("dns_noevil_cn_wild", "/CN=*.evil.example.com", "dns_noevil")
+        pki.cert("dns_noevil_trail", "/CN=a", "dns_noevil", san="DNS:evil.example.com.")
+        pki.cert("dns_noevil_cn_beside", "/CN=www.evil.example.com", "dns_noevil",
+                 san="DNS:www.fine.example")
+        pki.cert("dns_deep", "/CN=dns-deep", "root", ca=True, nc="excluded;DNS:a.evil.example.com")
+        pki.cert("dns_deep_wild", "/CN=a", "dns_deep", san="DNS:*.example.com")
+        pki.cert("dns_perm_cn_out", "/CN=www.other.com", "nc1")
+        pki.cert("dns_perm_cn_user", "/CN=jsmith", "nc1")
+        pki.cert("dns_perm_cn_ip", "/CN=www.other.com", "nc1", san="IP:192.0.2.1")
+        # The forms neither side compares.
+        pki.cert("rid", "/CN=rid", "root", ca=True, nc="permitted;RID:1.2.3")
+        pki.cert("rid_dns", "/CN=a", "rid", san="DNS:a.example")
+        pki.cert("rid_rid", "/CN=a", "rid", san="RID:1.2.3")
         # One issuer name written two ways by two certificates for one key:
         # the leaf names its issuer in capitals with a doubled space, and as
         # a PrintableString, where the CA in the pool calls itself
@@ -846,6 +932,17 @@ def diff_chain():
             "weak RSA key": "OpenSSL accepts a 1024-bit key at its default level; this library requires 2048",
             "SHA-1 signature": "OpenSSL accepts a SHA-1 link at its default level; this library refuses it",
             "alternative issuer": "OpenSSL takes the first issuer of that name and does not go back; this library tries the others",
+            "address-literal mailbox": "OpenSSL accepts a mailbox at an address literal under an rfc822Name exclusion; this library refuses it under any rfc822Name constraint, as RFC 5280 refuses a URI whose host is an address",
+            "SmtpUTF8Mailbox under an excluded mailbox": "OpenSSL never matches an SmtpUTF8Mailbox to a mailbox base; RFC 9598 compares the domain, which this library does for an exclusion",
+            "URI with an IP host": "RFC 5280 4.2.1.10 says a URI whose host is an IP address MUST be rejected under a URI constraint; OpenSSL accepts it under an exclusion",
+            "trailing dot": "OpenSSL lets a host with a trailing dot escape an exclusion of the same host; this library drops one trailing dot first",
+            "IPv4-mapped address": "OpenSSL does not test an IPv4-mapped IPv6 address against an excluded IPv4 range; this library does",
+            "excluded leading-dot dNSName": "OpenSSL reads an excluded .x as the names below x; this library also excludes x (RFC 5280 does not define a leading dot for dNSName)",
+            "wildcard against an excluded host": "OpenSSL accepts *.D under an exclusion of one name it stands for; this library refuses it",
+            "wildcard commonName": "OpenSSL does not treat a wildcard commonName as a host name; this library constrains it, since its host-name fallback can match it",
+            "URI userinfo": "OpenSSL takes the host after the last @ whatever the userinfo holds; this library refuses a userinfo character RFC 3986 does not allow, which a URL parser can read as ending the authority",
+            "quoted local-part": "OpenSSL compares a quoted local-part byte for byte, so \"root\"@D escapes an exclusion of root@D; RFC 5321 4.1.2 makes them the same mailbox, and this library unquotes before comparing",
+            "non-contiguous mask": "OpenSSL accepts an iPAddress base whose mask is not contiguous; this library refuses it as malformed (CIDR)",
         })
 
         def run_ours(anchors, leaf, pool, t, purpose):
@@ -931,6 +1028,101 @@ def diff_chain():
              expect=False)
         case("excluded dirName inside permitted, hit in other case", ["root"], "dn3_bad_case",
              ["dn3"], expect=False)
+        case("rfc822 host, in another case", ["root"], "em_host_ok", ["em_host"], expect=True)
+        case("rfc822 host, a host below it", ["root"], "em_host_sub", ["em_host"], expect=False)
+        case("rfc822, subject emailAddress outside beside a SAN inside", ["root"],
+             "em_dn_with_san", ["em_host"], expect=False)
+        case("rfc822, subject emailAddress inside, no SAN", ["root"], "em_dn_only", ["em_host"],
+             expect=True)
+        case("rfc822, a SAN that is not a mailbox", ["root"], "em_not_mailbox", ["em_host"],
+             expect=False)
+        case("rfc822 host, SmtpUTF8Mailbox inside", ["root"], "em_utf8_in", ["em_host"],
+             expect=True)
+        case("rfc822 host, SmtpUTF8Mailbox outside", ["root"], "em_utf8_out", ["em_host"],
+             expect=False)
+        case("rfc822 host, SmtpUTF8Mailbox with an ASCII local-part", ["root"], "em_utf8_ascii",
+             ["em_host"], expect=False)
+        case("rfc822 domain, below it", ["root"], "em_dom_ok", ["em_dom"], expect=True)
+        case("rfc822 domain, the domain itself", ["root"], "em_dom_apex", ["em_dom"],
+             expect=False)
+        case("rfc822 mailbox, host in another case", ["root"], "em_box_ok", ["em_box"],
+             expect=True)
+        case("rfc822 mailbox, local-part in another case", ["root"], "em_box_case", ["em_box"],
+             expect=False)
+        case("rfc822 mailbox, SmtpUTF8Mailbox at its host", ["root"], "em_box_utf8", ["em_box"],
+             expect=False)
+        case("rfc822 excluded mailbox, another mailbox at its host", ["root"], "em_nobox_other",
+             ["em_nobox"], expect=True)
+        case("rfc822 excluded mailbox, SmtpUTF8Mailbox at its host", ["root"], "em_nobox_utf8",
+             ["em_nobox"], why="SmtpUTF8Mailbox under an excluded mailbox")
+        case("rfc822 excluded host, a mailbox at an address literal", ["root"],
+             "em_noevil_literal", ["em_noevil"], why="address-literal mailbox")
+        case("URI domain, below it with userinfo and port", ["root"], "uri_dom_ok", ["uri_dom"],
+             expect=True)
+        case("URI domain, the domain itself", ["root"], "uri_dom_apex", ["uri_dom"],
+             expect=False)
+        case("URI domain, a URI with no authority", ["root"], "uri_dom_urn", ["uri_dom"],
+             expect=False)
+        case("URI excluded host, in another case", ["root"], "uri_noevil_hit", ["uri_noevil"],
+             expect=False)
+        case("URI excluded host, an IP host", ["root"], "uri_noevil_ip", ["uri_noevil"],
+             why="URI with an IP host")
+        case("URI excluded host, with a trailing dot", ["root"], "uri_noevil_dot", ["uri_noevil"],
+             why="trailing dot")
+        case("URI excluded host, a hex IPv4 host", ["root"], "uri_noevil_hex", ["uri_noevil"],
+             why="URI with an IP host")
+        case("URI excluded host, a backslash in the userinfo", ["root"], "uri_noevil_backslash",
+             ["uri_noevil"], why="URI userinfo")
+        case("rfc822 excluded host, with a trailing dot", ["root"], "em_noevil_dot",
+             ["em_noevil"], why="trailing dot")
+        case("rfc822 host, a mailbox at an address literal", ["root"], "em_host_literal",
+             ["em_host"], expect=False)
+        case("rfc822 excluded mailbox, the same mailbox quoted", ["root"], "em_nobox_quoted",
+             ["em_nobox"], why="quoted local-part")
+        case("iPAddress, IPv4 under an excluded IPv4-mapped range", ["root"], "ip_nomapped_v4",
+             ["ip_nomapped"], why="IPv4-mapped address")
+        case("iPAddress, IPv6 inside an exclusion", ["root"], "ip_nodoc6_hit", ["ip_nodoc6"],
+             expect=False)
+        case("iPAddress, IPv6 outside an exclusion", ["root"], "ip_nodoc6_miss", ["ip_nodoc6"],
+             expect=True)
+        case("iPAddress, a mask that is not contiguous", ["root"], "ip_sparse_leaf", ["ip_sparse"],
+             why="non-contiguous mask")
+        case("dNSName excluded, a commonName host beside a dNSName", ["root"],
+             "dns_noevil_cn_beside", ["dns_noevil"], expect=True)
+        case("dNSName excluded two labels down, a wildcard above it", ["root"], "dns_deep_wild",
+             ["dns_deep"], expect=True)
+        case("iPAddress, inside", ["root"], "ip10_ok", ["ip10"], expect=True)
+        case("iPAddress, outside", ["root"], "ip10_out", ["ip10"], expect=False)
+        case("iPAddress, IPv6 under an IPv4 permission", ["root"], "ip10_v6", ["ip10"],
+             expect=False)
+        case("iPAddress, IPv4-mapped under an IPv4 exclusion", ["root"], "ip_notest3_mapped",
+             ["ip_notest3"], why="IPv4-mapped address")
+        case("dNSName permitted .x, below it", ["root"], "dns_below_ok", ["dns_below"],
+             expect=True)
+        case("dNSName permitted .x, x itself", ["root"], "dns_below_apex", ["dns_below"],
+             expect=False)
+        case("dNSName excluded .x, below it", ["root"], "dns_noevil_dot_sub", ["dns_noevil_dot"],
+             expect=False)
+        case("dNSName excluded .x, x itself", ["root"], "dns_noevil_dot_apex",
+             ["dns_noevil_dot"], why="excluded leading-dot dNSName")
+        case("dNSName excluded, a wildcard that stands for it", ["root"], "dns_noevil_wild",
+             ["dns_noevil"], why="wildcard against an excluded host")
+        case("dNSName excluded, with a trailing dot", ["root"], "dns_noevil_trail",
+             ["dns_noevil"], why="trailing dot")
+        case("dNSName excluded, a commonName host and no SAN", ["root"], "dns_noevil_cn",
+             ["dns_noevil"], expect=False)
+        case("dNSName excluded, a wildcard commonName and no SAN", ["root"],
+             "dns_noevil_cn_wild", ["dns_noevil"], why="wildcard commonName")
+        case("dNSName permitted, a commonName host outside and no SAN", ["root"],
+             "dns_perm_cn_out", ["nc1"], expect=False)
+        case("dNSName permitted, a one-label commonName", ["root"], "dns_perm_cn_user", ["nc1"],
+             expect=True)
+        case("dNSName permitted, a commonName host outside and only an IP SAN", ["root"],
+             "dns_perm_cn_ip", ["nc1"], expect=False)
+        case("registeredID constraint, no registeredID name", ["root"], "rid_dns", ["rid"],
+             expect=True)
+        case("registeredID constraint, a registeredID name", ["root"], "rid_rid", ["rid"],
+             expect=False)
         case("issuer named in another case, spacing and string type", ["root"], "mix_leaf",
              ["mix"], expect=True)
         case("issuer whose name differs by a letter", ["root"], "mix_other_leaf", ["mix"],
