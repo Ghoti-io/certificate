@@ -9,7 +9,10 @@
  * A certificate that parses has its extendedKeyUsage walked with
  * gcert_x509_eku_next, and the walk has to agree with what the parser
  * recorded: the same purposes, the same "unknown purpose" flag, and an
- * ending the parser's acceptance implies.
+ * ending the parser's acceptance implies. Its authorityInfoAccess,
+ * distribution points, freshestCRL and TLS features are walked the same way:
+ * a certificate that parsed never makes any of those walks report CORRUPT,
+ * every walk ends in FORMAT, and every view lies inside the input.
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -17,7 +20,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 
+#include <ghoti.io/certificate/identity.h>
 #include <ghoti.io/certificate/x509.h>
 
 
@@ -99,6 +104,96 @@ static void eku_agrees(const uint8_t * data, size_t size, const GCERT_X509 * cer
   }
 }
 
+static void names_agree(const uint8_t * data, size_t size, const unsigned char * names,
+    size_t len) {
+  size_t cursor = 0;
+  GCERT_Result r;
+  for (size_t steps = 0;; steps++) {
+    unsigned choice;
+    const unsigned char * v = nullptr;
+    size_t n = 0;
+    if (steps > size) {
+      __builtin_trap();
+    }
+    r = gcert_general_names_next(names, len, &cursor, &choice, &v, &n);
+    if (r != GCERT_OK) {
+      break;
+    }
+    inside(data, size, v, n);
+  }
+  if (r != GCERT_ERR_FORMAT) {
+    __builtin_trap();
+  }
+}
+
+/* The parser accepted these extensions, so no walk may call one corrupt. */
+static void revocation_agrees(const uint8_t * data, size_t size, const GCERT_X509 * cert) {
+  GCERT_Result r;
+  size_t cursor;
+
+  inside(data, size, cert->aia, cert->aia_len);
+  inside(data, size, cert->crl_dp, cert->crl_dp_len);
+  inside(data, size, cert->freshest_crl, cert->freshest_crl_len);
+  inside(data, size, cert->tls_feature, cert->tls_feature_len);
+  if ((cert->tls_feature != nullptr) != (cert->tls_feature_set != 0)) {
+    __builtin_trap();
+  }
+  cursor = 0;
+  for (size_t steps = 0;; steps++) {
+    GCERT_AccessDescription ad;
+    if (steps > size) {
+      __builtin_trap();
+    }
+    r = gcert_x509_aia_next(cert, &cursor, &ad);
+    if (r != GCERT_OK) {
+      break;
+    }
+    inside(data, size, ad.method_oid, ad.method_oid_len);
+    inside(data, size, ad.location, ad.location_len);
+  }
+  if (r != GCERT_ERR_FORMAT) {
+    __builtin_trap();
+  }
+  for (unsigned which : {GCERT_X509_CDP, GCERT_X509_FRESHEST_CRL}) {
+    cursor = 0;
+    for (size_t steps = 0;; steps++) {
+      GCERT_DistPoint dp;
+      if (steps > size) {
+        __builtin_trap();
+      }
+      r = gcert_x509_crl_dp_next(cert, which, &cursor, &dp);
+      if (r != GCERT_OK) {
+        break;
+      }
+      inside(data, size, dp.name, dp.name_len);
+      inside(data, size, dp.crl_issuer, dp.crl_issuer_len);
+      if (dp.name_kind == GCERT_DP_NAME_FULL) {
+        names_agree(data, size, dp.name, dp.name_len);
+      }
+      if (dp.crl_issuer != nullptr) {
+        names_agree(data, size, dp.crl_issuer, dp.crl_issuer_len);
+      }
+    }
+    if (r != GCERT_ERR_FORMAT) {
+      __builtin_trap();
+    }
+  }
+  cursor = 0;
+  for (size_t steps = 0;; steps++) {
+    uint16_t f;
+    if (steps > size) {
+      __builtin_trap();
+    }
+    r = gcert_x509_tls_feature_next(cert, &cursor, &f);
+    if (r != GCERT_OK) {
+      break;
+    }
+  }
+  if (r != GCERT_ERR_FORMAT) {
+    __builtin_trap();
+  }
+}
+
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   GCERT_X509 cert;
   GCERT_Result result;
@@ -140,6 +235,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     inside(data, size, cert.e, cert.e_len);
     inside(data, size, cert.point, cert.point_len);
     eku_agrees(data, size, &cert);
+    revocation_agrees(data, size, &cert);
     /* sig is the exception the header names: an ECDSA signature is copied
      * into the result, so it points at cert, not at data. */
     if (cert.sig_key == GCERT_X509_RSA || cert.sig_key == GCERT_X509_ED25519) {

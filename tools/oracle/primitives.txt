@@ -23,6 +23,7 @@ ocsp	implemented	openssl	tests/data/vectors/ocsp.vec
 pkcs12	implemented	openssl	tests/data/vectors/pkcs12.vec
 ip	implemented	python-diff	-
 trust	implemented	self	-
+general_names	implemented	self	-
 chain	implemented	openssl-diff	-
 policy	implemented	openssl-diff	-
 revocation	implemented	openssl-diff	-

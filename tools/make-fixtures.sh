@@ -150,6 +150,19 @@ san_cert san-wild-inner 'www.*.example.com'
 san_cert san-bare-wild '*'
 san_cert san-wild-tld '*.com'
 
+# 6c. The extensions revocation reads, as OpenSSL writes them: two
+#     authorityInfoAccess entries (OCSP and caIssuers), two CRL distribution
+#     points, freshestCRL, must-staple (tlsfeature=status_request) and
+#     id-pkix-ocsp-nocheck. Self-signed, so the test is about the extensions.
+openssl req -x509 -newkey rsa:2048 -keyout "$TMP/rev-ext.key" \
+    -out "$TMP/rev-ext.pem" -days 3650 -nodes -sha256 -subj "/CN=leaf.example" \
+    -addext "authorityInfoAccess=OCSP;URI:http://ocsp.example.com/,caIssuers;URI:http://ca.example.com/ca.der" \
+    -addext "crlDistributionPoints=URI:http://crl.example.com/a.crl,URI:http://crl.example.com/b.crl" \
+    -addext "freshestCRL=URI:http://crl.example.com/delta.crl" \
+    -addext "tlsfeature=status_request" \
+    -addext "noCheck=ignored" >/dev/null 2>&1
+der "$TMP/rev-ext.pem" "$OUT/rev-ext.der"
+
 # 7. A PFX with no MacData. Its contents are unauthenticated, which
 #    gcert_pkcs12_open refuses.
 openssl pkcs12 -export -inkey "$TMP/plen-leaf.key" -in "$TMP/plen-leaf.pem" \
@@ -162,5 +175,5 @@ openssl pkcs8 -topk8 -in "$TMP/plen-leaf.key" -out "$OUT/overiter.p8" \
     -iter 10000001 >/dev/null 2>&1
 
 printf 'wrote to %s:\n' "$OUT"
-ls -1 "$OUT" | grep -E '^(sha1|md5|weakkey|shortca|eku|plen|nokcs|nomac|overiter)' \
+ls -1 "$OUT" | grep -E '^(sha1|md5|weakkey|shortca|eku|plen|nokcs|rev-ext|nomac|overiter)' \
     | sed 's/^/  /'

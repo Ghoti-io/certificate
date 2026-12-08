@@ -39,11 +39,13 @@
 /// @cond HIDDEN_SYMBOLS
 
 /* Public types and functions. */
+#define GCERT_AccessDescription GHOTIIO_CERTIFICATE(GCERT_AccessDescription)
 #define GCERT_Allocator GHOTIIO_CERTIFICATE(GCERT_Allocator)
 #define GCERT_Chain GHOTIIO_CERTIFICATE(GCERT_Chain)
 #define GCERT_ChainFailure GHOTIIO_CERTIFICATE(GCERT_ChainFailure)
 #define GCERT_Crl GHOTIIO_CERTIFICATE(GCERT_Crl)
 #define GCERT_Der GHOTIIO_CERTIFICATE(GCERT_Der)
+#define GCERT_DistPoint GHOTIIO_CERTIFICATE(GCERT_DistPoint)
 #define GCERT_Key GHOTIIO_CERTIFICATE(GCERT_Key)
 #define GCERT_Limits GHOTIIO_CERTIFICATE(GCERT_Limits)
 #define GCERT_NameAttr GHOTIIO_CERTIFICATE(GCERT_NameAttr)
@@ -72,6 +74,7 @@
 #define gcert_crl_parse GHOTIIO_CERTIFICATE(gcert_crl_parse)
 #define gcert_crl_signed_by GHOTIIO_CERTIFICATE(gcert_crl_signed_by)
 #define gcert_der_tlv GHOTIIO_CERTIFICATE(gcert_der_tlv)
+#define gcert_general_names_next GHOTIIO_CERTIFICATE(gcert_general_names_next)
 #define gcert_ip_parse GHOTIIO_CERTIFICATE(gcert_ip_parse)
 #define gcert_key_free GHOTIIO_CERTIFICATE(gcert_key_free)
 #define gcert_key_from_pem GHOTIIO_CERTIFICATE(gcert_key_from_pem)
@@ -112,6 +115,8 @@
 #define gcert_trust_new GHOTIIO_CERTIFICATE(gcert_trust_new)
 #define gcert_version_number GHOTIIO_CERTIFICATE(gcert_version_number)
 #define gcert_version_string GHOTIIO_CERTIFICATE(gcert_version_string)
+#define gcert_x509_aia_next GHOTIIO_CERTIFICATE(gcert_x509_aia_next)
+#define gcert_x509_crl_dp_next GHOTIIO_CERTIFICATE(gcert_x509_crl_dp_next)
 #define gcert_x509_eku_next GHOTIIO_CERTIFICATE(gcert_x509_eku_next)
 #define gcert_x509_hostname GHOTIIO_CERTIFICATE(gcert_x509_hostname)
 #define gcert_x509_issue GHOTIIO_CERTIFICATE(gcert_x509_issue)
@@ -123,6 +128,7 @@
 #define gcert_x509_purpose GHOTIIO_CERTIFICATE(gcert_x509_purpose)
 #define gcert_x509_san_next GHOTIIO_CERTIFICATE(gcert_x509_san_next)
 #define gcert_x509_signed_by GHOTIIO_CERTIFICATE(gcert_x509_signed_by)
+#define gcert_x509_tls_feature_next GHOTIIO_CERTIFICATE(gcert_x509_tls_feature_next)
 #define gcert_x509_verify_dns GHOTIIO_CERTIFICATE(gcert_x509_verify_dns)
 #define gcert_x509_verify_email GHOTIIO_CERTIFICATE(gcert_x509_verify_email)
 #define gcert_x509_verify_host GHOTIIO_CERTIFICATE(gcert_x509_verify_host)

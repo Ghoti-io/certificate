@@ -38,6 +38,7 @@
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "constraints_int.h"
+#include "extensions_int.h"
 #include "policy_int.h"
 #include "signed.h"
 
@@ -67,6 +68,19 @@ static const unsigned char OID_CP[] = {0x55, 0x1d, 0x20};
 static const unsigned char OID_PM[] = {0x55, 0x1d, 0x21};
 static const unsigned char OID_PCONS[] = {0x55, 0x1d, 0x24};
 static const unsigned char OID_IAP[] = {0x55, 0x1d, 0x36};
+static const unsigned char OID_CDP[] = {0x55, 0x1d, 0x1f};
+static const unsigned char OID_FRESHEST[] = {0x55, 0x1d, 0x2e};
+/* id-pe-authorityInfoAccess and id-pe-tlsfeature, under id-pe
+ * (1.3.6.1.5.5.7.1), and id-pkix-ocsp-nocheck (1.3.6.1.5.5.7.48.1.5). */
+static const unsigned char OID_AIA[] = {
+  0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01
+};
+static const unsigned char OID_TLS_FEATURE[] = {
+  0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18
+};
+static const unsigned char OID_NOCHECK[] = {
+  0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x05
+};
 /* id-kp-* under 1.3.6.1.5.5.7.3, and anyExtendedKeyUsage at 2.5.29.37.0. */
 static const unsigned char OID_KP_SERVER[] = {
   0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01
@@ -99,7 +113,12 @@ enum {
   SEEN_CP = 128u,
   SEEN_PM = 256u,
   SEEN_PCONS = 512u,
-  SEEN_IAP = 1024u
+  SEEN_IAP = 1024u,
+  SEEN_AIA = 2048u,
+  SEEN_CDP = 4096u,
+  SEEN_FRESHEST = 8192u,
+  SEEN_TLS_FEATURE = 16384u,
+  SEEN_NOCHECK = 32768u
 };
 
 static void clear_cert(GCERT_X509 * out) {
@@ -584,6 +603,26 @@ static GCERT_Result parse_extensions(const unsigned char * p, size_t n,
     } else if (gcert_der_oid_is(&oid, OID_IAP, sizeof OID_IAP)) {
       flag = SEEN_IAP;
       result = gcert_policy_parse_inhibit_any(value.value, value.value_len, out);
+    } else if (gcert_der_oid_is(&oid, OID_AIA, sizeof OID_AIA)) {
+      /* The five extensions revocation reads. Each is understood, so a
+       * critical one is accepted like any other (RFC 5280 4.2 refuses only
+       * what it cannot process) and its criticality recorded. */
+      flag = SEEN_AIA;
+      result = gcert_ext_parse_aia(value.value, value.value_len, critical, out);
+    } else if (gcert_der_oid_is(&oid, OID_CDP, sizeof OID_CDP)) {
+      flag = SEEN_CDP;
+      result = gcert_ext_parse_crl_dp(value.value, value.value_len, critical,
+          GCERT_X509_CDP, out);
+    } else if (gcert_der_oid_is(&oid, OID_FRESHEST, sizeof OID_FRESHEST)) {
+      flag = SEEN_FRESHEST;
+      result = gcert_ext_parse_crl_dp(value.value, value.value_len, critical,
+          GCERT_X509_FRESHEST_CRL, out);
+    } else if (gcert_der_oid_is(&oid, OID_TLS_FEATURE, sizeof OID_TLS_FEATURE)) {
+      flag = SEEN_TLS_FEATURE;
+      result = gcert_ext_parse_tls_feature(value.value, value.value_len, critical, out);
+    } else if (gcert_der_oid_is(&oid, OID_NOCHECK, sizeof OID_NOCHECK)) {
+      flag = SEEN_NOCHECK;
+      result = gcert_ext_parse_ocsp_nocheck(value.value, value.value_len, critical, out);
     } else if (critical) {
       return GCERT_ERR_UNSUPPORTED;
     } else {
@@ -941,6 +980,15 @@ static GCERT_Result check_link(const GCERT_X509 * cert, const GCERT_X509 * paren
   }
   if (!in_force(cert, unix_time)) {
     return GCERT_ERR_MISMATCH;
+  }
+  /* RFC 7633 4.2.2: the features an issuer lists bind what it issues. Only
+   * the issuer's own list, not every ancestor's: each link holding makes
+   * the constraint hold down the whole path. A self-issued certificate is
+   * not exempt, as it is from name constraints; RFC 7633 makes no
+   * exception. */
+  result = gcert_ext_tls_feature_covers(cert, parent);
+  if (result != GCERT_OK) {
+    return result;
   }
   for (i = 0; constrained && i < prior_n; i++) {
     if (prior[i]->name_constraints_len == 0) {

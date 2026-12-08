@@ -183,6 +183,18 @@ extern "C" {
  * refusing a non-critical one would refuse what the extension asks for.
  * A policy named twice in certificatePolicies is refused when the
  * certificate is in a path, not here.
+ *
+ * Five extensions that revocation and stapling need are checked strictly
+ * when the certificate is parsed and kept: authorityInfoAccess (RFC 5280
+ * 4.2.2.1), cRLDistributionPoints (4.2.1.13), freshestCRL (4.2.1.15), the
+ * TLS feature extension (RFC 7633) and id-pkix-ocsp-nocheck (RFC 6960
+ * 4.2.2.2.1). A malformed one, or a second copy of one, is
+ * ::GCERT_ERR_CORRUPT. Each one's criticality is recorded and never refuses
+ * the certificate: this parser understands all five, and RFC 5280 4.2
+ * refuses only a critical extension that is not understood. What each holds
+ * is reported by ::gcert_x509_aia_next, ::gcert_x509_crl_dp_next and
+ * ::gcert_x509_tls_feature_next, whose documentation gives the rules.
+ * id-pkix-ocsp-nocheck's value must be exactly a NULL (`05 00`).
  */
 typedef struct GCERT_X509 {
   const unsigned char * tbs;      ///< The signed TBSCertificate, header included.
@@ -242,6 +254,21 @@ typedef struct GCERT_X509 {
   uint32_t inhibit_policy_mapping; ///< Its SkipCerts; meaningful when @p inhibit_policy_mapping_set is 1.
   int inhibit_any_policy_set;     ///< 1 when the certificate has an inhibitAnyPolicy extension.
   uint32_t inhibit_any_policy;    ///< Its SkipCerts; meaningful when @p inhibit_any_policy_set is 1.
+  const unsigned char * aia;      ///< The authorityInfoAccess extension value, the whole SEQUENCE, or NULL; read it with ::gcert_x509_aia_next.
+  size_t aia_len;                 ///< Length of @p aia.
+  int aia_critical;               ///< 1 when that extension was marked critical.
+  const unsigned char * crl_dp;   ///< The cRLDistributionPoints extension value, the whole SEQUENCE, or NULL; read it with ::gcert_x509_crl_dp_next.
+  size_t crl_dp_len;              ///< Length of @p crl_dp.
+  int crl_dp_critical;            ///< 1 when that extension was marked critical.
+  const unsigned char * freshest_crl; ///< The freshestCRL extension value, the whole SEQUENCE, or NULL; read it with ::gcert_x509_crl_dp_next.
+  size_t freshest_crl_len;        ///< Length of @p freshest_crl.
+  int freshest_crl_critical;      ///< 1 when that extension was marked critical.
+  int tls_feature_set;            ///< 1 when the certificate has a TLS feature extension (RFC 7633), even one that lists nothing.
+  int tls_feature_critical;       ///< 1 when that extension was marked critical.
+  const unsigned char * tls_feature; ///< The TLS feature extension value, the whole SEQUENCE, or NULL exactly when @p tls_feature_set is 0; read it with ::gcert_x509_tls_feature_next.
+  size_t tls_feature_len;         ///< Length of @p tls_feature.
+  int ocsp_nocheck;               ///< 1 when the certificate has id-pkix-ocsp-nocheck (RFC 6960 4.2.2.2.1).
+  int ocsp_nocheck_critical;      ///< 1 when that extension was marked critical.
 } GCERT_X509;
 
 /**
@@ -360,6 +387,16 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  *   in a subtree is ::GCERT_ERR_UNSUPPORTED. Of several undecided results
  *   the most serious is reported (corrupt, unsupported, then a limit), so
  *   the order of the subtrees does not change the answer.
+ *
+ * The TLS feature extension constrains the certificates a CA issues, as RFC
+ * 7633 section 4.2.2 says: when the issuer of a certificate in the path (the
+ * anchor included, as for name constraints) has the extension and it lists
+ * at least one feature, the certificate must have the extension too, and
+ * list every feature its issuer lists, or the path is ::GCERT_ERR_MISMATCH.
+ * Order and duplicates do not matter, and features the issuer does not list
+ * are allowed. An issuer whose extension lists nothing constrains nothing.
+ * The check is linear in the two lists. Whether a feature the leaf lists is
+ * honored (must-staple, `status_request`) is the TLS layer's to decide.
  *
  * Certificate policies are processed as ::gcert_x509_path_policy processes
  * them with the default inputs (any policy, nothing required or inhibited)
@@ -655,6 +692,184 @@ GCERT_API GCERT_Result gcert_x509_purpose(const GCERT_X509 * cert,
 GCERT_API GCERT_Result gcert_x509_eku_next(const GCERT_X509 * cert,
     size_t * cursor, const unsigned char ** oid, size_t * len);
 
+/*
+ * The iterators below read the extensions revocation needs. Each one walks
+ * as ::gcert_x509_eku_next does, and says so rather than repeating it:
+ *
+ * - Start with @p *cursor of 0 and call again with the same variable until the
+ *   result is ::GCERT_ERR_FORMAT, which means there are no more entries, and
+ *   is also the answer at once when the certificate has no such extension.
+ *   The cursor is a position in the extension, not a count: pass back what
+ *   the last call left there.
+ * - The call that starts a walk checks the extension whole, with the same
+ *   check ::gcert_x509_parse applies. A malformed extension is
+ *   ::GCERT_ERR_CORRUPT there and yields no entries, never the ones before the
+ *   defect. Later calls read one entry each, so a whole walk is linear in the
+ *   extension's size. The check matters only for a view the caller filled in
+ *   itself, which must not change during a walk.
+ * - A cursor past the end of the extension is ::GCERT_ERR_CORRUPT, and so is
+ *   a view that disagrees with itself (a NULL value with a nonzero length,
+ *   or, for the TLS feature extension, GCERT_X509::tls_feature_set and
+ *   GCERT_X509::tls_feature disagreeing). A cursor inside the extension that
+ *   no call left there is not detected unless what is read there is not an
+ *   entry.
+ * - A null pointer argument is ::GCERT_ERR_INVALID. On any result but
+ *   ::GCERT_OK, the cursor and the outputs are left as they were.
+ *
+ * Every entry is reported as it is encoded, in order, duplicates included.
+ * Nothing is interpreted: a URL is reported as its bytes, whatever its
+ * scheme, and is not checked beyond being ASCII.
+ *
+ * GeneralName rules, the same everywhere in these extensions (and stricter
+ * than ::gcert_x509_san_next, which is not changed): a context-specific tag
+ * 0 to 8, the `GCERT_SAN_*` choices in identity.h; otherName, x400Address,
+ * directoryName and ediPartyName constructed and the rest primitive;
+ * rfc822Name, dNSName and uniformResourceIdentifier ASCII (every byte below
+ * 0x80); a registeredID a well-formed OID. A GeneralNames holds at least
+ * one. Walk one with ::gcert_general_names_next.
+ */
+
+/** authorityInfoAccess accessMethod: id-ad-ocsp, 1.3.6.1.5.5.7.48.1. */
+#define GCERT_AIA_OCSP 1u
+/** authorityInfoAccess accessMethod: id-ad-caIssuers, 1.3.6.1.5.5.7.48.2. */
+#define GCERT_AIA_CA_ISSUERS 2u
+/** authorityInfoAccess accessMethod: any other; see GCERT_AccessDescription::method_oid. */
+#define GCERT_AIA_OTHER 3u
+
+/**
+ * @brief One AccessDescription of authorityInfoAccess (RFC 5280 4.2.2.1).
+ *
+ * The pointers address the certificate's DER.
+ */
+typedef struct GCERT_AccessDescription {
+  unsigned method;                ///< ::GCERT_AIA_OCSP, ::GCERT_AIA_CA_ISSUERS or ::GCERT_AIA_OTHER.
+  const unsigned char * method_oid; ///< accessMethod's OID content octets, without the tag and length, whatever @p method is.
+  size_t method_oid_len;          ///< Length of @p method_oid, at least 1.
+  unsigned location_choice;       ///< accessLocation's GeneralName choice, a `GCERT_SAN_*` number (identity.h); a URL is ::GCERT_SAN_URI (6).
+  const unsigned char * location; ///< accessLocation's content octets, as ::gcert_general_names_next reports a value.
+  size_t location_len;            ///< Length of @p location; may be 0.
+} GCERT_AccessDescription;
+
+/**
+ * @brief Step through authorityInfoAccess, one AccessDescription at a time.
+ *
+ * The extension is `SEQUENCE SIZE (1..MAX) OF AccessDescription`, each
+ * `SEQUENCE { accessMethod OBJECT IDENTIFIER, accessLocation GeneralName }`
+ * with nothing after; anything else is malformed. The walk follows the
+ * rules above this function. An accessMethod this library has no constant
+ * for is reported as ::GCERT_AIA_OTHER with its OID, not skipped.
+ *
+ * @param out Receives the entry; left as it was on any other result.
+ * @return ::GCERT_OK; ::GCERT_ERR_FORMAT at the end, and at once when there
+ *   is no authorityInfoAccess; ::GCERT_ERR_CORRUPT for a malformed
+ *   extension, a cursor past its end or a view that disagrees with itself;
+ *   or ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_x509_aia_next(const GCERT_X509 * cert,
+    size_t * cursor, GCERT_AccessDescription * out);
+
+/** ::gcert_x509_crl_dp_next: walk cRLDistributionPoints (GCERT_X509::crl_dp). */
+#define GCERT_X509_CDP 1u
+/** ::gcert_x509_crl_dp_next: walk freshestCRL (GCERT_X509::freshest_crl). */
+#define GCERT_X509_FRESHEST_CRL 2u
+
+/** GCERT_DistPoint::name_kind: the DistributionPoint has no distributionPoint name. */
+#define GCERT_DP_NAME_NONE 0u
+/** GCERT_DistPoint::name_kind: fullName, a GeneralNames. */
+#define GCERT_DP_NAME_FULL 1u
+/** GCERT_DistPoint::name_kind: nameRelativeToCRLIssuer, one RDN. */
+#define GCERT_DP_NAME_RELATIVE 2u
+
+/*
+ * ReasonFlags bits as GCERT_DistPoint::reasons holds them: bit n of the
+ * field is ReasonFlags bit n (RFC 5280 4.2.1.13), so `unused` is 1 << 0 and
+ * aACompromise 1 << 8. This is not the layout of GCERT_X509::key_usage,
+ * which keeps the encoded bytes.
+ */
+
+/** ReasonFlags: unused (bit 0). */
+#define GCERT_DP_REASON_UNUSED 0x001u
+/** ReasonFlags: keyCompromise (bit 1). */
+#define GCERT_DP_REASON_KEY_COMPROMISE 0x002u
+/** ReasonFlags: cACompromise (bit 2). */
+#define GCERT_DP_REASON_CA_COMPROMISE 0x004u
+/** ReasonFlags: affiliationChanged (bit 3). */
+#define GCERT_DP_REASON_AFFILIATION_CHANGED 0x008u
+/** ReasonFlags: superseded (bit 4). */
+#define GCERT_DP_REASON_SUPERSEDED 0x010u
+/** ReasonFlags: cessationOfOperation (bit 5). */
+#define GCERT_DP_REASON_CESSATION_OF_OPERATION 0x020u
+/** ReasonFlags: certificateHold (bit 6). */
+#define GCERT_DP_REASON_CERTIFICATE_HOLD 0x040u
+/** ReasonFlags: privilegeWithdrawn (bit 7). */
+#define GCERT_DP_REASON_PRIVILEGE_WITHDRAWN 0x080u
+/** ReasonFlags: aACompromise (bit 8). */
+#define GCERT_DP_REASON_AA_COMPROMISE 0x100u
+
+/**
+ * @brief One DistributionPoint of cRLDistributionPoints or freshestCRL (RFC
+ * 5280 4.2.1.13 and 4.2.1.15, which share the syntax).
+ *
+ * The pointers address the certificate's DER.
+ */
+typedef struct GCERT_DistPoint {
+  unsigned name_kind;             ///< ::GCERT_DP_NAME_NONE, ::GCERT_DP_NAME_FULL or ::GCERT_DP_NAME_RELATIVE.
+  const unsigned char * name;     ///< FULL: the GeneralNames' contents, for ::gcert_general_names_next. RELATIVE: the RDN's whole TLV, whose tag is the implicit [1] (`A1`) standing where the SET's (`31`) would be. NONE: NULL.
+  size_t name_len;                ///< Length of @p name.
+  int reasons_set;                ///< 1 when the DistributionPoint carries reasons.
+  unsigned reasons;               ///< The `GCERT_DP_REASON_*` bits; 0 when @p reasons_set is 0.
+  const unsigned char * crl_issuer; ///< cRLIssuer's GeneralNames contents, for ::gcert_general_names_next, or NULL.
+  size_t crl_issuer_len;          ///< Length of @p crl_issuer.
+} GCERT_DistPoint;
+
+/**
+ * @brief Step through cRLDistributionPoints or freshestCRL, one
+ * DistributionPoint at a time.
+ *
+ * The extension is `SEQUENCE SIZE (1..MAX) OF DistributionPoint`, each
+ * `SEQUENCE { distributionPoint [0] OPTIONAL, reasons [1] OPTIONAL,
+ * cRLIssuer [2] OPTIONAL }`, the fields in that order and each at most once.
+ * distributionPoint is a CHOICE of fullName [0] (a GeneralNames) and
+ * nameRelativeToCRLIssuer [1] (an RDN: at least one AttributeTypeAndValue,
+ * in DER's SET OF order), exactly one, with nothing after. reasons is a
+ * BIT STRING read by the rules keyUsage is read by, so it holds one or two
+ * octets, and a bit above 8 set is malformed. A DistributionPoint with
+ * neither a distributionPoint nor a cRLIssuer is malformed: section
+ * 4.2.1.13 says it MUST hold one of them. The walk follows the rules above
+ * ::gcert_x509_aia_next.
+ *
+ * @param which ::GCERT_X509_CDP or ::GCERT_X509_FRESHEST_CRL; anything else
+ *   is ::GCERT_ERR_INVALID.
+ * @param out Receives the entry; left as it was on any other result.
+ * @return ::GCERT_OK; ::GCERT_ERR_FORMAT at the end, and at once when there
+ *   is no such extension; ::GCERT_ERR_CORRUPT for a malformed extension, a
+ *   cursor past its end or a view that disagrees with itself; or
+ *   ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_x509_crl_dp_next(const GCERT_X509 * cert,
+    unsigned which, size_t * cursor, GCERT_DistPoint * out);
+
+/**
+ * @brief Step through the features the TLS feature extension lists (RFC
+ * 7633).
+ *
+ * The extension is `SEQUENCE OF INTEGER`, each a TLS extension number: a
+ * minimally encoded, non-negative INTEGER no larger than 65535; anything
+ * else is malformed. An empty SEQUENCE is well formed and lists nothing, so
+ * its walk ends at once; GCERT_X509::tls_feature_set tells it apart from no
+ * extension. `status_request` (5) is must-staple. The walk follows the
+ * rules above ::gcert_x509_aia_next. ::gcert_x509_path applies RFC 7633
+ * 4.2.2's constraint between a certificate and its issuer.
+ *
+ * @param feature Receives the feature; left as it was on any other result.
+ * @return ::GCERT_OK; ::GCERT_ERR_FORMAT at the end, and at once when there
+ *   is no extension or it lists nothing; ::GCERT_ERR_CORRUPT for a malformed
+ *   extension, a cursor past its end or a view that disagrees with itself;
+ *   or ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_x509_tls_feature_next(const GCERT_X509 * cert,
+    size_t * cursor, uint16_t * feature);
+
 /**
  * @brief Match a DNS name against the certificate, with the common-name fallback.
  *
@@ -709,6 +924,8 @@ typedef struct GCERT_X509_Tbs {
   size_t ski_len;          ///< Length of @p ski.
   const void * aki;        ///< authorityKeyIdentifier's keyIdentifier, when @p aki_len is not 0.
   size_t aki_len;          ///< Length of @p aki.
+  const void * extensions; ///< Zero or more whole Extension TLVs, appended verbatim after the extensions written from the fields above; NULL only when @p extensions_len is 0.
+  size_t extensions_len;   ///< Length of @p extensions.
 } GCERT_X509_Tbs;
 
 /**
@@ -732,11 +949,16 @@ typedef struct GCERT_X509_Signer {
 /**
  * @brief Build a certificate and sign it.
  *
- * The result parses with ::gcert_x509_parse. Extensions are a critical
- * basicConstraints when @p tbs->ca is set; a subjectAltName holding one entry
- * of each of dNSName, iPAddress, uniformResourceIdentifier and rfc822Name whose
- * length is not 0; and the subject and authority key identifiers when theirs
- * are. Nothing else is written.
+ * Extensions are a critical basicConstraints when @p tbs->ca is set; a
+ * subjectAltName holding one entry of each of dNSName, iPAddress,
+ * uniformResourceIdentifier and rfc822Name whose length is not 0; the
+ * subject and authority key identifiers when theirs are; and then
+ * @p tbs->extensions, as given. Nothing else is written.
+ *
+ * The certificate is parsed with ::gcert_x509_parse before it is returned,
+ * and one that does not parse (a malformed or duplicated extension among
+ * @p tbs->extensions, say) is ::GCERT_ERR_INVALID with the output wiped. So
+ * a result of ::GCERT_OK always parses.
  *
  * @param out The certificate. Wiped on failure.
  * @param out_len Receives the certificate length.

@@ -454,6 +454,16 @@ static void add_extensions(Buf * o, const GCERT_X509_Tbs * tbs) {
     add_extension(&list, OID_AKI, sizeof OID_AKI, 0, &one);
     any = 1;
   }
+  /* The caller's own, verbatim. Whether they are well formed is the parse
+   * of the finished certificate's to say. */
+  if (tbs->extensions_len != 0) {
+    if (tbs->extensions == NULL) {
+      o->bad = 1;
+      return;
+    }
+    add(&list, tbs->extensions, tbs->extensions_len);
+    any = 1;
+  }
   if (!any) {
     return;
   }
@@ -488,6 +498,7 @@ GCERT_Result gcert_x509_issue(const GCERT_X509_Tbs * tbs,
     return GCERT_ERR_INVALID;
   }
   if (tbs == NULL || signer == NULL || out_len == NULL ||
+      (tbs->extensions == NULL && tbs->extensions_len != 0) ||
       tbs->issuer == NULL || tbs->subject == NULL || tbs->serial == NULL ||
       tbs->issuer_len == 0 || tbs->subject_len == 0 || tbs->serial_len == 0 ||
       tbs->serial_len > 20u || signer->d == NULL || signer->d_len == 0) {
@@ -607,8 +618,17 @@ GCERT_Result gcert_x509_issue(const GCERT_X509_Tbs * tbs,
       return issue_fail(out, out_cap, GCERT_ERR_LIMIT);
     }
     memcpy(out, wrapped.b, wrapped.n);
+    gsec_wipe(der_sig, sizeof der_sig);
+    /* What was built is what a reader will see, so it is read before it is
+     * handed back. The caller's extensions are copied in unchecked, and a
+     * malformed or repeated one makes a certificate no parser accepts. */
+    {
+      GCERT_X509 check;
+      if (gcert_x509_parse(out, wrapped.n, &check) != GCERT_OK) {
+        return issue_fail(out, out_cap, GCERT_ERR_INVALID);
+      }
+    }
     *out_len = wrapped.n;
   }
-  gsec_wipe(der_sig, sizeof der_sig);
   return GCERT_OK;
 }

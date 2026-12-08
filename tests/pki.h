@@ -86,6 +86,8 @@ struct Spec {
   Bytes ip;
   Bytes ski;
   Bytes aki;
+  /** Whole Extension TLVs, appended verbatim by gcert_x509_issue. */
+  Bytes extensions;
 };
 
 inline Bytes issue(const Spec & s) {
@@ -121,6 +123,8 @@ inline Bytes issue(const Spec & s) {
   tbs.ski_len = s.ski.size();
   tbs.aki = s.aki.data();
   tbs.aki_len = s.aki.size();
+  tbs.extensions = s.extensions.data();
+  tbs.extensions_len = s.extensions.size();
   GCERT_X509_Signer signer;
   std::memset(&signer, 0, sizeof signer);
   signer.key = GCERT_X509_ED25519;

@@ -29,6 +29,7 @@
 #include <ghoti.io/certificate/identity.h>
 
 #include "../der/der_int.h"
+#include "../x509/extensions_int.h"
 
 /* Every GeneralName is a context-tagged choice 0 to 8, and the extension is
  * one SEQUENCE with nothing after it. */
@@ -98,6 +99,43 @@ GCERT_Result gcert_x509_san_next(const GCERT_X509 * cert, size_t * cursor, unsig
   *value = gn.value;
   *len = gn.value_len;
   *cursor = (size_t)(p - names.value);
+  return GCERT_OK;
+}
+
+/* A GeneralNames' contents, held to the rules of the extensions revocation
+ * reads (extensions.c), which are stricter than the subjectAltName walk's
+ * above. */
+GCERT_Result gcert_general_names_next(const unsigned char * names, size_t names_len,
+    size_t * cursor, unsigned * choice, const unsigned char ** value, size_t * len) {
+  const unsigned char * p;
+  size_t left;
+  GCERT_Der gn;
+
+  if (names == NULL || cursor == NULL || choice == NULL || value == NULL ||
+      len == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  if (*cursor == 0) {
+    /* The whole value first, so a malformed one yields nothing. */
+    if (gcert_ext_general_names_ok(names, names_len) != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
+  } else if (*cursor > names_len) {
+    return GCERT_ERR_CORRUPT;  /* not a position in the value */
+  }
+  p = names + *cursor;
+  left = names_len - *cursor;
+  if (left == 0) {
+    return GCERT_ERR_FORMAT;
+  }
+  if (gcert_der_next(&p, &left, &gn) != GCERT_OK ||
+      gcert_ext_general_name_ok(&gn) != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *choice = gn.number;
+  *value = gn.value;
+  *len = gn.value_len;
+  *cursor = (size_t)(p - names);
   return GCERT_OK;
 }
 

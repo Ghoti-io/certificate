@@ -116,6 +116,37 @@ GCERT_API GCERT_Result gcert_x509_san_next(const GCERT_X509 * cert, size_t * cur
     unsigned * choice, const unsigned char ** value, size_t * len);
 
 /**
+ * @brief Step through a GeneralNames, given its contents.
+ *
+ * @p names is what GCERT_DistPoint::name (for ::GCERT_DP_NAME_FULL) and
+ * GCERT_DistPoint::crl_issuer hold: the GeneralName encodings end to end,
+ * without the header of the SEQUENCE or implicit tag around them. The walk
+ * is the one ::gcert_x509_aia_next documents in x509.h: start with
+ * @p *cursor of 0 and call again with the same variable until
+ * ::GCERT_ERR_FORMAT; the first call checks every entry, so a malformed
+ * GeneralNames yields no entries; later calls read one entry each; a cursor
+ * past the end is ::GCERT_ERR_CORRUPT; on any result but ::GCERT_OK the
+ * outputs and @p *cursor are left as they were.
+ *
+ * Each entry is held to the GeneralName rules given there, which are
+ * stricter than ::gcert_x509_san_next's: the constructed bit must be the
+ * choice's, rfc822Name, dNSName and uniformResourceIdentifier are ASCII, and
+ * a registeredID is a well-formed OID. An empty GeneralNames (@p names_len
+ * of 0) is ::GCERT_ERR_CORRUPT: the type is `SIZE (1..MAX)`.
+ *
+ * @param choice Receives the entry's `GCERT_SAN_*` choice number.
+ * @param value Receives the entry's content octets (for directoryName, the
+ *   Name's whole SEQUENCE, as an explicit tag holds it).
+ * @param len Receives its length.
+ * @return ::GCERT_OK; ::GCERT_ERR_FORMAT at the end; ::GCERT_ERR_CORRUPT when
+ *   the GeneralNames is malformed or empty, or the cursor is past its end; or
+ *   ::GCERT_ERR_INVALID for a null pointer.
+ */
+GCERT_API GCERT_Result gcert_general_names_next(const unsigned char * names,
+    size_t names_len, size_t * cursor, unsigned * choice,
+    const unsigned char ** value, size_t * len);
+
+/**
  * @brief Find an attribute in a Name.
  *
  * @p name is a certificate's @p subject or @p issuer, the whole SEQUENCE.

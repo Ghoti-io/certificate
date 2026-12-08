@@ -137,6 +137,7 @@ SELFTEST_EXCLUDED = {
     "chain": "a search whose verdict is gcert_x509_path's; its tests build hierarchies",
     "policy": "a tree over a path's own certificates; its known answers are PKITS 4.8 to 4.12 and the hierarchies test_certificate_policies.cpp builds",
     "trust": "a container of caller-supplied certificates; nothing here has a known answer of its own",
+    "general_names": "a walk over a value the certificate parser has already checked; its known answers are an OpenSSL-made fixture and the encodings test_extensions.cpp builds",
 }
 
 
@@ -226,6 +227,8 @@ def main():
         "gcert_key_matches", "gcert_key_public", "gcert_key_scheme_fits", "gcert_key_sign",
         "gcert_key_scheme_fits_tls12", "gcert_key_sign_tls12",
         "gcert_x509_verify_signature_tls12",
+        "gcert_x509_aia_next", "gcert_x509_crl_dp_next",
+        "gcert_x509_tls_feature_next", "gcert_general_names_next",
     }
     clean = classify(present, rows)
     if clean:
