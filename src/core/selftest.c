@@ -108,11 +108,16 @@ GCERT_Result gcert_selftest(void) {
   /* The revocation decision: revoked refuses, good accepts, nothing refuses
    * unless the policy says otherwise. */
   {
-    GCERT_Revocation good = {GCERT_REVOCATION_GOOD, GCERT_REVOCATION_NONE, 0};
-    GCERT_Revocation bad = {GCERT_REVOCATION_REVOKED, GCERT_REVOCATION_NONE, 0};
+    GCERT_Revocation good;
+    GCERT_Revocation bad;
     GCERT_Revocation both[2];
     GCERT_RevocationPolicy soft;
 
+    memset(&good, 0, sizeof good);
+    good.status = GCERT_REVOCATION_GOOD;
+    good.reason_code = GCERT_REVOCATION_NO_REASON;
+    bad = good;
+    bad.status = GCERT_REVOCATION_REVOKED;
     gcert_revocation_policy_default(&soft);
     soft.soft_fail = 1;
     both[0] = good;

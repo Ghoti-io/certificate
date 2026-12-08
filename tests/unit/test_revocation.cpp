@@ -9,10 +9,17 @@
  * The instant each case evaluates at is read from the parsed CRL or response,
  * so the fixtures do not expire.
  *
+ * Then RFC 6960 in full, against responses built here (tests/ocsp_build.h)
+ * because OpenSSL will not write most of them on request: the signer chosen
+ * by the ResponderID, delegated responders in `certs`, their own revocation,
+ * local responders, every CertID hash, duplicate and conflicting entries, the
+ * limits, the nonce, and the reason.
+ *
  * Copyright 2026 by Corey Pennycuff
  */
 
 #include "test_helpers.h"
+#include "ocsp_build.h"
 
 #include <cstdint>
 #include <cstring>
@@ -74,9 +81,18 @@ GCERT_Revocation crl_check(const Fx & f, const GCERT_Crl & crl, const GCERT_X509
 
 GCERT_Revocation ocsp_check(const Resp & r, const GCERT_X509 & issuer,
     const GCERT_X509 * responder, const GCERT_X509 & cert, int64_t now,
-    const GCERT_RevocationPolicy * p = nullptr) {
+    const GCERT_RevocationPolicy * p = nullptr, const GCERT_Crl * responder_crl = nullptr) {
   GCERT_Revocation out;
-  EXPECT_EQ(gcert_ocsp_check(&r.ocsp, &issuer, responder, &cert, now, p, &out), GCERT_OK);
+  GCERT_OcspOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.policy = p;
+  opt.responder = responder;
+  const GCERT_Crl * crls[1] = {responder_crl};
+  if (responder_crl != nullptr) {
+    opt.responder_crls = crls;
+    opt.responder_crl_count = 1;
+  }
+  EXPECT_EQ(gcert_ocsp_check(&r.ocsp, &issuer, &cert, now, &opt, &out), GCERT_OK);
   return out;
 }
 
@@ -238,43 +254,118 @@ TEST(RevocationOcsp, SignedByTheWrongKey) {
   GCERT_Revocation r = ocsp_check(forged, f.ca, nullptr, f.good, forged.ocsp.produced_at + 60);
   EXPECT_EQ(r.status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(r.reason, GCERT_REVOCATION_BAD_SIGNATURE);
-  /* Handing it the other CA as the responder does not rescue it: that CA did
-   * not sign the responder certificate, the real one did not sign it. */
+  /* Handing it the other CA as the responder does not rescue it: the real
+   * CA did not sign that certificate, so it is not a delegate, and the
+   * ResponderID (the shared name) still picks the real CA, whose key did not
+   * sign the response. */
   r = ocsp_check(forged, f.ca, &f.other, f.good, forged.ocsp.produced_at + 60);
-  EXPECT_EQ(r.reason, GCERT_REVOCATION_RESPONDER);
+  EXPECT_EQ(r.reason, GCERT_REVOCATION_BAD_SIGNATURE);
 }
 
 TEST(RevocationOcsp, ADelegatedResponder) {
   Fx f;
   Resp delegated("rev-ocsp-delegated.der");
   int64_t now = delegated.ocsp.produced_at + 60;
-  /* Without being told about the responder the issuer's key is the only one
-   * tried, and fails closed. */
+  /* Without the responder's certificate - this response was made with
+   * -resp_no_certs - nothing the ResponderID names is at hand. */
   EXPECT_EQ(ocsp_check(delegated, f.ca, nullptr, f.good, now).reason,
-      GCERT_REVOCATION_BAD_SIGNATURE);
-  EXPECT_EQ(ocsp_check(delegated, f.ca, &f.responder, f.good, now).status,
-      GCERT_REVOCATION_GOOD);
+      GCERT_REVOCATION_RESPONDER);
+  /* With it, the responder qualifies; it has no nocheck, so without a CRL
+   * that covers it the answer is a fetch away from usable... */
+  GCERT_Revocation r = ocsp_check(delegated, f.ca, &f.responder, f.good, now);
+  EXPECT_EQ(r.reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
+  EXPECT_EQ(r.responder, f.responder_der.data());
+  EXPECT_EQ(r.responder_len, f.responder_der.size());
+  /* ...and the CA's CRL, which does not list it, makes it good. */
+  r = ocsp_check(delegated, f.ca, &f.responder, f.good, now, nullptr, &f.crl);
+  EXPECT_EQ(r.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(r.signer, GCERT_OCSP_SIGNER_DELEGATED);
+  EXPECT_EQ(r.responder, nullptr);
   /* A certificate the CA signed but not for OCSP signing is not a responder. */
   Resp plain("rev-ocsp-plain-delegate.der");
-  EXPECT_EQ(ocsp_check(plain, f.ca, &f.plain, f.good, plain.ocsp.produced_at + 60).reason,
-      GCERT_REVOCATION_RESPONDER);
-  /* An authorised responder that is no longer in force is not one. */
+  EXPECT_EQ(ocsp_check(plain, f.ca, &f.plain, f.good, plain.ocsp.produced_at + 60, nullptr,
+      &f.crl).reason, GCERT_REVOCATION_RESPONDER);
+  /* An authorised responder that is no longer in force, beyond the skew, is
+   * not one; within the skew it still is. */
+  const int64_t skew = GCERT_REVOCATION_SKEW_DEFAULT;
   GCERT_X509 old = f.responder;
-  old.not_after = now - 1;
-  EXPECT_EQ(ocsp_check(delegated, f.ca, &old, f.good, now).reason, GCERT_REVOCATION_RESPONDER);
-  GCERT_X509 future = f.responder;
-  future.not_before = now + 1;
-  EXPECT_EQ(ocsp_check(delegated, f.ca, &future, f.good, now).reason,
+  old.not_after = now - skew - 1;
+  EXPECT_EQ(ocsp_check(delegated, f.ca, &old, f.good, now, nullptr, &f.crl).reason,
       GCERT_REVOCATION_RESPONDER);
+  old.not_after = now - skew;
+  EXPECT_EQ(ocsp_check(delegated, f.ca, &old, f.good, now, nullptr, &f.crl).status,
+      GCERT_REVOCATION_GOOD);
+  GCERT_X509 future = f.responder;
+  future.not_before = now + skew + 1;
+  EXPECT_EQ(ocsp_check(delegated, f.ca, &future, f.good, now, nullptr, &f.crl).reason,
+      GCERT_REVOCATION_RESPONDER);
+  future.not_before = now + skew;
+  EXPECT_EQ(ocsp_check(delegated, f.ca, &future, f.good, now, nullptr, &f.crl).status,
+      GCERT_REVOCATION_GOOD);
   /* One that carries an extendedKeyUsage naming anything but OCSP signing. */
   GCERT_X509 wrong_eku = f.responder;
   wrong_eku.eku = GCERT_X509_EKU_SERVER_AUTH;
-  EXPECT_EQ(ocsp_check(delegated, f.ca, &wrong_eku, f.good, now).reason,
+  EXPECT_EQ(ocsp_check(delegated, f.ca, &wrong_eku, f.good, now, nullptr, &f.crl).reason,
       GCERT_REVOCATION_RESPONDER);
   /* anyExtendedKeyUsage is not OCSP signing either. */
   GCERT_X509 any = f.responder;
   any.eku = GCERT_X509_EKU_ANY;
-  EXPECT_EQ(ocsp_check(delegated, f.ca, &any, f.good, now).reason, GCERT_REVOCATION_RESPONDER);
+  EXPECT_EQ(ocsp_check(delegated, f.ca, &any, f.good, now, nullptr, &f.crl).reason,
+      GCERT_REVOCATION_RESPONDER);
+}
+
+TEST(RevocationOcsp, OpenSslResponsesForTheNewRules) {
+  /* OpenSSL's own encodings of what RFC 6960 adds: the responder carried in
+   * `certs`, a nocheck responder, a SHA-384 CertID, and its 16-octet nonce. */
+  Fx f;
+  Resp in_certs("rev-ocsp-delegated-certs.der");
+  Resp nocheck("rev-ocsp-nocheck.der");
+  Resp sha384("rev-ocsp-good-sha384.der");
+  Resp plain("rev-ocsp-good-no-nonce.der");
+  int64_t now = in_certs.ocsp.produced_at + 60;
+  GCERT_Revocation r = ocsp_check(in_certs, f.ca, nullptr, f.good, now, nullptr, &f.crl);
+  EXPECT_EQ(r.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(r.signer, GCERT_OCSP_SIGNER_DELEGATED);
+  r = ocsp_check(in_certs, f.ca, nullptr, f.good, now);
+  EXPECT_EQ(r.reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
+  ASSERT_NE(r.responder, nullptr);
+  GCERT_X509 named;
+  ASSERT_EQ(gcert_x509_parse(r.responder, r.responder_len, &named), GCERT_OK);
+  EXPECT_EQ(gcert_x509_name_equal(named.subject, named.subject_len, f.responder.subject,
+      f.responder.subject_len), GCERT_OK);
+  r = ocsp_check(nocheck, f.ca, nullptr, f.good, now);
+  EXPECT_EQ(r.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(r.signer, GCERT_OCSP_SIGNER_DELEGATED);
+  r = ocsp_check(sha384, f.ca, nullptr, f.good, now);
+  EXPECT_EQ(r.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(r.signer, GCERT_OCSP_SIGNER_ISSUER);
+
+  /* The nonce OpenSSL echoed: 16 octets, read and compared. */
+  const unsigned char * n = nullptr;
+  size_t n_len = 0;
+  ASSERT_EQ(gcert_ocsp_nonce(&sha384.ocsp, &n, &n_len), GCERT_OK);
+  EXPECT_EQ(n_len, 16u);
+  EXPECT_EQ(gcert_ocsp_nonce(&plain.ocsp, &n, &n_len), GCERT_ERR_FORMAT);
+  ASSERT_EQ(gcert_ocsp_nonce(&sha384.ocsp, &n, &n_len), GCERT_OK);
+  Bytes echoed(n, n + n_len);
+  GCERT_OcspOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.nonce = echoed.data();
+  opt.nonce_len = echoed.size();
+  ASSERT_EQ(gcert_ocsp_check(&sha384.ocsp, &f.ca, &f.good, now, &opt, &r), GCERT_OK);
+  EXPECT_EQ(r.status, GCERT_REVOCATION_GOOD);
+  echoed[0] ^= 1;
+  ASSERT_EQ(gcert_ocsp_check(&sha384.ocsp, &f.ca, &f.good, now, &opt, &r), GCERT_OK);
+  EXPECT_EQ(r.reason, GCERT_REVOCATION_NONCE);
+  /* A response with none falls back to its times, unless the policy says. */
+  ASSERT_EQ(gcert_ocsp_check(&plain.ocsp, &f.ca, &f.good, now, &opt, &r), GCERT_OK);
+  EXPECT_EQ(r.status, GCERT_REVOCATION_GOOD);
+  GCERT_RevocationPolicy p;
+  gcert_revocation_policy_default(&p);
+  p.require_nonce = 1;
+  opt.policy = &p;
+  ASSERT_EQ(gcert_ocsp_check(&plain.ocsp, &f.ca, &f.good, now, &opt, &r), GCERT_OK);
+  EXPECT_EQ(r.reason, GCERT_REVOCATION_NONCE);
 }
 
 TEST(RevocationOcsp, UnknownIsNotGood) {
@@ -349,12 +440,573 @@ TEST(RevocationOcsp, ACertificateFromAnotherIssuer) {
       GCERT_REVOCATION_WRONG_ISSUER);
 }
 
+/* --- RFC 6960 in full, on responses built here --------------------------- */
+
+namespace {
+
+using ocspb::Cert;
+using pki::kDay;
+using pki::kNow;
+
+const int64_t kSkew = GCERT_REVOCATION_SKEW_DEFAULT;
+
+/* Ed25519 keys, each its own tag. */
+struct Keys {
+  pki::Key ca = pki::key(0x21);
+  pki::Key leaf = pki::key(0x22);
+  pki::Key responder = pki::key(0x23);
+  pki::Key impostor = pki::key(0x24);
+  pki::Key local = pki::key(0x25);
+  pki::Key other_ca = pki::key(0x26);
+};
+
+/* A responder certificate issued under "ocsp-ca". */
+Bytes responder_cert(const Keys & k, bool eku, bool nocheck, const pki::Key & signer,
+    unsigned serial, int64_t not_after = kNow + 30 * kDay) {
+  pki::Spec s;
+  s.subject = "responder";
+  s.issuer = "ocsp-ca";
+  s.subject_key = k.responder;
+  s.signer = signer;
+  s.serial = serial;
+  s.not_after = not_after;
+  if (eku) {
+    s.extensions = ocspb::eku_extension({ocspb::kOidOcspSigning});
+  }
+  if (nocheck) {
+    Bytes n = ocspb::nocheck_extension();
+    s.extensions.insert(s.extensions.end(), n.begin(), n.end());
+  }
+  return pki::issue(s);
+}
+
+struct World {
+  Keys k;
+  Cert ca{pki::root("ocsp-ca", k.ca)};
+  Cert other_ca{pki::root("other-ca", k.other_ca)};
+  Cert leaf{pki::signed_by("leaf", k.leaf, "ocsp-ca", k.ca, false)};
+  /* The delegated responders: with nocheck, without it, without the EKU,
+   * and one that names the CA but was signed by another key. */
+  Cert nocheck{responder_cert(k, true, true, k.ca, 0x51)};
+  Cert checked{responder_cert(k, true, false, k.ca, 0x52)};
+  Cert no_eku{responder_cert(k, false, true, k.ca, 0x53)};
+  Cert impostor{responder_cert(k, true, true, k.impostor, 0x54)};
+  /* A locally trusted responder: self-issued, no EKU, nothing to do with
+   * the CA. */
+  Cert local{pki::root("local-responder", k.local)};
+
+  /* A response about the leaf, signed by the CA, named byName. */
+  ocspb::Response by_ca(uint32_t hash = GSEC_HMAC_SHA1) const {
+    ocspb::Response r;
+    r.responder_id = ocspb::by_subject(ca.x);
+    r.signer = k.ca;
+    r.singles.push_back(ocspb::single_for(ca.x, leaf.x, hash));
+    return r;
+  }
+  /* The same, signed by the responder key, with @p cert in `certs`. */
+  ocspb::Response by_responder(const Cert & cert) const {
+    ocspb::Response r = by_ca();
+    r.responder_id = ocspb::by_subject(cert.x);
+    r.signer = k.responder;
+    r.certs.push_back(cert.der);
+    return r;
+  }
+};
+
+struct Built {
+  Bytes der;
+  GCERT_Ocsp ocsp;
+  explicit Built(const ocspb::Response & r) : der(ocspb::build(r)) {
+    EXPECT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_OK);
+  }
+};
+
+GCERT_Revocation check(const World & w, const ocspb::Response & resp,
+    const GCERT_OcspOptions * opt = nullptr, int64_t now = kNow,
+    GCERT_Result want = GCERT_OK) {
+  Built b(resp);
+  GCERT_Revocation out;
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, now, opt, &out), want);
+  /* The view must not outlive the bytes; the caller looks only at fields
+   * that are not pointers into them, except responder, checked by value. */
+  if (out.responder != nullptr) {
+    out.responder = nullptr;
+    out.responder_len = 0;
+  }
+  return out;
+}
+
+GCERT_OcspOptions options() {
+  GCERT_OcspOptions o;
+  std::memset(&o, 0, sizeof o);
+  return o;
+}
+
+} /* namespace */
+
+TEST(Ocsp6960, IssuerSignedByNameAndByKey) {
+  World w;
+  ocspb::Response r = w.by_ca();
+  GCERT_Revocation out = check(w, r);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(out.signer, GCERT_OCSP_SIGNER_ISSUER);
+  EXPECT_EQ(out.reason_code, GCERT_REVOCATION_NO_REASON);
+  EXPECT_EQ(out.this_update, kNow - 3600);
+  EXPECT_EQ(out.next_update, kNow + kDay);
+  EXPECT_EQ(out.expires, kNow + kDay + kSkew);
+  r.responder_id = ocspb::by_key(w.ca.x);
+  out = check(w, r);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(out.signer, GCERT_OCSP_SIGNER_ISSUER);
+  /* Without nextUpdate, it expires at the age limit. */
+  r.singles[0].has_next = false;
+  out = check(w, r);
+  EXPECT_EQ(out.next_update, 0);
+  EXPECT_EQ(out.expires, kNow - 3600 + GCERT_REVOCATION_MAX_AGE_DEFAULT);
+}
+
+TEST(Ocsp6960, AResponderIdThatNamesSomeoneElse) {
+  /* Signed by the issuer's key, but the ResponderID names another party: a
+   * signer the ResponderID does not name is never tried. */
+  World w;
+  ocspb::Response r = w.by_ca();
+  r.responder_id = ocspb::by_name(pki::name("someone else"));
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_RESPONDER);
+  r.responder_id = ocspb::by_key(w.leaf.x);
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_RESPONDER);
+  /* The control: the issuer's own name. */
+  r.responder_id = ocspb::by_subject(w.ca.x);
+  EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
+}
+
+TEST(Ocsp6960, ADelegatedResponderInCerts) {
+  World w;
+  GCERT_Revocation out = check(w, w.by_responder(w.nocheck));
+  EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(out.signer, GCERT_OCSP_SIGNER_DELEGATED);
+  /* byKey finds it as well. */
+  ocspb::Response r = w.by_responder(w.nocheck);
+  r.responder_id = ocspb::by_key(w.nocheck.x);
+  EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
+  /* Without `certs`, and not handed in, there is no one to check it with. */
+  r.certs.clear();
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_RESPONDER);
+  /* Handed in, it is found without `certs`. */
+  GCERT_OcspOptions opt = options();
+  opt.responder = &w.nocheck.x;
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
+}
+
+TEST(Ocsp6960, ResponderQualifications) {
+  World w;
+  /* No id-kp-OCSPSigning. */
+  EXPECT_EQ(check(w, w.by_responder(w.no_eku)).reason, GCERT_REVOCATION_RESPONDER);
+  /* The CA's name, another key. */
+  EXPECT_EQ(check(w, w.by_responder(w.impostor)).reason, GCERT_REVOCATION_RESPONDER);
+  /* Expired by less than the skew, and by more. */
+  Cert recent{responder_cert(w.k, true, true, w.k.ca, 0x55, kNow - kSkew + 10)};
+  Cert expired{responder_cert(w.k, true, true, w.k.ca, 0x56, kNow - kSkew - 10)};
+  EXPECT_EQ(check(w, w.by_responder(recent)).status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(check(w, w.by_responder(expired)).reason, GCERT_REVOCATION_RESPONDER);
+  /* Qualified, and the response signed by another key: a signature failure,
+   * not a responder one. */
+  ocspb::Response r = w.by_responder(w.nocheck);
+  r.signer = w.k.impostor;
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_BAD_SIGNATURE);
+  /* A non-responder first in `certs` does not stop the real one after it. */
+  r = w.by_responder(w.nocheck);
+  r.certs.insert(r.certs.begin(), w.no_eku.der);
+  EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
+}
+
+TEST(Ocsp6960, TheResponderOwnRevocation) {
+  World w;
+  Bytes ca_name(w.ca.x.subject, w.ca.x.subject + w.ca.x.subject_len);
+  Bytes serial(w.checked.x.serial, w.checked.x.serial + w.checked.x.serial_len);
+  Bytes listing = ocspb::crl(ca_name, w.k.ca, {serial});
+  Bytes clean = ocspb::crl(ca_name, w.k.ca, {Bytes{0x7f}});
+  Bytes foreign = ocspb::crl(ca_name, w.k.impostor, {});
+  GCERT_Crl listing_crl, clean_crl, foreign_crl;
+  ASSERT_EQ(gcert_crl_parse(listing.data(), listing.size(), &listing_crl), GCERT_OK);
+  ASSERT_EQ(gcert_crl_parse(clean.data(), clean.size(), &clean_crl), GCERT_OK);
+  ASSERT_EQ(gcert_crl_parse(foreign.data(), foreign.size(), &foreign_crl), GCERT_OK);
+
+  /* No nocheck and no CRL: a fetch away from usable, and which certificate. */
+  ocspb::Response r = w.by_responder(w.checked);
+  Built b(r);
+  GCERT_Revocation out;
+  ASSERT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, nullptr, &out), GCERT_OK);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
+  EXPECT_EQ(out.reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
+  ASSERT_NE(out.responder, nullptr);
+  EXPECT_EQ(Bytes(out.responder, out.responder + out.responder_len), w.checked.der);
+  EXPECT_EQ(out.this_update, kNow - 3600);
+
+  const GCERT_Crl * one[1];
+  GCERT_OcspOptions opt = options();
+  opt.responder_crls = one;
+  opt.responder_crl_count = 1;
+  one[0] = &clean_crl;
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
+  one[0] = &listing_crl;
+  EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_RESPONDER);
+  /* A CRL that cannot be used for it decides nothing. */
+  one[0] = &foreign_crl;
+  EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
+  /* Revoked on any usable list wins over good on another. */
+  const GCERT_Crl * two[2] = {&clean_crl, &listing_crl};
+  opt.responder_crls = two;
+  opt.responder_crl_count = 2;
+  EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_RESPONDER);
+  /* A response that is unusable for its own reasons says so, not "fetch". */
+  opt = options();
+  r.singles[0].next_update = kNow - kSkew - 1;
+  r.singles[0].this_update = kNow - kDay;
+  EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_STALE);
+  /* nocheck needs none of it. */
+  EXPECT_EQ(check(w, w.by_responder(w.nocheck)).status, GCERT_REVOCATION_GOOD);
+}
+
+TEST(Ocsp6960, LocalResponders) {
+  World w;
+  ocspb::Response r = w.by_ca();
+  r.responder_id = ocspb::by_subject(w.local.x);
+  r.signer = w.k.local;
+  GCERT_OcspLocalResponder lr = {&w.local.x, &w.ca.x};
+  GCERT_OcspOptions opt = options();
+  opt.local_responders = &lr;
+  opt.local_count = 1;
+  GCERT_Revocation out = check(w, r, &opt);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(out.signer, GCERT_OCSP_SIGNER_LOCAL);
+  /* For every CA. */
+  lr.for_ca = nullptr;
+  EXPECT_EQ(check(w, r, &opt).signer, GCERT_OCSP_SIGNER_LOCAL);
+  /* For another CA only. */
+  lr.for_ca = &w.other_ca.x;
+  EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_RESPONDER);
+  /* Not configured at all. */
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_RESPONDER);
+  /* byKey matches a local responder too. */
+  lr.for_ca = &w.ca.x;
+  r.responder_id = ocspb::by_key(w.local.x);
+  EXPECT_EQ(check(w, r, &opt).signer, GCERT_OCSP_SIGNER_LOCAL);
+}
+
+TEST(Ocsp6960, EveryCertIdHash) {
+  World w;
+  for (uint32_t hash : {GSEC_HMAC_SHA1, GSEC_HMAC_SHA256, GSEC_HMAC_SHA384,
+           GSEC_HMAC_SHA512}) {
+    EXPECT_EQ(check(w, w.by_ca(hash)).status, GCERT_REVOCATION_GOOD) << hash;
+  }
+  /* Revoked under SHA-384 is revoked, not unknown. */
+  ocspb::Response r = w.by_ca(GSEC_HMAC_SHA384);
+  r.singles[0].status = GCERT_OCSP_REVOKED;
+  EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_REVOKED);
+}
+
+TEST(Ocsp6960, DuplicateEntries) {
+  World w;
+  ocspb::Response r = w.by_ca();
+  ocspb::Single second = r.singles[0];
+  second.next_update = kNow + 3600;
+  r.singles.push_back(second);
+  /* Agreeing: one answer, the earliest nextUpdate. */
+  GCERT_Revocation out = check(w, r);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(out.next_update, kNow + 3600);
+  /* Good then revoked, and revoked then good. */
+  r.singles[1].status = GCERT_OCSP_REVOKED;
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_CONFLICT);
+  std::swap(r.singles[0], r.singles[1]);
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_CONFLICT);
+  /* Revoked twice with different reasons, or different times. */
+  r.singles[0].status = GCERT_OCSP_REVOKED;
+  r.singles[1].status = GCERT_OCSP_REVOKED;
+  r.singles[0].reason = 1;
+  r.singles[1].reason = 4;
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_CONFLICT);
+  r.singles[1].reason = 1;
+  out = check(w, r);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(out.reason_code, 1);
+  r.singles[1].revoked_at -= 1;
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_CONFLICT);
+  /* Across hashes: good under SHA-1, revoked under SHA-512. */
+  r = w.by_ca();
+  ocspb::Single other = ocspb::single_for(w.ca.x, w.leaf.x, GSEC_HMAC_SHA512);
+  other.status = GCERT_OCSP_REVOKED;
+  r.singles.push_back(other);
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_CONFLICT);
+  /* An entry for another certificate is not a duplicate. */
+  r = w.by_ca();
+  other = r.singles[0];
+  other.serial = Bytes{0x7e};
+  other.status = GCERT_OCSP_REVOKED;
+  r.singles.push_back(other);
+  EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
+}
+
+TEST(Ocsp6960, TheLimits) {
+  World w;
+  ocspb::Response r = w.by_ca();
+  ocspb::Single filler = r.singles[0];
+  filler.serial = Bytes{0x7e};
+  while (r.singles.size() < GCERT_OCSP_SINGLES_DEFAULT) {
+    r.singles.push_back(filler);
+  }
+  EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
+  r.singles.push_back(filler);
+  GCERT_Revocation out = check(w, r, nullptr, kNow, GCERT_ERR_LIMIT);
+  EXPECT_EQ(out.reason, GCERT_REVOCATION_MALFORMED);
+  /* The caller's limit, either way. */
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  lim.max_ocsp_singles = 300;
+  GCERT_OcspOptions opt = options();
+  opt.limits = &lim;
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
+  lim.max_ocsp_singles = 2;
+  r = w.by_ca();
+  r.singles.push_back(filler);
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
+  r.singles.push_back(filler);
+  EXPECT_EQ(check(w, r, &opt, kNow, GCERT_ERR_LIMIT).reason, GCERT_REVOCATION_MALFORMED);
+
+  /* certs: four are read, five are refused, here and by the walk. */
+  r = w.by_responder(w.nocheck);
+  while (r.certs.size() < GCERT_OCSP_CERTS_DEFAULT) {
+    r.certs.insert(r.certs.begin(), w.no_eku.der);
+  }
+  EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
+  r.certs.insert(r.certs.begin(), w.no_eku.der);
+  EXPECT_EQ(check(w, r, nullptr, kNow, GCERT_ERR_LIMIT).reason, GCERT_REVOCATION_MALFORMED);
+  Built b(r);
+  size_t cursor = 0;
+  const unsigned char * der = nullptr;
+  size_t len = 0;
+  EXPECT_EQ(gcert_ocsp_cert_next(&b.ocsp, &cursor, &der, &len), GCERT_ERR_LIMIT);
+  EXPECT_EQ(der, nullptr);
+  lim.max_ocsp_certs = 5;
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
+}
+
+TEST(Ocsp6960, TheNonce) {
+  World w;
+  Bytes sent(32, 0xa5);
+  ocspb::Response r = w.by_ca();
+  r.extensions.push_back(ocspb::nonce_extension(sent));
+  GCERT_OcspOptions opt = options();
+  opt.nonce = sent.data();
+  opt.nonce_len = sent.size();
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
+  Bytes other = sent;
+  other[31] ^= 1;
+  opt.nonce = other.data();
+  EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_NONCE);
+  /* A prefix is not the nonce. */
+  opt.nonce = sent.data();
+  opt.nonce_len = 31;
+  EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_NONCE);
+  opt.nonce_len = 32;
+  /* Without a nonce of the caller's, the response's is not compared. */
+  EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
+  /* No nonce in the response: by its times, unless the policy requires one. */
+  r.extensions.clear();
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
+  GCERT_RevocationPolicy p;
+  gcert_revocation_policy_default(&p);
+  p.require_nonce = 1;
+  opt.policy = &p;
+  EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_NONCE);
+  /* require_nonce asks nothing of a response checked without a nonce: a
+   * staple could not have echoed one. */
+  GCERT_OcspOptions staple = options();
+  staple.policy = &p;
+  EXPECT_EQ(check(w, r, &staple).status, GCERT_REVOCATION_GOOD);
+  /* Malformed: empty, 33 octets, and not an OCTET STRING. */
+  for (const Bytes & value : {ocspb::nonce_extension(Bytes()),
+           ocspb::nonce_extension(Bytes(33, 1)),
+           pki::extension(ocspb::kOidNonce, false, Bytes(16, 0x42))}) {
+    r = w.by_ca();
+    r.extensions.push_back(value);
+    EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_MALFORMED);
+    Built b(r);
+    const unsigned char * n = nullptr;
+    size_t n_len = 0;
+    EXPECT_EQ(gcert_ocsp_nonce(&b.ocsp, &n, &n_len), GCERT_ERR_CORRUPT);
+  }
+  /* 1 and 32 octets are the bounds that are allowed. */
+  for (size_t n : {size_t(1), size_t(32)}) {
+    r = w.by_ca();
+    r.extensions.push_back(ocspb::nonce_extension(Bytes(n, 7)));
+    EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD) << n;
+  }
+  /* Two nonce extensions are a malformed response. */
+  r = w.by_ca();
+  r.extensions.push_back(ocspb::nonce_extension(sent));
+  r.extensions.push_back(ocspb::nonce_extension(sent));
+  Bytes twice = ocspb::build(r);
+  GCERT_Ocsp ocsp;
+  EXPECT_EQ(gcert_ocsp_parse(twice.data(), twice.size(), &ocsp), GCERT_ERR_CORRUPT);
+}
+
+TEST(Ocsp6960, RequireNextUpdate) {
+  World w;
+  ocspb::Response r = w.by_ca();
+  r.singles[0].has_next = false;
+  GCERT_RevocationPolicy p;
+  gcert_revocation_policy_default(&p);
+  GCERT_OcspOptions opt = options();
+  opt.policy = &p;
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
+  p.require_next_update = 1;
+  EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_STALE);
+  r.singles[0].has_next = true;
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
+}
+
+TEST(Ocsp6960, TheReason) {
+  World w;
+  ocspb::Response r = w.by_ca();
+  r.singles[0].status = GCERT_OCSP_REVOKED;
+  r.singles[0].reason = 1;  /* keyCompromise */
+  GCERT_Revocation out = check(w, r);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(out.reason_code, 1);
+  EXPECT_EQ(out.revoked_at, kNow - kDay);
+  r.singles[0].reason = -1;
+  EXPECT_EQ(check(w, r).reason_code, GCERT_REVOCATION_NO_REASON);
+  for (int code : {0, 6, 8, 10}) {
+    r.singles[0].reason = code;
+    EXPECT_EQ(check(w, r).reason_code, code);
+  }
+  /* 7 is unused in RFC 5280, 11 is past the end, and a two-octet or
+   * non-ENUMERATED encoding is not DER of a CRLReason. */
+  for (const Bytes & raw : {Bytes{0x0a, 0x01, 0x07}, Bytes{0x0a, 0x01, 0x0b},
+           Bytes{0x0a, 0x02, 0x00, 0x01}, Bytes{0x02, 0x01, 0x01},
+           Bytes{0x0a, 0x01, 0x01, 0x05, 0x00}}) {
+    r.singles[0].reason_raw = raw;
+    EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_MALFORMED);
+  }
+}
+
+TEST(Ocsp6960, CriticalSingleExtensionOnlyOnTheAnswer) {
+  World w;
+  Bytes unknown = pki::extension(Bytes{0x2a, 0x03, 0x04}, true, Bytes{0x05, 0x00});
+  ocspb::Response r = w.by_ca();
+  ocspb::Single other = r.singles[0];
+  other.serial = Bytes{0x7e};
+  other.extensions.push_back(unknown);
+  r.singles.push_back(other);
+  EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
+  r.singles[0].extensions.push_back(unknown);
+  EXPECT_EQ(check(w, r).reason, GCERT_REVOCATION_MALFORMED);
+}
+
+TEST(Ocsp6960, Arguments) {
+  World w;
+  Built b(w.by_ca());
+  GCERT_Revocation out;
+  GCERT_OcspOptions opt = options();
+  opt.local_count = 1;
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, &out),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
+  opt = options();
+  opt.responder_crl_count = 1;
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, &out),
+      GCERT_ERR_INVALID);
+  opt = options();
+  unsigned char n[33] = {0};
+  opt.nonce = n;
+  opt.nonce_len = 33;
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, &out),
+      GCERT_ERR_INVALID);
+  opt.nonce_len = 0;
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, &out),
+      GCERT_ERR_INVALID);
+  opt = options();
+  opt.nonce_len = 4;
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, &out),
+      GCERT_ERR_INVALID);
+  GCERT_OcspLocalResponder empty = {nullptr, nullptr};
+  opt = options();
+  opt.local_responders = &empty;
+  opt.local_count = 1;
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, &out),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_check(nullptr, &w.ca.x, &w.leaf.x, kNow, nullptr, &out),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, nullptr, &w.leaf.x, kNow, nullptr, &out),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, nullptr, kNow, nullptr, &out),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, nullptr, nullptr),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, nullptr, &out), GCERT_OK);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
+}
+
+TEST(Ocsp6960, ARequestBuiltHereIsAnswered) {
+  /* The round trip without a responder: the CertID this library asks with
+   * is the one it finds, under every hash, so a responder that echoes it
+   * answers in a form the check reads. */
+  World w;
+  for (uint32_t hash : {0u, GSEC_HMAC_SHA1, GSEC_HMAC_SHA256, GSEC_HMAC_SHA384,
+           GSEC_HMAC_SHA512}) {
+    unsigned char req[GCERT_OCSP_REQUEST_MAX];
+    size_t len = 0;
+    ASSERT_EQ(gcert_ocsp_request_build(&w.leaf.x, &w.ca.x, hash, nullptr, 0, req,
+        sizeof req, &len), GCERT_OK);
+    /* OCSPRequest > TBSRequest > requestList > Request > CertID */
+    GCERT_Der d;
+    const unsigned char * p = req;
+    size_t left = len;
+    for (int depth = 0; depth < 5; depth++) {
+      ASSERT_EQ(gcert_der_tlv(p, left, &d), GCERT_OK);
+      p = d.value;
+      left = d.value_len;
+    }
+    ocspb::Single s;
+    const unsigned char * q = d.value;
+    size_t qleft = d.value_len;
+    GCERT_Der alg, name, key, serial;
+    ASSERT_EQ(gcert_der_tlv(q, qleft, &alg), GCERT_OK);
+    q += alg.total_len;
+    qleft -= alg.total_len;
+    ASSERT_EQ(gcert_der_tlv(q, qleft, &name), GCERT_OK);
+    q += name.total_len;
+    qleft -= name.total_len;
+    ASSERT_EQ(gcert_der_tlv(q, qleft, &key), GCERT_OK);
+    q += key.total_len;
+    qleft -= key.total_len;
+    ASSERT_EQ(gcert_der_tlv(q, qleft, &serial), GCERT_OK);
+    s.hash = hash == 0 ? GSEC_HMAC_SHA1 : hash;
+    s.name_hash = Bytes(name.value, name.value + name.value_len);
+    s.key_hash = Bytes(key.value, key.value + key.value_len);
+    s.serial = Bytes(serial.value, serial.value + serial.value_len);
+    ocspb::Response r = w.by_ca();
+    r.singles[0] = s;
+    EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD) << hash;
+  }
+}
+
 /* --- The decision ---------------------------------------------------------- */
 
+GCERT_Revocation evidence(GCERT_RevocationStatus status, GCERT_RevocationReason reason) {
+  GCERT_Revocation r;
+  std::memset(&r, 0, sizeof r);
+  r.status = status;
+  r.reason = reason;
+  r.reason_code = GCERT_REVOCATION_NO_REASON;
+  return r;
+}
+
 TEST(RevocationVerdict, TheDecisionIsMadeInOnePlace) {
-  GCERT_Revocation good = {GCERT_REVOCATION_GOOD, GCERT_REVOCATION_NONE, 0};
-  GCERT_Revocation revoked = {GCERT_REVOCATION_REVOKED, GCERT_REVOCATION_NONE, 0};
-  GCERT_Revocation stale = {GCERT_REVOCATION_UNUSABLE, GCERT_REVOCATION_STALE, 0};
+  GCERT_Revocation good = evidence(GCERT_REVOCATION_GOOD, GCERT_REVOCATION_NONE);
+  GCERT_Revocation revoked = evidence(GCERT_REVOCATION_REVOKED, GCERT_REVOCATION_NONE);
+  GCERT_Revocation stale = evidence(GCERT_REVOCATION_UNUSABLE, GCERT_REVOCATION_STALE);
   GCERT_RevocationPolicy hard;
   GCERT_RevocationPolicy soft;
   gcert_revocation_policy_default(&hard);

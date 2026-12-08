@@ -21,7 +21,8 @@
 /**
  * @file
  *
- * BasicOCSPResponse. The single responses stay in the caller's buffer.
+ * BasicOCSPResponse. The single responses, the ResponderID, the certificates
+ * and the nonce stay in the caller's buffer.
  */
 
 #include <ghoti.io/certificate/macros.h>
@@ -30,6 +31,8 @@
 #include <ghoti.io/certificate/ocsp.h>
 
 #include "../der/der_int.h"
+#include "../names/dn_int.h"
+#include "ocsp_int.h"
 #include "signed.h"
 
 #include <string.h>
@@ -55,7 +58,11 @@ static int known_ext(const GCERT_Der * oid) {
   return gcert_der_oid_is(oid, OID_NONCE, sizeof OID_NONCE);
 }
 
-static GCERT_Result skip_extensions(const unsigned char * p, size_t n) {
+/* Extensions, the SEQUENCE: each one well formed, and none critical that is
+ * not understood. When @p nonce is not NULL, the nonce extension's extnValue
+ * contents are reported there, and a second nonce extension is corrupt. */
+static GCERT_Result walk_extensions(const unsigned char * p, size_t n,
+    const unsigned char ** nonce, size_t * nonce_len) {
   GCERT_Der seq;
   GCERT_Result result;
   const unsigned char * cursor;
@@ -105,8 +112,19 @@ static GCERT_Result skip_extensions(const unsigned char * p, size_t n) {
     if (critical && !known_ext(&oid)) {
       return GCERT_ERR_UNSUPPORTED;
     }
+    if (nonce != NULL && gcert_der_oid_is(&oid, OID_NONCE, sizeof OID_NONCE)) {
+      if (*nonce != NULL) {
+        return GCERT_ERR_CORRUPT;  /* RFC 5280 4.2's rule: one of each */
+      }
+      *nonce = field.value;
+      *nonce_len = field.value_len;
+    }
   }
   return GCERT_OK;
+}
+
+GCERT_Result gcert_ocsp_extensions_check(const unsigned char * p, size_t n) {
+  return walk_extensions(p, n, NULL, NULL);
 }
 
 static int hash_of(const GCERT_Der * alg, uint32_t * hash, size_t * dig) {
@@ -145,6 +163,41 @@ static int hash_of(const GCERT_Der * alg, uint32_t * hash, size_t * dig) {
     return 0;
   }
   return 1;
+}
+
+/* ResponderID ::= CHOICE { byName [1] Name, byKey [2] KeyHash }, explicitly
+ * tagged (RFC 6960's module is EXPLICIT TAGS). KeyHash is the SHA-1 of the
+ * key bits, so 20 octets. */
+static GCERT_Result responder_id(const GCERT_Der * field, GCERT_Ocsp * out) {
+  GCERT_Der inner;
+  GCERT_Result result;
+  size_t rdns = 0;
+
+  if (field->tag_class != GCERT_DER_CONTEXT || field->constructed != 1 ||
+      (field->number != 1 && field->number != 2)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  result = gcert_der_tlv(field->value, field->value_len, &inner);
+  if (result != GCERT_OK || inner.total_len != field->value_len) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (field->number == 1) {
+    if (!gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 1, 16) ||
+        gcert_dn_check(field->value, field->value_len, &rdns) != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
+    out->responder_id_kind = GCERT_OCSP_BY_NAME;
+    out->responder_id = field->value;
+    out->responder_id_len = field->value_len;
+    return GCERT_OK;
+  }
+  if (!gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 0, 4) || inner.value_len != 20) {
+    return GCERT_ERR_CORRUPT;
+  }
+  out->responder_id_kind = GCERT_OCSP_BY_KEY;
+  out->responder_id = inner.value;
+  out->responder_id_len = inner.value_len;
+  return GCERT_OK;
 }
 
 GCERT_Result gcert_ocsp_parse(const void * der, size_t len, GCERT_Ocsp * out) {
@@ -234,6 +287,9 @@ GCERT_Result gcert_ocsp_parse(const void * der, size_t len, GCERT_Ocsp * out) {
     return result;
   }
   if (left != 0) {
+    /* certs [0] EXPLICIT SEQUENCE OF Certificate. Kept, not parsed: a
+     * delegated responder's certificate is here (RFC 5019 2.2.2), and
+     * gcert_ocsp_check is what reads it. */
     GCERT_Der certs;
     GCERT_Der one;
     result = gcert_der_next(&p, &left, &certs);
@@ -246,6 +302,8 @@ GCERT_Result gcert_ocsp_parse(const void * der, size_t len, GCERT_Ocsp * out) {
         !gcert_der_is(&one, GCERT_DER_UNIVERSAL, 1, 16)) {
       return GCERT_ERR_CORRUPT;
     }
+    out->certs = one.value;
+    out->certs_len = one.value_len;
   }
   result = x509_sig_alg(&alg, &out->sig_key, &out->sig_hash);
   if (result != GCERT_OK) {
@@ -282,9 +340,9 @@ GCERT_Result gcert_ocsp_parse(const void * der, size_t len, GCERT_Ocsp * out) {
       return result;
     }
   }
-  if (!(field.tag_class == GCERT_DER_CONTEXT && field.constructed == 1 &&
-      (field.number == 1 || field.number == 2))) {
-    return GCERT_ERR_CORRUPT;
+  result = responder_id(&field, out);
+  if (result != GCERT_OK) {
+    return result;
   }
   result = gcert_der_next(&p, &left, &field);
   if (result != GCERT_OK) {
@@ -306,7 +364,8 @@ GCERT_Result gcert_ocsp_parse(const void * der, size_t len, GCERT_Ocsp * out) {
         field.constructed != 1 || field.number != 1) {
       return GCERT_ERR_CORRUPT;
     }
-    result = skip_extensions(field.value, field.value_len);
+    result = walk_extensions(field.value, field.value_len, &out->nonce_value,
+        &out->nonce_value_len);
     if (result != GCERT_OK) {
       return result;
     }
@@ -314,7 +373,7 @@ GCERT_Result gcert_ocsp_parse(const void * der, size_t len, GCERT_Ocsp * out) {
   return GCERT_OK;
 }
 
-static int same_uint(const unsigned char * a, size_t a_len, const unsigned char * b,
+int gcert_ocsp_same_uint(const unsigned char * a, size_t a_len, const unsigned char * b,
     size_t b_len) {
   while (a_len > 0 && a[0] == 0) {
     a++;
@@ -335,6 +394,174 @@ GCERT_Result gcert_ocsp_signed_by(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
       ocsp->tbs, ocsp->tbs_len, issuer);
 }
 
+/* RevokedInfo ::= SEQUENCE { revocationTime GeneralizedTime,
+ *   revocationReason [0] EXPLICIT CRLReason OPTIONAL }, under its [1]
+ * IMPLICIT tag. CRLReason is an ENUMERATED, 0 to 10 with 7 unused (RFC 5280
+ * 5.3.1); its DER is one content octet for every one of them. */
+static GCERT_Result revoked_info(const GCERT_Der * st, GCERT_Ocsp_Single * out) {
+  GCERT_Der when;
+  GCERT_Der tagged;
+  GCERT_Der reason;
+  GCERT_Result result;
+  const unsigned char * rp = st->value;
+  size_t rleft = st->value_len;
+
+  result = gcert_der_next(&rp, &rleft, &when);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  result = gcert_der_time(&when, &out->revoked_at);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (rleft == 0) {
+    return GCERT_OK;
+  }
+  result = gcert_der_next(&rp, &rleft, &tagged);
+  if (result != GCERT_OK || rleft != 0 || tagged.tag_class != GCERT_DER_CONTEXT ||
+      tagged.constructed != 1 || tagged.number != 0) {
+    return GCERT_ERR_CORRUPT;
+  }
+  result = gcert_der_tlv(tagged.value, tagged.value_len, &reason);
+  if (result != GCERT_OK || reason.total_len != tagged.value_len ||
+      !gcert_der_is(&reason, GCERT_DER_UNIVERSAL, 0, 10) || reason.value_len != 1 ||
+      reason.value[0] > 10 || reason.value[0] == 7) {
+    return GCERT_ERR_CORRUPT;
+  }
+  out->reason_code = reason.value[0];
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_ocsp_entry_next(const unsigned char ** p, size_t * left,
+    GCERT_OcspEntry * out) {
+  GCERT_Der one;
+  GCERT_Der cert_id;
+  GCERT_Der alg;
+  GCERT_Der name;
+  GCERT_Der key;
+  GCERT_Der num;
+  GCERT_Der st;
+  const unsigned char * ep;
+  size_t eleft;
+  size_t dig = 0;
+  GCERT_Result result;
+
+  memset(out, 0, sizeof *out);
+  out->single.status = GCERT_OCSP_UNKNOWN;
+  out->single.reason_code = -1;
+  result = gcert_der_next(p, left, &one);
+  if (result != GCERT_OK || !gcert_der_is(&one, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  ep = one.value;
+  eleft = one.value_len;
+  result = gcert_der_next(&ep, &eleft, &cert_id);
+  if (result != GCERT_OK || !gcert_der_is(&cert_id, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  {
+    const unsigned char * cp = cert_id.value;
+    size_t cleft = cert_id.value_len;
+    result = gcert_der_next(&cp, &cleft, &alg);
+    if (result != GCERT_OK) {
+      return result;
+    }
+    result = gcert_der_next(&cp, &cleft, &name);
+    if (result != GCERT_OK || !gcert_der_is(&name, GCERT_DER_UNIVERSAL, 0, 4)) {
+      return GCERT_ERR_CORRUPT;
+    }
+    result = gcert_der_next(&cp, &cleft, &key);
+    if (result != GCERT_OK || cleft == 0 ||
+        !gcert_der_is(&key, GCERT_DER_UNIVERSAL, 0, 4)) {
+      return GCERT_ERR_CORRUPT;
+    }
+    result = gcert_der_next(&cp, &cleft, &num);
+    if (result != GCERT_OK || cleft != 0 || !gcert_der_is(&num, GCERT_DER_UNIVERSAL, 0, 2)) {
+      return GCERT_ERR_CORRUPT;
+    }
+  }
+  /* A hash this library does not know, or a serial that is not a positive
+   * DER INTEGER, cannot be the CertID of any certificate it parsed: the
+   * entry is read for its shape and can match nothing. */
+  if (hash_of(&alg, &out->hash, &dig)) {
+    out->name_hash = name.value;
+    out->name_hash_len = name.value_len;
+    out->key_hash = key.value;
+    out->key_hash_len = key.value_len;
+    if (gcert_der_unsigned(&num, &out->serial, &out->serial_len) != GCERT_OK) {
+      out->hash = 0;
+      out->serial = NULL;
+      out->serial_len = 0;
+    }
+  } else {
+    out->hash = 0;
+  }
+  result = gcert_der_next(&ep, &eleft, &st);
+  if (result != GCERT_OK || st.tag_class != GCERT_DER_CONTEXT) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (st.number == 0 && st.constructed == 0 && st.value_len == 0) {
+    out->single.status = GCERT_OCSP_GOOD;
+  } else if (st.number == 2 && st.constructed == 0 && st.value_len == 0) {
+    out->single.status = GCERT_OCSP_UNKNOWN;
+  } else if (st.number == 1 && st.constructed == 1) {
+    out->single.status = GCERT_OCSP_REVOKED;
+    result = revoked_info(&st, &out->single);
+    if (result != GCERT_OK) {
+      return result;
+    }
+  } else {
+    return GCERT_ERR_CORRUPT;
+  }
+  /* thisUpdate, then nextUpdate if it is there, then singleExtensions if
+   * they are; nothing else. Without the times a caller has no way to tell
+   * a fresh response from one replayed out of a capture. */
+  result = gcert_der_next(&ep, &eleft, &st);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  result = gcert_der_time(&st, &out->single.this_update);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (eleft == 0) {
+    return GCERT_OK;
+  }
+  result = gcert_der_next(&ep, &eleft, &st);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (st.tag_class == GCERT_DER_CONTEXT && st.constructed == 1 && st.number == 0) {
+    GCERT_Der when;
+    result = gcert_der_tlv(st.value, st.value_len, &when);
+    if (result != GCERT_OK || when.total_len != st.value_len) {
+      return GCERT_ERR_CORRUPT;
+    }
+    result = gcert_der_time(&when, &out->single.next_update);
+    if (result != GCERT_OK) {
+      return result;
+    }
+    out->single.have_next_update = 1;
+    if (out->single.next_update < out->single.this_update) {
+      return GCERT_ERR_CORRUPT;
+    }
+    if (eleft == 0) {
+      return GCERT_OK;
+    }
+    result = gcert_der_next(&ep, &eleft, &st);
+    if (result != GCERT_OK) {
+      return result;
+    }
+  }
+  if (eleft != 0 || st.tag_class != GCERT_DER_CONTEXT || st.constructed != 1 ||
+      st.number != 1) {
+    return GCERT_ERR_CORRUPT;
+  }
+  out->extensions = st.value;
+  out->extensions_len = st.value_len;
+  return GCERT_OK;
+}
+
 GCERT_Result gcert_ocsp_status(const GCERT_Ocsp * ocsp, uint32_t hash,
     const void * name_hash, size_t name_hash_len, const void * key_hash,
     size_t key_hash_len, const void * serial, size_t serial_len,
@@ -347,11 +574,9 @@ GCERT_Result gcert_ocsp_status(const GCERT_Ocsp * ocsp, uint32_t hash,
       (key_hash == NULL && key_hash_len != 0) || (serial == NULL && serial_len != 0)) {
     return GCERT_ERR_INVALID;
   }
+  memset(out, 0, sizeof *out);
   out->status = GCERT_OCSP_UNKNOWN;
-  out->this_update = 0;
-  out->next_update = 0;
-  out->have_next_update = 0;
-  out->revoked_at = 0;
+  out->reason_code = -1;
   if (hash == GSEC_HMAC_SHA1) {
     expect = 20;
   } else if (hash == GSEC_HMAC_SHA256) {
@@ -369,148 +594,130 @@ GCERT_Result gcert_ocsp_status(const GCERT_Ocsp * ocsp, uint32_t hash,
   p = ocsp->responses;
   left = ocsp->responses_len;
   while (left != 0) {
-    GCERT_Der one;
-    GCERT_Der cert_id;
-    GCERT_Der alg;
-    GCERT_Der name;
-    GCERT_Der key;
-    GCERT_Der num;
-    GCERT_Der st;
-    const unsigned char * ep;
-    size_t eleft;
-    const unsigned char * be;
-    size_t be_len;
-    uint32_t got_hash;
-    size_t dig;
-    GCERT_Result result = gcert_der_next(&p, &left, &one);
-    if (result != GCERT_OK || !gcert_der_is(&one, GCERT_DER_UNIVERSAL, 1, 16)) {
-      return GCERT_ERR_CORRUPT;
+    GCERT_OcspEntry e;
+    GCERT_Result result = gcert_ocsp_entry_next(&p, &left, &e);
+    if (result != GCERT_OK) {
+      return result;
     }
-    ep = one.value;
-    eleft = one.value_len;
-    result = gcert_der_next(&ep, &eleft, &cert_id);
-    if (result != GCERT_OK || !gcert_der_is(&cert_id, GCERT_DER_UNIVERSAL, 1, 16)) {
-      return GCERT_ERR_CORRUPT;
-    }
-    {
-      const unsigned char * cp = cert_id.value;
-      size_t cleft = cert_id.value_len;
-      result = gcert_der_next(&cp, &cleft, &alg);
-      if (result != GCERT_OK) {
-        return result;
-      }
-      result = gcert_der_next(&cp, &cleft, &name);
-      if (result != GCERT_OK || !gcert_der_is(&name, GCERT_DER_UNIVERSAL, 0, 4)) {
-        return GCERT_ERR_CORRUPT;
-      }
-      result = gcert_der_next(&cp, &cleft, &key);
-      if (result != GCERT_OK || cleft == 0 ||
-          !gcert_der_is(&key, GCERT_DER_UNIVERSAL, 0, 4)) {
-        return GCERT_ERR_CORRUPT;
-      }
-      result = gcert_der_next(&cp, &cleft, &num);
-      if (result != GCERT_OK || cleft != 0) {
-        return GCERT_ERR_CORRUPT;
-      }
-    }
-    if (!hash_of(&alg, &got_hash, &dig) || got_hash != hash) {
+    if (e.hash != hash ||
+        !gcert_der_eq(e.name_hash, e.name_hash_len, (const unsigned char *)name_hash,
+            name_hash_len) ||
+        !gcert_der_eq(e.key_hash, e.key_hash_len, (const unsigned char *)key_hash,
+            key_hash_len) ||
+        !gcert_ocsp_same_uint(e.serial, e.serial_len, (const unsigned char *)serial,
+            serial_len)) {
       continue;
     }
-    result = gcert_der_unsigned(&num, &be, &be_len);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    if (name.value_len != name_hash_len || key.value_len != key_hash_len ||
-        !gcert_der_eq(name.value, name.value_len, name_hash, name_hash_len) ||
-        !gcert_der_eq(key.value, key.value_len, key_hash, key_hash_len) ||
-        !same_uint(be, be_len, serial, serial_len)) {
-      continue;
-    }
-    result = gcert_der_next(&ep, &eleft, &st);
-    if (result != GCERT_OK || st.tag_class != GCERT_DER_CONTEXT) {
-      return GCERT_ERR_CORRUPT;
-    }
-    if (st.number == 0 && st.value_len == 0) {
-      out->status = GCERT_OCSP_GOOD;
-    } else if (st.number == 2 && st.value_len == 0) {
-      out->status = GCERT_OCSP_UNKNOWN;
-    } else if (st.number == 1 && st.constructed == 1) {
-      GCERT_Der when;
-      const unsigned char * rp = st.value;
-      size_t rleft = st.value_len;
-      out->status = GCERT_OCSP_REVOKED;
-      result = gcert_der_next(&rp, &rleft, &when);
+    /* singleExtensions of the entry being answered, and a critical one this
+     * parser does not understand refuses the answer rather than being read
+     * past. Only this entry's: a critical extension on another certificate's
+     * entry says nothing about this one, and refusing the whole response for
+     * it would let an unrelated entry deny service for this one. */
+    if (e.extensions != NULL) {
+      result = gcert_ocsp_extensions_check(e.extensions, e.extensions_len);
       if (result != GCERT_OK) {
         return result;
       }
-      result = gcert_der_time(&when, &out->revoked_at);
-      if (result != GCERT_OK) {
-        return result;
-      }
-    } else {
-      return GCERT_ERR_CORRUPT;
     }
-    /* thisUpdate, then nextUpdate if it is there. RFC 6960's SingleResponse
-     * puts both after certStatus, and they were parsed past and dropped:
-     * without them a caller has no way to tell a fresh response from one
-     * replayed out of a capture. */
-    result = gcert_der_next(&ep, &eleft, &st);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    result = gcert_der_time(&st, &out->this_update);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    if (eleft != 0) {
-      result = gcert_der_next(&ep, &eleft, &st);
-      if (result != GCERT_OK) {
-        return result;
-      }
-      if (st.tag_class == GCERT_DER_CONTEXT && st.constructed == 1 &&
-          st.number == 0) {
-        GCERT_Der when;
-        result = gcert_der_tlv(st.value, st.value_len, &when);
-        if (result != GCERT_OK || when.total_len != st.value_len) {
-          return GCERT_ERR_CORRUPT;
-        }
-        result = gcert_der_time(&when, &out->next_update);
-        if (result != GCERT_OK) {
-          return result;
-        }
-        out->have_next_update = 1;
-        if (out->next_update < out->this_update) {
-          return GCERT_ERR_CORRUPT;
-        }
-        if (eleft != 0) {
-          result = gcert_der_next(&ep, &eleft, &st);
-          if (result != GCERT_OK) {
-            return result;
-          }
-        } else {
-          st.tag_class = GCERT_DER_UNIVERSAL;
-        }
-      }
-      /* singleExtensions, and a critical one this parser does not understand
-       * refuses the answer rather than being ignored. skip_extensions is
-       * applied to responseExtensions at parse time and was never applied
-       * here, so a critical extension on the entry actually being answered was
-       * read past - which is the same shape as accepting a critical
-       * extendedKeyUsage and evaluating none of it.
-       *
-       * Only the entry being answered: a critical extension on some other
-       * certificate's entry says nothing about this one, and refusing the
-       * whole response for it would make an unrelated entry able to deny
-       * service for this one. */
-      if (st.tag_class == GCERT_DER_CONTEXT && st.constructed == 1 &&
-          st.number == 1) {
-        result = skip_extensions(st.value, st.value_len);
-        if (result != GCERT_OK) {
-          return result;
-        }
-      }
-    }
+    *out = e.single;
     return GCERT_OK;
   }
   return GCERT_ERR_MISMATCH;
+}
+
+GCERT_Result gcert_ocsp_responder_id(const GCERT_Ocsp * ocsp, uint32_t * kind,
+    const unsigned char ** value, size_t * len) {
+  if (ocsp == NULL || kind == NULL || value == NULL || len == NULL ||
+      ocsp->responder_id == NULL ||
+      (ocsp->responder_id_kind != GCERT_OCSP_BY_NAME &&
+       ocsp->responder_id_kind != GCERT_OCSP_BY_KEY)) {
+    return GCERT_ERR_INVALID;
+  }
+  *kind = ocsp->responder_id_kind;
+  *value = ocsp->responder_id;
+  *len = ocsp->responder_id_len;
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_ocsp_nonce(const GCERT_Ocsp * ocsp, const unsigned char ** value,
+    size_t * len) {
+  GCERT_Der inner;
+
+  if (ocsp == NULL || value == NULL || len == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  if (ocsp->nonce_value == NULL) {
+    return GCERT_ERR_FORMAT;
+  }
+  /* RFC 8954 2.1: Nonce ::= OCTET STRING (SIZE(1..32)), inside extnValue. */
+  if (gcert_der_tlv(ocsp->nonce_value, ocsp->nonce_value_len, &inner) != GCERT_OK ||
+      inner.total_len != ocsp->nonce_value_len ||
+      !gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 0, 4) || inner.value_len == 0 ||
+      inner.value_len > GCERT_OCSP_NONCE_MAX) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *value = inner.value;
+  *len = inner.value_len;
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_ocsp_certs_check(const GCERT_Ocsp * ocsp, uint32_t max,
+    size_t * count) {
+  const unsigned char * p = ocsp->certs;
+  size_t left = ocsp->certs_len;
+  size_t n = 0;
+
+  if (p == NULL) {
+    left = 0;
+  }
+  while (left != 0) {
+    GCERT_Der one;
+    if (gcert_der_next(&p, &left, &one) != GCERT_OK ||
+        !gcert_der_is(&one, GCERT_DER_UNIVERSAL, 1, 16)) {
+      return GCERT_ERR_CORRUPT;
+    }
+    n++;
+    if (n > max) {
+      return GCERT_ERR_LIMIT;
+    }
+  }
+  *count = n;
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_ocsp_cert_next(const GCERT_Ocsp * ocsp, size_t * cursor,
+    const unsigned char ** der, size_t * len) {
+  const unsigned char * p;
+  size_t left;
+  GCERT_Der one;
+
+  if (ocsp == NULL || cursor == NULL || der == NULL || len == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  if (ocsp->certs == NULL) {
+    return *cursor == 0 ? GCERT_ERR_FORMAT : GCERT_ERR_CORRUPT;
+  }
+  if (*cursor > ocsp->certs_len) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (*cursor == 0) {
+    size_t count = 0;
+    GCERT_Result result = gcert_ocsp_certs_check(ocsp, GCERT_OCSP_CERTS_DEFAULT, &count);
+    if (result != GCERT_OK) {
+      return result;
+    }
+  }
+  if (*cursor == ocsp->certs_len) {
+    return GCERT_ERR_FORMAT;
+  }
+  p = ocsp->certs + *cursor;
+  left = ocsp->certs_len - *cursor;
+  if (gcert_der_next(&p, &left, &one) != GCERT_OK ||
+      !gcert_der_is(&one, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *der = p - one.total_len;
+  *len = one.total_len;
+  *cursor += one.total_len;
+  return GCERT_OK;
 }

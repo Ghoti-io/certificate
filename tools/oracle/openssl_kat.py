@@ -25,11 +25,13 @@ import base64
 import datetime
 import ipaddress
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compare
@@ -1694,6 +1696,9 @@ def diff_revocation():
         pki.cert("plain", "/CN=rev-plain", "ca", algo="rsa2048")
         pki.cert("other", "/CN=rev-ca", ca=True, algo="rsa2048")
         pki.cert("foreign", "/CN=rev-foreign", "other", algo="rsa2048", eku="OCSPSigning")
+        # RFC 6960 4.2.2.2.1: a responder that says it need not be checked.
+        pki.cert("nocheck", "/CN=rev-nocheck", "ca", algo="rsa2048", eku="OCSPSigning",
+                 extra=["noCheck = ignored"])
         # The CA's database: good and revoked are in it, unknown is not.
         db = os.path.join(scratch, "index.txt")
         write(db, "")
@@ -1718,7 +1723,13 @@ def diff_revocation():
         now = int(time.time())
 
         # CRL: the reference's verdict is `openssl verify -crl_check`.
-        declared = Declared("revocation", {})
+        declared = Declared("revocation", {
+            # A delegated responder with no id-pkix-ocsp-nocheck and no CRL
+            # that covers it. OpenSSL trusts the answer; RFC 6960 4.2.2.2.1
+            # leaves the responder's own revocation to the client, and this
+            # library will not call it good until that has been checked.
+            "responder-unchecked": "a delegated responder whose own status is unknown",
+        })
 
         def crl_theirs(leaf, crl_pem):
             done = ossl(["verify", "-crl_check", "-no-CApath", "-no-CAstore", "-CAfile",
@@ -1761,18 +1772,19 @@ def diff_revocation():
         declared.agree()
 
         # OCSP, against `openssl ocsp`.
-        def respond(name, leaf, signer, extra=()):
-            req = pki.path(name, "req")
-            must(ossl(["ocsp", "-sha256", "-issuer", pki.path("ca", "pem"), "-cert",
-                       pki.path(leaf, "pem"), "-reqout", req], scratch), "ocsp req")
+        def respond(name, leaf, signer, extra=(), digest="-sha256", req=None):
+            if req is None:
+                req = pki.path(name, "req")
+                must(ossl(["ocsp", digest, "-issuer", pki.path("ca", "pem"), "-cert",
+                           pki.path(leaf, "pem"), "-reqout", req], scratch), "ocsp req")
             must(ossl(["ocsp", "-index", db, "-CA", pki.path("ca", "pem"), "-rsigner",
                        pki.path(signer, "pem"), "-rkey", pki.path(signer, "key"),
                        "-reqin", req, "-respout", pki.path(name, "resp"), "-ndays", "7"]
                       + list(extra), scratch), "ocsp respond " + name)
             return pki.path(name, "resp")
 
-        def ocsp_theirs(resp, leaf, verify_other=None):
-            args = ["ocsp", "-respin", resp, "-sha256", "-issuer", pki.path("ca", "pem"), "-cert",
+        def ocsp_theirs(resp, leaf, verify_other=None, digest="-sha256"):
+            args = ["ocsp", "-respin", resp, digest, "-issuer", pki.path("ca", "pem"), "-cert",
                     pki.path(leaf, "pem"), "-CAfile", pki.path("ca", "pem"), "-no_nonce"]
             if verify_other:
                 args += ["-verify_other", pki.path(verify_other, "pem")]
@@ -1785,38 +1797,152 @@ def diff_revocation():
                     return word
             return "unusable"        # unknown, or nothing it recognises
 
-        def ocsp_ours(resp_path, leaf, responder=None):
+        def ocsp_ours(resp_path, leaf, responder=None, extra=(), full=False):
             der = resp_path + ".der"
             shutil.copy(resp_path, der)
             args = [binary, "ocsp", der, pki.path("ca", "der"), pki.path(leaf, "der"), str(now)]
             if responder:
-                args.append(pki.path(responder, "der"))
-            done = subprocess.run(args, capture_output=True, text=True)
+                args += ["--responder", pki.path(responder, "der")]
+            done = subprocess.run(args + list(extra), capture_output=True, text=True)
             if done.returncode == 3:
                 sys.stderr.write("revoke: %s\n" % done.stderr)
                 raise SystemExit(1)
-            return done.stdout.split()[0]
+            return done.stdout.strip() if full else done.stdout.split()[0]
+
+        def request(name, leaf, hash_name=None, nonce=None):
+            """A request this library built."""
+            out = pki.path(name, "req")
+            args = [binary, "request", pki.path("ca", "der"), pki.path(leaf, "der"), out]
+            if hash_name:
+                args += ["--hash", hash_name]
+            if nonce:
+                args += ["--nonce", nonce]
+            done = subprocess.run(args, capture_output=True, text=True)
+            if done.returncode != 0:
+                sys.stderr.write("revoke request: %s\n" % done.stderr)
+                raise SystemExit(1)
+            return out
+
+        def nonce_theirs(req, resp):
+            """OpenSSL's nonce check of `resp` against the request `req`."""
+            done = ossl(["ocsp", "-reqin", req, "-respin", resp, "-CAfile",
+                         pki.path("ca", "pem")], scratch)
+            text = (done.stdout + done.stderr).decode()
+            return (done.returncode == 0 and "Response verify OK" in text
+                    and "nonce" not in text.lower())
+
+        def same(label, a, b, want):
+            if a != b or a != want:
+                sys.stderr.write("ocsp %s: this library %s, OpenSSL %s, expected %s\n"
+                                 % (label, a, b, want))
+                raise SystemExit(1)
+            declared.agree()
 
         cases = [
             ("good by the CA", "good", "ca", None, None, "good"),
             ("revoked by the CA", "revoked", "ca", None, None, "revoked"),
             ("unknown to the CA", "unknown", "ca", None, None, "unusable"),
             ("good by a delegated responder", "good", "responder", None, "responder", "good"),
+            ("good by a responder that is not checked", "good", "nocheck", None, None, "good"),
             ("a responder with no OCSP signing", "good", "plain", None, "plain", "unusable"),
             ("signed by another CA of the same name", "good", "other", None, None, "unusable"),
             ("a responder another CA issued", "good", "foreign", None, "foreign", "unusable"),
         ]
+        crl_arg = ["--responder-crl", pki.path("crl", "der")]
         for index, (label, leaf, signer, _x, other, want) in enumerate(cases):
             name = "resp%d" % index
-            extra = ["-resp_no_certs"] if signer != "ca" else []
+            # The nocheck responder is found in the response's certs.
+            extra = ["-resp_no_certs"] if signer not in ("ca", "nocheck") else []
             resp = respond(name, leaf, signer, extra)
-            a = ocsp_ours(resp, leaf, other)
+            a = ocsp_ours(resp, leaf, other, crl_arg if signer == "responder" else ())
             b = ocsp_theirs(resp, leaf, other)
-            if a != b or a != want:
-                sys.stderr.write("ocsp %s: this library %s, OpenSSL %s, expected %s\n"
-                                 % (label, a, b, want))
-                raise SystemExit(1)
-            declared.agree()
+            same(label, a, b, want)
+            if signer == "responder":
+                # Without the CRL that covers the responder.
+                a = ocsp_ours(resp, leaf, other, full=True)
+                if a != "unusable responder-unchecked" or b != "good":
+                    sys.stderr.write("ocsp %s without its CRL: this library %s, OpenSSL %s\n"
+                                     % (label, a, b))
+                    raise SystemExit(1)
+                declared.differ("responder-unchecked", label)
+
+        # A SHA-384 CertID, in OpenSSL's request and answered by it.
+        for leaf in ("good", "revoked"):
+            resp = respond("sha384-" + leaf, leaf, "ca", digest="-sha384")
+            same("sha384 " + leaf, ocsp_ours(resp, leaf), ocsp_theirs(resp, leaf, digest="-sha384"),
+                 leaf)
+
+        # Requests built here, read by OpenSSL.
+        nonce = "0123456789abcdef" * 4
+        other_nonce = "fedcba9876543210" * 4
+        plain_req = request("req-plain", "good")
+        text = must(ossl(["ocsp", "-reqin", plain_req, "-req_text"], scratch),
+                    "ocsp -req_text").stdout.decode()
+        if "Hash Algorithm: sha1" not in text or "Nonce" in text:
+            sys.stderr.write("a default request reads as:\n%s\n" % text)
+            raise SystemExit(1)
+        declared.agree()
+        nonce_req = request("req-nonce", "good", "sha256", nonce)
+        text = must(ossl(["ocsp", "-reqin", nonce_req, "-req_text"], scratch),
+                    "ocsp -req_text").stdout.decode()
+        flat = re.sub(r"[^0-9A-F]", "", text.upper())
+        if "Hash Algorithm: sha256" not in text or "OCSP Nonce" not in text or \
+                nonce.upper() not in flat:
+            sys.stderr.write("a request with a nonce reads as:\n%s\n" % text)
+            raise SystemExit(1)
+        declared.agree()
+
+        # The nonce, echoed by OpenSSL: the same nonce is accepted by both,
+        # another one refused by both.
+        resp = respond("nonce", "good", "ca", req=nonce_req)
+        a = ocsp_ours(resp, "good", extra=["--nonce", nonce, "--require-nonce"])
+        b = ocsp_theirs(resp, "good", digest="-sha256") if nonce_theirs(nonce_req, resp) \
+            else "unusable"
+        same("nonce echoed", a, b, "good")
+        other_req = request("req-other", "good", "sha256", other_nonce)
+        a = ocsp_ours(resp, "good", extra=["--nonce", other_nonce], full=True)
+        b = "good" if nonce_theirs(other_req, resp) else "unusable"
+        if a != "unusable nonce" or b != "unusable":
+            sys.stderr.write("ocsp nonce mismatched: this library %s, OpenSSL %s\n" % (a, b))
+            raise SystemExit(1)
+        declared.agree()
+
+        # The GET URL decodes to the request (RFC 6960 A.1: base64, then
+        # URL-encoded).
+        base = "http://ocsp.example/"
+        with open(nonce_req, "rb") as handle:
+            raw_req = handle.read()
+        done = subprocess.run([binary, "url", base, nonce_req], capture_output=True, text=True)
+        url = done.stdout.strip()
+        if done.returncode != 0 or not url.startswith(base) or \
+                base64.b64decode(urllib.parse.unquote(url[len(base):]), validate=True) != raw_req \
+                or re.search(r"[+/=]", url[len(base):]):
+            sys.stderr.write("revoke url: %r\n" % url)
+            raise SystemExit(1)
+        declared.agree()
+
+        # The round trip: a request built here, sent over HTTP to `openssl
+        # ocsp -port` on the loopback address, answered, and checked here.
+        trip_req = request("req-trip", "revoked", None, nonce)
+        trip_resp = pki.path("trip", "resp")
+        script = (
+            "openssl ocsp -index %s -CA %s -rsigner %s -rkey %s -port 18888 "
+            "-nrequest 1 -ndays 7 >/dev/null 2>&1 & "
+            "for i in 1 2 3 4 5 6 7 8 9 10; do "
+            "openssl ocsp -reqin %s -url http://127.0.0.1:18888 -respout %s -noverify "
+            ">/dev/null 2>&1 && break; sleep 1; done; wait"
+            % (db, pki.path("ca", "pem"), pki.path("ca", "pem"), pki.path("ca", "key"),
+               trip_req, trip_resp))
+        done = subprocess.run(oracle_env.command("openssl", ["timeout", "60", "sh", "-c", script],
+                                                 scratch=scratch), capture_output=True)
+        if done.returncode != 0 or not os.path.exists(trip_resp):
+            sys.stderr.write("the round trip failed:\n%s\n"
+                             % (done.stdout + done.stderr).decode("utf-8", "replace"))
+            raise SystemExit(1)
+        a = ocsp_ours(trip_resp, "revoked", extra=["--nonce", nonce, "--require-nonce"])
+        b = ocsp_theirs(trip_resp, "revoked", digest="-sha1") if nonce_theirs(trip_req, trip_resp) \
+            else "unusable"
+        same("round trip", a, b, "revoked")
         declared.finish()
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

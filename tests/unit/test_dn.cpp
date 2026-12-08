@@ -590,7 +590,7 @@ TEST(NameUse, OcspFindsTheAnswerUnderEitherEncodingOfTheIssuer) {
   ASSERT_EQ(gcert_ocsp_parse(resp_der.data(), resp_der.size(), &ocsp), GCERT_OK);
   int64_t now = ocsp.produced_at + 60;
   GCERT_Revocation out;
-  ASSERT_EQ(gcert_ocsp_check(&ocsp, &ca, nullptr, &good, now, nullptr, &out), GCERT_OK);
+  ASSERT_EQ(gcert_ocsp_check(&ocsp, &ca, &good, now, nullptr, &out), GCERT_OK);
   ASSERT_EQ(out.status, GCERT_REVOCATION_GOOD);
   /* The responder hashed the name as it is encoded in both certificates.
    * Re-encode it in the issuer's view: the certificate's issuer field still
@@ -599,16 +599,16 @@ TEST(NameUse, OcspFindsTheAnswerUnderEitherEncodingOfTheIssuer) {
   GCERT_X509 ca2 = ca;
   ca2.subject = recoded.data();
   ca2.subject_len = recoded.size();
-  ASSERT_EQ(gcert_ocsp_check(&ocsp, &ca2, nullptr, &good, now, nullptr, &out), GCERT_OK);
+  ASSERT_EQ(gcert_ocsp_check(&ocsp, &ca2, &good, now, nullptr, &out), GCERT_OK);
   EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
   /* And in the certificate's view: the issuer's subject still does. */
   GCERT_X509 good2 = good;
   good2.issuer = recoded.data();
   good2.issuer_len = recoded.size();
-  ASSERT_EQ(gcert_ocsp_check(&ocsp, &ca, nullptr, &good2, now, nullptr, &out), GCERT_OK);
+  ASSERT_EQ(gcert_ocsp_check(&ocsp, &ca, &good2, now, nullptr, &out), GCERT_OK);
   EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
   /* Both re-encoded: neither hashes to the CertID, so there is no answer. */
-  ASSERT_EQ(gcert_ocsp_check(&ocsp, &ca2, nullptr, &good2, now, nullptr, &out), GCERT_OK);
+  ASSERT_EQ(gcert_ocsp_check(&ocsp, &ca2, &good2, now, nullptr, &out), GCERT_OK);
   EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(out.reason, GCERT_REVOCATION_UNKNOWN_CERT);
 }

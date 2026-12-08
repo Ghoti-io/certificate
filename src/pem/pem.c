@@ -29,6 +29,8 @@
 
 #include <ghoti.io/certificate/pem.h>
 
+#include "b64_int.h"
+
 #include <stddef.h>
 
 static int b64_digit(unsigned char c) {
@@ -149,6 +151,20 @@ static GCERT_Result b64_decode(const unsigned char * text, size_t n,
 
 static const char B64[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+void gcert_b64_group(const unsigned char * in, size_t n, char out[4]) {
+  unsigned v = (unsigned)in[0] << 16;
+  if (n > 1) {
+    v |= (unsigned)in[1] << 8;
+  }
+  if (n > 2) {
+    v |= in[2];
+  }
+  out[0] = B64[(v >> 18) & 63u];
+  out[1] = B64[(v >> 12) & 63u];
+  out[2] = n > 1 ? B64[(v >> 6) & 63u] : '=';
+  out[3] = n > 2 ? B64[v & 63u] : '=';
+}
 
 /* Decode the first block at or after `start`. `end_pos` receives the offset
  * just past its END line, `no_block` is what to return when there is none. */
@@ -322,8 +338,6 @@ GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_l
   size_t i;
   size_t used;
   size_t col;
-  unsigned pending;
-  int pending_n;
   GCERT_Result result;
 
   if (label == NULL || out_len == NULL || (der == NULL && der_len != 0) ||
@@ -355,29 +369,14 @@ GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_l
     return result;
   }
   raw = (const unsigned char *)der;
-  pending = 0;
-  pending_n = 0;
   col = 0;
-  for (i = 0; i < der_len; i++) {
-    pending = (pending << 8) | raw[i];
-    pending_n++;
-    if (pending_n != 3) {
-      continue;
+  for (i = 0; i < der_len; i += 3) {
+    char chunk[4];
+    gcert_b64_group(raw + i, der_len - i < 3 ? der_len - i : 3, chunk);
+    result = emit(dest, cap, &used, chunk, 4);
+    if (result != GCERT_OK) {
+      return result;
     }
-    {
-      char chunk[5];
-      chunk[0] = B64[(pending >> 18) & 63u];
-      chunk[1] = B64[(pending >> 12) & 63u];
-      chunk[2] = B64[(pending >> 6) & 63u];
-      chunk[3] = B64[pending & 63u];
-      chunk[4] = '\0';
-      result = emit(dest, cap, &used, chunk, 4);
-      if (result != GCERT_OK) {
-        return result;
-      }
-    }
-    pending = 0;
-    pending_n = 0;
     col += 4;
     if (col == 64) {
       result = emit(dest, cap, &used, "\n", 1);
@@ -386,31 +385,6 @@ GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_l
       }
       col = 0;
     }
-  }
-  if (pending_n == 1) {
-    char chunk[5];
-    pending <<= 16;
-    chunk[0] = B64[(pending >> 18) & 63u];
-    chunk[1] = B64[(pending >> 12) & 63u];
-    chunk[2] = '=';
-    chunk[3] = '=';
-    result = emit(dest, cap, &used, chunk, 4);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    col += 4;
-  } else if (pending_n == 2) {
-    char chunk[5];
-    pending <<= 8;
-    chunk[0] = B64[(pending >> 18) & 63u];
-    chunk[1] = B64[(pending >> 12) & 63u];
-    chunk[2] = B64[(pending >> 6) & 63u];
-    chunk[3] = '=';
-    result = emit(dest, cap, &used, chunk, 4);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    col += 4;
   }
   if (col != 0) {
     result = emit(dest, cap, &used, "\n", 1);

@@ -323,12 +323,8 @@ inline Bytes nc_extension(const std::vector<Bytes> & permitted,
   return extension(Bytes{0x55, 0x1d, 0x1e}, true, tlv(0x30, body));
 }
 
-/** A UTCTime for @p t, which must fall in 1950 to 2049, the years UTCTime
- *  can name (RFC 5280 4.1.2.5.1). The digits are written one at a time:
- *  under GCC 16 with -O1 and ASan, a snprintf of the six fields was a
- *  -Wformat-truncation error, because the compiler cannot bound them, and
- *  the ASan build of every test that includes this file failed. */
-inline Bytes utc_time(int64_t t) {
+/** The civil date and time of @p t: year, month, day, hour, minute, second. */
+inline void civil(int64_t t, int64_t f[6]) {
   /* Floor division, so an instant before 1970 is the day it falls in. */
   int64_t days = t / 86400 - (t % 86400 < 0 ? 1 : 0);
   int64_t secs = t - days * 86400;
@@ -343,17 +339,51 @@ inline Bytes utc_time(int64_t t) {
   int64_t d = doy - (153 * mp + 2) / 5 + 1;
   int64_t m = mp < 10 ? mp + 3 : mp - 9;
   y += m <= 2;
-  if (y < 1950 || y > 2049) {
+  f[0] = y;
+  f[1] = m;
+  f[2] = d;
+  f[3] = secs / 3600;
+  f[4] = secs / 60 % 60;
+  f[5] = secs % 60;
+}
+
+/** A UTCTime for @p t, which must fall in 1950 to 2049, the years UTCTime
+ *  can name (RFC 5280 4.1.2.5.1). The digits are written one at a time:
+ *  under GCC 16 with -O1 and ASan, a snprintf of the six fields was a
+ *  -Wformat-truncation error, because the compiler cannot bound them, and
+ *  the ASan build of every test that includes this file failed. */
+inline Bytes utc_time(int64_t t) {
+  int64_t f[6];
+  civil(t, f);
+  if (f[0] < 1950 || f[0] > 2049) {
     ADD_FAILURE() << "utc_time: " << t << " is outside UTCTime's 1950 to 2049";
     return Bytes();
   }
   Bytes text;
-  for (int64_t field : {y % 100, m, d, secs / 3600, secs / 60 % 60, secs % 60}) {
+  for (int64_t field : {f[0] % 100, f[1], f[2], f[3], f[4], f[5]}) {
     text.push_back(static_cast<unsigned char>('0' + field / 10));
     text.push_back(static_cast<unsigned char>('0' + field % 10));
   }
   text.push_back('Z');
   return tlv(0x17, text);
+}
+
+/** A GeneralizedTime for @p t (YYYYMMDDHHMMSSZ, as RFC 5280 4.1.2.5.2 and
+ *  RFC 6960 write it), years 1 to 9999. */
+inline Bytes gen_time(int64_t t) {
+  int64_t f[6];
+  civil(t, f);
+  if (f[0] < 1 || f[0] > 9999) {
+    ADD_FAILURE() << "gen_time: " << t << " is outside 1 to 9999";
+    return Bytes();
+  }
+  Bytes text;
+  for (int64_t field : {f[0] / 100, f[0] % 100, f[1], f[2], f[3], f[4], f[5]}) {
+    text.push_back(static_cast<unsigned char>('0' + field / 10));
+    text.push_back(static_cast<unsigned char>('0' + field % 10));
+  }
+  text.push_back('Z');
+  return tlv(0x18, text);
 }
 
 /** A certificate with exactly these names and extensions, signed by

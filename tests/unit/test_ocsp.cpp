@@ -13,13 +13,18 @@
  */
 
 #include "test_helpers.h"
+#include "ocsp_build.h"
 
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <vector>
 
 namespace {
+
+typedef std::vector<unsigned char> Bytes;
 
 std::vector<unsigned char> load(const char * name) {
   std::ifstream in(gsectest::data_dir() + "/certs/" + name, std::ios::binary);
@@ -262,6 +267,373 @@ TEST(Ocsp, CriticalSingleExtensionIsRefused) {
   GCERT_Ocsp ok;
   ASSERT_EQ(gcert_ocsp_parse(plain.data(), plain.size(), &ok), GCERT_OK);
   EXPECT_EQ(status_of(ok, id, kSerial, sizeof kSerial, &single), GCERT_OK);
+}
+
+/* --- What the response carries besides its entries ------------------------ */
+
+namespace {
+
+struct Pair {
+  pki::Key ca_key = pki::key(0x31);
+  ocspb::Cert ca{pki::root("req-ca", ca_key)};
+  ocspb::Cert leaf{[] {
+    pki::Spec s;
+    s.subject = "req-leaf";
+    s.issuer = "req-ca";
+    s.subject_key = pki::key(0x32);
+    s.signer = pki::key(0x31);
+    s.serial = 0x8123;  /* high bit set: the INTEGER needs a leading zero */
+    return pki::issue(s);
+  }()};
+};
+
+}  // namespace
+
+TEST(OcspFields, ResponderIdBothForms) {
+  Pair p;
+  ocspb::Response r;
+  r.signer = p.ca_key;
+  r.responder_id = ocspb::by_subject(p.ca.x);
+  r.singles.push_back(ocspb::single_for(p.ca.x, p.leaf.x));
+  Bytes der = ocspb::build(r);
+  GCERT_Ocsp ocsp;
+  ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_OK);
+  uint32_t kind = 0;
+  const unsigned char * v = nullptr;
+  size_t len = 0;
+  ASSERT_EQ(gcert_ocsp_responder_id(&ocsp, &kind, &v, &len), GCERT_OK);
+  EXPECT_EQ(kind, GCERT_OCSP_BY_NAME);
+  EXPECT_EQ(Bytes(v, v + len), Bytes(p.ca.x.subject, p.ca.x.subject + p.ca.x.subject_len));
+  r.responder_id = ocspb::by_key(p.ca.x);
+  der = ocspb::build(r);
+  ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_OK);
+  ASSERT_EQ(gcert_ocsp_responder_id(&ocsp, &kind, &v, &len), GCERT_OK);
+  EXPECT_EQ(kind, GCERT_OCSP_BY_KEY);
+  EXPECT_EQ(Bytes(v, v + len), ocspb::digest(GSEC_HMAC_SHA1, p.ca.x.key_bits,
+      p.ca.x.key_bits_len));
+  /* A key hash that is not 20 octets, a name that is not a Name, and a tag
+   * that is neither form. */
+  for (const Bytes & bad : {pki::tlv(0xa2, pki::tlv(0x04, Bytes(19, 1))),
+           pki::tlv(0xa1, pki::tlv(0x04, Bytes(3, 1))),
+           pki::tlv(0xa3, pki::tlv(0x04, Bytes(20, 1)))}) {
+    r.responder_id = bad;
+    der = ocspb::build(r);
+    EXPECT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_ERR_CORRUPT);
+  }
+  GCERT_Ocsp empty;
+  std::memset(&empty, 0, sizeof empty);
+  EXPECT_EQ(gcert_ocsp_responder_id(&empty, &kind, &v, &len), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_responder_id(nullptr, &kind, &v, &len), GCERT_ERR_INVALID);
+}
+
+TEST(OcspFields, TheFixtureNamesItsResponder) {
+  /* OpenSSL writes byName by default. */
+  auto der = load("leaf.ocsp");
+  auto ca_der = load("ca.der");
+  GCERT_Ocsp ocsp;
+  GCERT_X509 ca;
+  ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_OK);
+  ASSERT_EQ(gcert_x509_parse(ca_der.data(), ca_der.size(), &ca), GCERT_OK);
+  uint32_t kind = 0;
+  const unsigned char * v = nullptr;
+  size_t len = 0;
+  ASSERT_EQ(gcert_ocsp_responder_id(&ocsp, &kind, &v, &len), GCERT_OK);
+  EXPECT_EQ(kind, GCERT_OCSP_BY_NAME);
+  EXPECT_EQ(gcert_x509_name_equal(v, len, ca.subject, ca.subject_len), GCERT_OK);
+}
+
+TEST(OcspFields, TheCertsWalk) {
+  Pair p;
+  ocspb::Response r;
+  r.signer = p.ca_key;
+  r.responder_id = ocspb::by_subject(p.ca.x);
+  r.singles.push_back(ocspb::single_for(p.ca.x, p.leaf.x));
+  /* Absent, and present but empty: both end at once. */
+  for (bool field : {false, true}) {
+    r.certs_field = field;
+    Bytes der = ocspb::build(r);
+    GCERT_Ocsp ocsp;
+    ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_OK);
+    size_t cursor = 0;
+    const unsigned char * c = nullptr;
+    size_t len = 0;
+    EXPECT_EQ(gcert_ocsp_cert_next(&ocsp, &cursor, &c, &len), GCERT_ERR_FORMAT);
+    EXPECT_EQ(ocsp.certs == nullptr, !field);
+  }
+  r.certs = {p.ca.der, p.leaf.der};
+  Bytes der = ocspb::build(r);
+  GCERT_Ocsp ocsp;
+  ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_OK);
+  size_t cursor = 0;
+  const unsigned char * c = nullptr;
+  size_t len = 0;
+  std::vector<Bytes> seen;
+  GCERT_Result res;
+  while ((res = gcert_ocsp_cert_next(&ocsp, &cursor, &c, &len)) == GCERT_OK) {
+    seen.push_back(Bytes(c, c + len));
+  }
+  EXPECT_EQ(res, GCERT_ERR_FORMAT);
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_EQ(seen[0], p.ca.der);
+  EXPECT_EQ(seen[1], p.leaf.der);
+  /* A cursor past the end is corrupt, and leaves the outputs alone. */
+  cursor = ocsp.certs_len + 1;
+  c = nullptr;
+  EXPECT_EQ(gcert_ocsp_cert_next(&ocsp, &cursor, &c, &len), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(c, nullptr);
+  /* An entry that is not a SEQUENCE spoils the walk from the start. */
+  r.certs = {p.ca.der, Bytes{0x04, 0x00}};
+  der = ocspb::build(r);
+  ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_OK);
+  cursor = 0;
+  EXPECT_EQ(gcert_ocsp_cert_next(&ocsp, &cursor, &c, &len), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(cursor, 0u);
+  EXPECT_EQ(gcert_ocsp_cert_next(nullptr, &cursor, &c, &len), GCERT_ERR_INVALID);
+}
+
+/* --- Building a request ----------------------------------------------------- */
+
+namespace {
+
+/* The parts of an OCSPRequest this library writes, read back strictly. */
+struct Request {
+  Bytes alg_oid;
+  Bytes name_hash;
+  Bytes key_hash;
+  Bytes serial;          /* the INTEGER's contents */
+  bool has_extensions = false;
+  Bytes nonce;
+  int requests = 0;
+};
+
+GCERT_Der take(const unsigned char *& p, size_t & left) {
+  GCERT_Der d;
+  EXPECT_EQ(gcert_der_tlv(p, left, &d), GCERT_OK);
+  p += d.total_len;
+  left -= d.total_len;
+  return d;
+}
+
+Request read_request(const Bytes & der) {
+  Request out;
+  const unsigned char * p = der.data();
+  size_t left = der.size();
+  GCERT_Der req = take(p, left);
+  EXPECT_EQ(left, 0u);
+  EXPECT_EQ(req.number, 16u);
+  p = req.value;
+  left = req.value_len;
+  GCERT_Der tbs = take(p, left);
+  EXPECT_EQ(left, 0u) << "a signature was written";
+  p = tbs.value;
+  left = tbs.value_len;
+  GCERT_Der list = take(p, left);
+  EXPECT_EQ(list.number, 16u) << "a version or requestorName was written";
+  if (left != 0) {
+    GCERT_Der ext = take(p, left);
+    EXPECT_EQ(left, 0u);
+    EXPECT_EQ(ext.tag_class, GCERT_DER_CONTEXT);
+    EXPECT_EQ(ext.number, 2u);
+    out.has_extensions = true;
+    const unsigned char * e = ext.value;
+    size_t eleft = ext.value_len;
+    GCERT_Der exts = take(e, eleft);
+    e = exts.value;
+    eleft = exts.value_len;
+    GCERT_Der one = take(e, eleft);
+    EXPECT_EQ(eleft, 0u) << "an extension besides the nonce";
+    e = one.value;
+    eleft = one.value_len;
+    GCERT_Der oid = take(e, eleft);
+    EXPECT_EQ(Bytes(oid.value, oid.value + oid.value_len), ocspb::kOidNonce);
+    GCERT_Der value = take(e, eleft);
+    EXPECT_EQ(eleft, 0u) << "the nonce is marked critical";
+    const unsigned char * v = value.value;
+    size_t vleft = value.value_len;
+    GCERT_Der inner = take(v, vleft);
+    EXPECT_EQ(vleft, 0u);
+    EXPECT_EQ(inner.number, 4u);
+    out.nonce = Bytes(inner.value, inner.value + inner.value_len);
+  }
+  p = list.value;
+  left = list.value_len;
+  while (left != 0) {
+    GCERT_Der one = take(p, left);
+    out.requests++;
+    const unsigned char * r = one.value;
+    size_t rleft = one.value_len;
+    GCERT_Der id = take(r, rleft);
+    EXPECT_EQ(rleft, 0u) << "singleRequestExtensions were written";
+    const unsigned char * q = id.value;
+    size_t qleft = id.value_len;
+    GCERT_Der alg = take(q, qleft);
+    const unsigned char * a = alg.value;
+    size_t aleft = alg.value_len;
+    GCERT_Der oid = take(a, aleft);
+    out.alg_oid = Bytes(oid.value, oid.value + oid.value_len);
+    GCERT_Der name = take(q, qleft);
+    GCERT_Der key = take(q, qleft);
+    GCERT_Der serial = take(q, qleft);
+    EXPECT_EQ(qleft, 0u);
+    out.name_hash = Bytes(name.value, name.value + name.value_len);
+    out.key_hash = Bytes(key.value, key.value + key.value_len);
+    out.serial = Bytes(serial.value, serial.value + serial.value_len);
+  }
+  return out;
+}
+
+Bytes build_request(const Pair & p, uint32_t hash, const Bytes * nonce,
+    GCERT_Result want = GCERT_OK) {
+  Bytes out(GCERT_OCSP_REQUEST_MAX);
+  size_t len = 0;
+  EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, &p.ca.x, hash,
+      nonce != nullptr ? nonce->data() : nullptr, nonce != nullptr ? nonce->size() : 0,
+      out.data(), out.size(), &len), want);
+  out.resize(want == GCERT_OK ? len : 0);
+  return out;
+}
+
+}  // namespace
+
+TEST(OcspRequest, Sha1WithoutANonceByDefault) {
+  Pair p;
+  Request r = read_request(build_request(p, 0, nullptr));
+  EXPECT_EQ(r.requests, 1);
+  EXPECT_EQ(r.alg_oid, (Bytes{0x2b, 0x0e, 0x03, 0x02, 0x1a}));
+  EXPECT_EQ(r.name_hash, ocspb::digest(GSEC_HMAC_SHA1, p.ca.x.subject, p.ca.x.subject_len));
+  EXPECT_EQ(r.key_hash, ocspb::digest(GSEC_HMAC_SHA1, p.ca.x.key_bits, p.ca.x.key_bits_len));
+  EXPECT_EQ(r.serial, (Bytes{0x00, 0x81, 0x23}));
+  /* RFC 5019 2.1: no requestExtensions unless a nonce was asked for. */
+  EXPECT_FALSE(r.has_extensions);
+  EXPECT_EQ(build_request(p, GSEC_HMAC_SHA1, nullptr), build_request(p, 0, nullptr));
+}
+
+TEST(OcspRequest, EveryHashAndANonce) {
+  Pair p;
+  const Bytes oids[4] = {
+    Bytes{0x2b, 0x0e, 0x03, 0x02, 0x1a},
+    Bytes{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01},
+    Bytes{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02},
+    Bytes{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03},
+  };
+  const uint32_t hashes[4] = {GSEC_HMAC_SHA1, GSEC_HMAC_SHA256, GSEC_HMAC_SHA384,
+      GSEC_HMAC_SHA512};
+  Bytes nonce(GCERT_OCSP_NONCE_LEN);
+  ASSERT_EQ(gcert_ocsp_nonce_generate(nonce.data()), GCERT_OK);
+  for (int i = 0; i < 4; i++) {
+    Request r = read_request(build_request(p, hashes[i], &nonce));
+    EXPECT_EQ(r.alg_oid, oids[i]);
+    EXPECT_EQ(r.name_hash, ocspb::digest(hashes[i], p.ca.x.subject, p.ca.x.subject_len));
+    EXPECT_EQ(r.key_hash, ocspb::digest(hashes[i], p.ca.x.key_bits, p.ca.x.key_bits_len));
+    EXPECT_TRUE(r.has_extensions);
+    EXPECT_EQ(r.nonce, nonce);
+  }
+  /* Two nonces drawn are not the same nonce. */
+  Bytes again(GCERT_OCSP_NONCE_LEN);
+  ASSERT_EQ(gcert_ocsp_nonce_generate(again.data()), GCERT_OK);
+  EXPECT_NE(again, nonce);
+  EXPECT_EQ(gcert_ocsp_nonce_generate(nullptr), GCERT_ERR_INVALID);
+}
+
+TEST(OcspRequest, Refusals) {
+  Pair p;
+  /* RFC 8954 2.1: 32 octets, never 31 or 33, and never empty. */
+  for (size_t n : {size_t(0), size_t(1), size_t(31), size_t(33)}) {
+    Bytes nonce(n, 1);
+    Bytes out(GCERT_OCSP_REQUEST_MAX);
+    size_t len = 0;
+    unsigned char one = 0;
+    EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, &p.ca.x, 0,
+        n == 0 ? &one : nonce.data(), n, out.data(), out.size(), &len),
+        GCERT_ERR_INVALID) << n;
+  }
+  Bytes out(GCERT_OCSP_REQUEST_MAX);
+  size_t len = 0;
+  EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, &p.ca.x, 0, nullptr, 32, out.data(),
+      out.size(), &len), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, &p.ca.x, 99, nullptr, 0, out.data(),
+      out.size(), &len), GCERT_ERR_INVALID);
+  /* Not the issuer of this certificate. */
+  EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, &p.leaf.x, 0, nullptr, 0, out.data(),
+      out.size(), &len), GCERT_ERR_MISMATCH);
+  /* Too small, by one: refused, nothing written. */
+  Bytes full = build_request(p, 0, nullptr);
+  Bytes small(full.size() - 1, 0xee);
+  EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, &p.ca.x, 0, nullptr, 0, small.data(),
+      small.size(), &len), GCERT_ERR_LIMIT);
+  EXPECT_EQ(small, Bytes(full.size() - 1, 0xee));
+  Bytes exact(full.size());
+  EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, &p.ca.x, 0, nullptr, 0, exact.data(),
+      exact.size(), &len), GCERT_OK);
+  EXPECT_EQ(exact, full);
+  EXPECT_EQ(gcert_ocsp_request_build(nullptr, &p.ca.x, 0, nullptr, 0, out.data(),
+      out.size(), &len), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, nullptr, 0, nullptr, 0, out.data(),
+      out.size(), &len), GCERT_ERR_INVALID);
+}
+
+TEST(OcspRequest, TheGetUrl) {
+  /* FB FF FE is "+//+" in standard base64 and "-__-" in base64url; FB F0 is
+   * "+/A=" with its padding. */
+  const unsigned char req[] = {0xfb, 0xff, 0xfe, 0xfb, 0xf0};
+  char out[128];
+  size_t len = 0;
+  ASSERT_EQ(gcert_ocsp_request_url("http://o.example", 16, req, sizeof req, out,
+      sizeof out, &len), GCERT_OK);
+  EXPECT_EQ(std::string(out, len), "http://o.example/%2B%2F%2F%2B%2B%2FA%3D");
+  ASSERT_EQ(gcert_ocsp_request_url("http://o.example/", 17, req, sizeof req, out,
+      sizeof out, &len), GCERT_OK);
+  EXPECT_EQ(std::string(out, len), "http://o.example/%2B%2F%2F%2B%2B%2FA%3D");
+  /* Two padding characters, and a group that needs no escaping. */
+  const unsigned char two[] = {0x00, 0x10, 0x83, 0xff};
+  ASSERT_EQ(gcert_ocsp_request_url("u", 1, two, sizeof two, out, sizeof out, &len),
+      GCERT_OK);
+  EXPECT_EQ(std::string(out, len), "u/ABCD%2Fw%3D%3D");
+  /* Exactly enough room, and one short. */
+  std::string want = "u/ABCD%2Fw%3D%3D";
+  ASSERT_EQ(gcert_ocsp_request_url("u", 1, two, sizeof two, out, want.size(), &len),
+      GCERT_OK);
+  std::memset(out, 'x', sizeof out);
+  EXPECT_EQ(gcert_ocsp_request_url("u", 1, two, sizeof two, out, want.size() - 1, &len),
+      GCERT_ERR_LIMIT);
+  EXPECT_EQ(out[0], 'x');
+  EXPECT_EQ(gcert_ocsp_request_url("", 0, two, sizeof two, out, sizeof out, &len),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_request_url("u", 1, two, 0, out, sizeof out, &len),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_ocsp_request_url(nullptr, 1, two, sizeof two, out, sizeof out, &len),
+      GCERT_ERR_INVALID);
+}
+
+TEST(OcspRequest, TheGetUrlOfARealRequest) {
+  /* Decoded back by hand: percent-decoding then base64 gives the request. */
+  Pair p;
+  Bytes nonce(GCERT_OCSP_NONCE_LEN, 0xfb);
+  Bytes req = build_request(p, GSEC_HMAC_SHA256, &nonce);
+  char out[1024];
+  size_t len = 0;
+  ASSERT_EQ(gcert_ocsp_request_url("http://ocsp.example/a", 21, req.data(), req.size(),
+      out, sizeof out, &len), GCERT_OK);
+  std::string url(out, len);
+  ASSERT_EQ(url.compare(0, 22, "http://ocsp.example/a/"), 0);
+  std::string b64;
+  for (size_t i = 22; i < url.size(); i++) {
+    if (url[i] == '%') {
+      std::string hex = url.substr(i + 1, 2);
+      b64.push_back(hex == "2B" ? '+' : hex == "2F" ? '/' : hex == "3D" ? '=' : '?');
+      i += 2;
+    } else {
+      ASSERT_TRUE(std::isalnum(static_cast<unsigned char>(url[i]))) << url[i];
+      b64.push_back(url[i]);
+    }
+  }
+  std::string pem = "-----BEGIN X-----\n" + b64 + "\n-----END X-----\n";
+  Bytes back(1024);
+  size_t back_len = 0;
+  ASSERT_EQ(gcert_pem_decode(pem.data(), pem.size(), back.data(), back.size(), &back_len,
+      nullptr, 0), GCERT_OK);
+  back.resize(back_len);
+  EXPECT_EQ(back, req);
 }
 
 int main(int argc, char ** argv) {

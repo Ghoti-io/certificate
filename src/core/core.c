@@ -73,4 +73,6 @@ void gcert_limits_default(GCERT_Limits * limits) {
   limits->max_chain_pool = 32u;
   limits->max_chain_attempts = 256u;
   limits->max_policy_nodes = GCERT_POLICY_NODES_DEFAULT;
+  limits->max_ocsp_singles = GCERT_OCSP_SINGLES_DEFAULT;
+  limits->max_ocsp_certs = GCERT_OCSP_CERTS_DEFAULT;
 }

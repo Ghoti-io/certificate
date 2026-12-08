@@ -946,6 +946,8 @@ GCERT_Result gcert_x509_parse(const void * der, size_t len, GCERT_X509 * out) {
       return result;
     }
   }
+  out->der = (const unsigned char *)der;
+  out->der_len = len;
   return GCERT_OK;
 }
 

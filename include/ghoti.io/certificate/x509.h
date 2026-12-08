@@ -272,6 +272,8 @@ typedef struct GCERT_X509 {
   size_t tls_feature_len;         ///< Length of @p tls_feature.
   int ocsp_nocheck;               ///< 1 when the certificate has id-pkix-ocsp-nocheck (RFC 6960 4.2.2.2.1).
   int ocsp_nocheck_critical;      ///< 1 when that extension was marked critical.
+  const unsigned char * der;      ///< The whole certificate, as ::gcert_x509_parse was given it; NULL in a view the caller filled in.
+  size_t der_len;                 ///< Length of @p der.
 } GCERT_X509;
 
 /**

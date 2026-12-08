@@ -95,6 +95,12 @@ GCERT_API const char * gcert_result_string(GCERT_Result result);
 /** Default for ::GCERT_Limits::max_trust_anchors. */
 #define GCERT_TRUST_ANCHORS_DEFAULT 4096u
 
+/** Default for ::GCERT_Limits::max_ocsp_singles. */
+#define GCERT_OCSP_SINGLES_DEFAULT 256u
+
+/** Default for ::GCERT_Limits::max_ocsp_certs. */
+#define GCERT_OCSP_CERTS_DEFAULT 4u
+
 /**
  * @brief Caps on quantities a file can ask the library to spend.
  *
@@ -151,6 +157,23 @@ typedef struct GCERT_Limits {
    * needs; 0 means the default. Exceeding it is ::GCERT_ERR_LIMIT.
    */
   uint32_t max_policy_nodes;
+  /**
+   * Most SingleResponses ::gcert_ocsp_check walks in one OCSP response.
+   * Every entry is read, because two entries for one certificate that
+   * disagree make the response unusable, so the walk cannot stop at the
+   * first match. A response with more is ::GCERT_ERR_LIMIT from the check,
+   * and unusable. Default ::GCERT_OCSP_SINGLES_DEFAULT; 0 means the default.
+   */
+  uint32_t max_ocsp_singles;
+  /**
+   * Most certificates ::gcert_ocsp_check reads from an OCSP response's
+   * `certs` field, each a candidate delegated responder that costs a parse
+   * and a signature check. A response with more is ::GCERT_ERR_LIMIT from
+   * the check, and unusable. RFC 5019 2.2.2 asks for the responder's own
+   * certificate there; real responses carry one or two. Default
+   * ::GCERT_OCSP_CERTS_DEFAULT; 0 means the default.
+   */
+  uint32_t max_ocsp_certs;
 } GCERT_Limits;
 
 /**

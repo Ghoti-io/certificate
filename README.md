@@ -2,7 +2,7 @@
 
 Certificates and keys in C: strict DER, PEM, PKCS#8, PKCS#12, X.509 with
 path validation and issuance, a certificate revocation list, and a basic
-OCSP response; and what a verifier builds on them: a trust store, path
+OCSP response and the request for one; and what a verifier builds on them: a trust store, path
 building from whatever a peer sent, name verification as RFC 9525 has it,
 the revocation checks a verifier applies, private keys that sign by scheme,
 and what a certificate says about who holds it. The cryptography under them
@@ -33,7 +33,7 @@ next to the function.
 | Certificate policies | RFC 5280 section 6.1's valid-policy tree over a path, with the caller's initial policy set and its three inhibit and explicit flags; the answer is the set of policies the path is valid for. certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy are checked against RFC 5280's profile. The tree is bounded. |
 | Names | RFC 9525: a DNS name, an IP address, a URI, a mailbox. A wildcard is the whole leftmost label and matches one, and needs two labels after the star. The common name is not read unless asked. |
 | CRL | Parse, check the signature, look up a serial, and check it for a certificate: the right issuer, allowed to sign, fresh. |
-| OCSP | A basic response, with `producedAt`, `thisUpdate` and `nextUpdate`. Checked for a certificate: the right issuer or a delegated responder that is authorised, fresh, and a status that is not unknown. |
+| OCSP | A basic response, with `producedAt`, `thisUpdate` and `nextUpdate`, its ResponderID, the certificates it carries, its nonce and a revocation reason. Checked for a certificate as RFC 6960 says: the signer chosen by the ResponderID among the caller's local responders, the issuer and a delegated responder (signed by the issuer, OCSP signing, in force), and a delegated responder's own revocation read from id-pkix-ocsp-nocheck or a CRL the caller supplies; every entry for the certificate read under any of the four CertID hashes, and entries that disagree refused; fresh, and a status that is not unknown; the nonce of the caller's request matched. A request built with the CertID hash and nonce the caller chooses, and the URL for an HTTP GET. |
 | Revocation decision | Several pieces of evidence, or none, reduced to go on or refuse. Hard fail by default; soft fail is the caller's choice. |
 | Keys | A private key from PKCS#8, or PEM (PKCS#8, encrypted, PKCS#1, SEC1), that signs with a named scheme and is wiped when freed; and the check of a signature against a certificate's key. Schemes are read as TLS 1.3 reads them, or, through the `_tls12` functions, as TLS 1.2 does, where an ECDSA scheme names only its hash and the key may be on either curve. |
 | Identity | Every subjectAltName entry, and the attributes of a subject or issuer name. Reports; the policy is the caller's. |
@@ -103,7 +103,7 @@ if (gcert_x509_verify_host(&cert, "www.example.com", 15, NULL) != GCERT_OK) {
 }
 /* Evidence the caller fetched, if any, and the decision: */
 GCERT_Revocation evidence[2];
-gcert_ocsp_check(&ocsp, &issuer, NULL, &cert, now, NULL, &evidence[0]);
+gcert_ocsp_check(&ocsp, &issuer, &cert, now, NULL, &evidence[0]);
 if (gcert_revocation_verdict(evidence, 1, NULL) != GCERT_OK) {
   /* revoked, or no usable answer and the policy is hard fail (the default) */
 }
@@ -234,8 +234,9 @@ fourteen fuzz harnesses replay their seeds and then ran 60 seconds each
 a trap, and the fuzz build was seen to fail on the same planted overflow and
 shift; `make coverage` is 87.5% of 6,124 lines, and 94.4% to 95.8% for the
 name comparison, the name constraints and the policy processing; the library
-exported 65 functions then, and exports 69 since the four walks of the
-revocation extensions (2026-12-08).
+exported 65 functions then, 69 after the four walks of the revocation
+extensions, and exports 75 since the OCSP request and the response's
+ResponderID, certificates and nonce (2026-12-08).
 
 Across architectures, on the same day: the library and its dependencies
 compile under `-Werror` with GCC 16.2.0 for x86-64, i686, aarch64, s390x,
@@ -275,8 +276,8 @@ has a `GCERT_CT_TEST` branch around its padding check that nothing drives under
 memcheck, which was true in `security` too.
 
 Not here, and recorded as open in
-[documentation/design.md](documentation/design.md) section 7: building an OCSP
-request, the macOS keychain, and the constant-time gate.
+[documentation/design.md](documentation/design.md) section 7: the macOS keychain
+and the constant-time gate.
 
 The Windows branches ran on 2026-10-06 and again on 2026-12-07: a
 cross-build with mingw-w64 builds this library's DLL and archive with its own

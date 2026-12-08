@@ -7,6 +7,13 @@
 # signed with id-kp-OCSPSigning. `rev-no-eku-responder` is signed by the CA and
 # has no extendedKeyUsage, so it is not a responder. `rev-other-ca` is a second CA
 # with the same subject name and a different key, for the wrong-key case.
+# `rev-nocheck-responder` is a delegated responder with id-pkix-ocsp-nocheck.
+#
+# Every request but one carries OpenSSL's default nonce (16 octets), which the
+# responder echoes; `rev-ocsp-good-no-nonce` is answered to a request without
+# one. `rev-ocsp-good-sha384` answers a SHA-384 CertID. The delegated
+# responses made with `-resp_no_certs` leave the responder's certificate out;
+# `rev-ocsp-delegated-certs` and `rev-ocsp-nocheck` carry it in `certs`.
 #
 # Not deterministic: every run makes new keys and serials. The tests read the
 # dates from what they parse and choose the instant from those, so nothing
@@ -52,6 +59,10 @@ basicConstraints = CA:FALSE
 [v3_responder]
 basicConstraints = CA:FALSE
 extendedKeyUsage = OCSPSigning
+[v3_nocheck]
+basicConstraints = CA:FALSE
+extendedKeyUsage = OCSPSigning
+noCheck = ignored
 [req]
 distinguished_name = dn
 prompt = no
@@ -80,6 +91,7 @@ issue_by() { # name subject ext-section cacert cakey
 issue good rev-good v3_leaf
 issue revoked rev-revoked v3_leaf
 issue responder rev-responder v3_responder
+issue nocheck rev-nocheck-responder v3_nocheck
 issue plain rev-plain-responder v3_leaf
 
 issue_by foreign rev-foreign-responder v3_responder other.pem other.key 7001
@@ -109,20 +121,31 @@ resp ocsp-other-signed good.req other.pem other.key -resp_no_certs
 resp ocsp-foreign good.req foreign.pem foreign.key -resp_no_certs
 resp ocsp-unknown unknown.req ca.pem ca.key
 
+resp ocsp-delegated-certs good.req responder.pem responder.key
+resp ocsp-nocheck good.req nocheck.pem nocheck.key
+
 # SHA-1 CertID, as a stapled response from an older responder has.
 q openssl ocsp -sha1 -issuer ca.pem -cert good.pem -reqout good1.req
 resp ocsp-good-sha1 good1.req ca.pem ca.key
+# SHA-384, which a responder echoes when asked in it.
+q openssl ocsp -sha384 -issuer ca.pem -cert good.pem -reqout good384.req
+resp ocsp-good-sha384 good384.req ca.pem ca.key
+# No nonce asked for, so none echoed.
+q openssl ocsp -sha256 -issuer ca.pem -cert good.pem -reqout good-nn.req -no_nonce
+resp ocsp-good-no-nonce good-nn.req ca.pem ca.key
 
 der ca.pem rev-ca.der
 der other.pem rev-other-ca.der
 der good.pem rev-good.der
 der revoked.pem rev-revoked.der
 der responder.pem rev-responder.der
+der nocheck.pem rev-nocheck-responder.der
 der plain.pem rev-plain-responder.der
 der foreign.pem rev-foreign-responder.der
 der unknown.pem rev-unknown.der
 openssl crl -in ca.crl.pem -outform der -out "$OUT/rev-ca.crl"
-for r in ocsp-good ocsp-revoked ocsp-delegated ocsp-plain-delegate ocsp-other-signed ocsp-good-sha1 ocsp-foreign ocsp-unknown; do
+for r in ocsp-good ocsp-revoked ocsp-delegated ocsp-plain-delegate ocsp-other-signed ocsp-good-sha1 \
+    ocsp-foreign ocsp-unknown ocsp-delegated-certs ocsp-nocheck ocsp-good-sha384 ocsp-good-no-nonce; do
   cp "$r.resp" "$OUT/rev-$r.der"
 done
 echo "wrote $(ls "$OUT"/rev-* | wc -l) revocation fixtures to $OUT"

@@ -39,10 +39,17 @@
  *
  * Not handled: delta CRLs, indirect CRLs and CRLs partitioned by an issuing
  * distribution point (each is a critical extension that crl.h refuses, so
- * the answer is a parse error from there, not a wrong answer from here); an
- * OCSP response signed by anyone but the issuer or a responder certificate
- * the issuer signed with id-kp-OCSPSigning; and the OCSP nonce. A stapled
- * response needs no nonce; a fetched one is the caller's to protect.
+ * the answer is a parse error from there, not a wrong answer from here).
+ *
+ * OCSP is checked as RFC 6960 says: the signer is chosen by the response's
+ * ResponderID among the issuer, a responder the issuer delegated to (handed
+ * in, or carried in the response's `certs`), and responders the caller
+ * trusts locally; every CertID hash is tried; every entry for the
+ * certificate is read, and entries that disagree make the response unusable;
+ * a delegated responder's own revocation is honored (id-pkix-ocsp-nocheck,
+ * or CRLs the caller supplies); and the nonce of a request the caller sent
+ * is checked. Nothing here fetches: a response that needs a CRL for its
+ * responder says so, and which certificate, for the caller to fetch.
  */
 
 #ifndef GHOTI_IO_GCERT_REVOCATION_H
@@ -67,18 +74,36 @@ extern "C" {
 /** Default for ::GCERT_RevocationPolicy::clock_skew: five minutes, in seconds. */
 #define GCERT_REVOCATION_SKEW_DEFAULT 300
 
+/** No CRLReason was given; see ::GCERT_Revocation::reason_code. */
+#define GCERT_REVOCATION_NO_REASON (-1)
+
 /**
  * @brief What is decided, and what is tolerated.
  *
  * A zeroed struct is the default policy: **hard fail**, five minutes of
- * clock skew, and a seven-day age limit for answers that carry no
- * nextUpdate. @p clock_skew and @p max_age of 0 mean those defaults; to
- * allow no skew at all set @p clock_skew to 1.
+ * clock skew, a seven-day age limit for answers that carry no nextUpdate,
+ * an answer without nextUpdate accepted under that limit, and a nonce not
+ * required. @p clock_skew and @p max_age of 0 mean those defaults; to allow
+ * no skew at all set @p clock_skew to 1.
  */
 typedef struct GCERT_RevocationPolicy {
   int soft_fail;       ///< 0 (the default): no usable evidence refuses. Nonzero: no usable evidence accepts.
   int64_t clock_skew;  ///< Seconds a thisUpdate may be ahead of, and a nextUpdate behind, the caller's clock; 0 is the default.
   int64_t max_age;     ///< Longest an answer without nextUpdate stays fresh, in seconds; 0 is the default.
+  /**
+   * Nonzero: an OCSP answer without nextUpdate is ::GCERT_REVOCATION_STALE,
+   * as RFC 5019 4 lets a client require. 0 (the default): it is fresh for
+   * @p max_age.
+   */
+  int require_next_update;
+  /**
+   * Nonzero: when the caller sent a nonce (::GCERT_OcspOptions::nonce), an
+   * OCSP response that does not carry one is ::GCERT_REVOCATION_NONCE rather
+   * than judged by its times (RFC 5019 7.1). For responders known to honor
+   * nonces. A response checked without a nonce of the caller's, a staple
+   * among them, is never affected: nothing could have been echoed.
+   */
+  int require_nonce;
 } GCERT_RevocationPolicy;
 
 /** @brief What a piece of evidence says about the certificate. */
@@ -97,16 +122,88 @@ typedef enum GCERT_RevocationReason {
   GCERT_REVOCATION_NOT_YET_VALID,    ///< Its thisUpdate is in the future beyond the skew.
   GCERT_REVOCATION_STALE,            ///< Past its nextUpdate, or older than the age limit.
   GCERT_REVOCATION_UNKNOWN_CERT,     ///< An OCSP response that does not cover this certificate, or says unknown.
-  GCERT_REVOCATION_RESPONDER,        ///< The delegated responder is not authorised or not in force.
-  GCERT_REVOCATION_MALFORMED         ///< It could not be read far enough to answer.
+  GCERT_REVOCATION_RESPONDER,        ///< No signer the ResponderID names may answer for this issuer, or the delegated responder is revoked.
+  GCERT_REVOCATION_MALFORMED,        ///< It could not be read far enough to answer.
+  /**
+   * The response is otherwise usable, and signed by a delegated responder
+   * whose own revocation could not be established: it has no
+   * id-pkix-ocsp-nocheck and none of the CRLs supplied covers it.
+   * ::GCERT_Revocation::responder names the responder's certificate, whose
+   * cRLDistributionPoints say what to fetch. Unlike
+   * ::GCERT_REVOCATION_RESPONDER, this is a fetch away from usable.
+   */
+  GCERT_REVOCATION_RESPONDER_UNCHECKED,
+  GCERT_REVOCATION_CONFLICT,         ///< Two entries for the certificate disagree in status, revocation time or reason.
+  GCERT_REVOCATION_NONCE             ///< The nonce is not the one the caller sent, or is missing when the policy requires it.
 } GCERT_RevocationReason;
 
-/** @brief The result of checking one piece of evidence. */
+/** @brief Which key signed an OCSP response that was used. */
+typedef enum GCERT_OcspSigner {
+  GCERT_OCSP_SIGNER_NONE = 0,   ///< None was used: a CRL, or unusable evidence.
+  GCERT_OCSP_SIGNER_ISSUER,     ///< The certificate's issuer itself.
+  GCERT_OCSP_SIGNER_DELEGATED,  ///< A responder the issuer certified with id-kp-OCSPSigning.
+  GCERT_OCSP_SIGNER_LOCAL       ///< A responder the caller trusts locally (::GCERT_OcspLocalResponder).
+} GCERT_OcspSigner;
+
+/**
+ * @brief The result of checking one piece of evidence.
+ *
+ * The times are filled in whenever the answer for the certificate was found
+ * and read, which includes an answer that is stale, not yet valid, or whose
+ * responder is unchecked; they are 0 otherwise. @p expires is when the
+ * answer stops being fresh under the policy the check used: nextUpdate plus
+ * the skew, or, without nextUpdate, thisUpdate plus the age limit.
+ */
 typedef struct GCERT_Revocation {
   GCERT_RevocationStatus status;  ///< Good, revoked, or unusable.
   GCERT_RevocationReason reason;  ///< Why unusable; ::GCERT_REVOCATION_NONE otherwise.
-  int64_t revoked_at;             ///< For an OCSP revocation, when; 0 when unknown or for a CRL.
+  int64_t revoked_at;             ///< For a revocation in OCSP, when; 0 when unknown, and for a CRL.
+  int reason_code;                ///< For a revocation in OCSP, the RFC 5280 CRLReason; ::GCERT_REVOCATION_NO_REASON when absent, and for a CRL.
+  int64_t this_update;            ///< thisUpdate of the answer; 0 when not read.
+  int64_t next_update;            ///< nextUpdate of the answer; 0 when absent or not read.
+  int64_t expires;                ///< When the answer stops being fresh; 0 when not read.
+  GCERT_OcspSigner signer;        ///< Who signed the OCSP response, once its signature has verified and its entry for the certificate was read: on good, revoked, stale and unchecked answers; ::GCERT_OCSP_SIGNER_NONE otherwise, and for a CRL.
+  /**
+   * With ::GCERT_REVOCATION_RESPONDER_UNCHECKED, the delegated responder's
+   * certificate, as DER, in the response's `certs` or the caller's
+   * certificate (NULL when the caller's view has no GCERT_X509::der).
+   * Otherwise NULL.
+   */
+  const unsigned char * responder;
+  size_t responder_len;           ///< Length of @p responder.
 } GCERT_Revocation;
+
+/**
+ * @brief An OCSP responder the caller trusts for a CA, or for all of them
+ *   (RFC 6960 4.2.2.2, the first criterion: "a local configuration of OCSP
+ *   signing authority").
+ *
+ * Trusting it is the caller's statement, so nothing else is asked of it: it
+ * need not be issued by the CA, carry id-kp-OCSPSigning, be in force, or be
+ * checked for revocation.
+ */
+typedef struct GCERT_OcspLocalResponder {
+  const GCERT_X509 * responder;  ///< The responder's certificate: its subject and key are what the ResponderID and the signature are checked against.
+  const GCERT_X509 * for_ca;     ///< The CA it may answer for, matched by the same TBSCertificate, byte for byte; NULL for every CA.
+} GCERT_OcspLocalResponder;
+
+/**
+ * @brief What ::gcert_ocsp_check is told besides the response. A zeroed
+ *   struct, or NULL, is the defaults: the default policy and limits, no
+ *   responder beyond the issuer and the response's `certs`, no local
+ *   responders, no nonce, and no CRLs for a responder.
+ */
+typedef struct GCERT_OcspOptions {
+  const GCERT_RevocationPolicy * policy;  ///< NULL for the defaults.
+  const GCERT_Limits * limits;            ///< NULL for the defaults; ::GCERT_Limits::max_ocsp_singles and ::GCERT_Limits::max_ocsp_certs are read.
+  const GCERT_X509 * responder;           ///< A delegated responder's certificate the caller holds, tried before the response's `certs`; NULL for none.
+  const GCERT_OcspLocalResponder * local_responders; ///< Locally trusted responders; NULL only when @p local_count is 0.
+  size_t local_count;                     ///< Number of @p local_responders.
+  const unsigned char * nonce;            ///< The nonce the request carried, which the response must echo; NULL for none.
+  size_t nonce_len;                       ///< Length of @p nonce, 1 to ::GCERT_OCSP_NONCE_MAX; 0 when @p nonce is NULL.
+  const GCERT_Crl * const * responder_crls; ///< Parsed CRLs that may cover a delegated responder; NULL only when @p responder_crl_count is 0.
+  size_t responder_crl_count;             ///< Number of @p responder_crls.
+} GCERT_OcspOptions;
 
 /** @brief Fill @p policy with the defaults. */
 GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
@@ -119,7 +216,11 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * issuer whose name was re-encoded still matches, and one that cannot be
  * compared does not); that @p issuer may sign lists (cRLSign when keyUsage is
  * present, and a CA when basicConstraints is); that its key signed it; that
- * it is fresh at @p now; and then whether the serial is on it.
+ * it is fresh at @p now; and then whether the serial is on it. A usable
+ * list's thisUpdate, nextUpdate and expiry are reported in @p out. The date
+ * and reason of a listed certificate are not read yet:
+ * GCERT_Revocation::revoked_at is 0 and GCERT_Revocation::reason_code is
+ * ::GCERT_REVOCATION_NO_REASON.
  *
  * @param policy NULL for the defaults.
  * @param out Always written. Not NULL.
@@ -132,26 +233,73 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 *
 /**
  * @brief Check @p cert against an OCSP response.
  *
- * The response must be signed by @p issuer or, when @p responder is not NULL,
- * by @p responder, which must itself be signed by @p issuer, in force at
- * @p now, and carry extendedKeyUsage id-kp-OCSPSigning (a certificate with no
- * extendedKeyUsage is not a responder, whatever ::gcert_x509_purpose says
- * about it). The CertID is looked up with SHA-256 and then SHA-1, since
- * responders echo the hash of the request they were sent, and its issuer
- * name hash over both @p cert's issuer field and @p issuer's subject when
- * their encodings differ (RFC 6960 4.1.1 hashes the issuer's name, which
- * both are). Freshness is
- * thisUpdate against the skew and nextUpdate, or the age limit when there is
- * no nextUpdate. A status of unknown is unusable, not good.
+ * In this order, and the first that fails is the reason:
  *
- * @param responder NULL when @p issuer signed the response.
- * @param policy NULL for the defaults.
+ * 1. @p cert names @p issuer as its issuer (::GCERT_REVOCATION_WRONG_ISSUER),
+ *    and a nonce the response carries is well formed
+ *    (::GCERT_REVOCATION_MALFORMED; see ::gcert_ocsp_nonce).
+ * 2. **The signer**, chosen by the ResponderID (byName compared as RFC 5280
+ *    7.1 compares names, byKey as the SHA-1 of the candidate's key bits); a
+ *    certificate the ResponderID does not name is never tried. The
+ *    candidates, in order (RFC 6960 4.2.2.2):
+ *    - a local responder whose @p for_ca is NULL or is @p issuer, as is;
+ *    - @p issuer itself, which must be allowed to sign
+ *      (::GCERT_REVOCATION_CANNOT_SIGN when basicConstraints says it is not a
+ *      CA);
+ *    - a delegated responder: ::GCERT_OcspOptions::responder, then the
+ *      response's `certs` (at most GCERT_Limits::max_ocsp_certs, or
+ *      ::GCERT_ERR_LIMIT). It must be signed by @p issuer's key, name
+ *      @p issuer as its issuer, carry extendedKeyUsage id-kp-OCSPSigning (a
+ *      certificate with no extendedKeyUsage is not a responder), and be in
+ *      force at @p now within the clock skew either side.
+ *
+ *    The first whose key verifies the response's signature signs it.
+ *    ::GCERT_REVOCATION_BAD_SIGNATURE when some candidate qualified and none
+ *    verified; ::GCERT_REVOCATION_RESPONDER when none qualified.
+ * 3. **A delegated responder's own revocation** (RFC 6960 4.2.2.2.1): with
+ *    id-pkix-ocsp-nocheck it is trusted for its validity. Otherwise each of
+ *    ::GCERT_OcspOptions::responder_crls that ::gcert_crl_check can use for
+ *    it decides: revoked on any is ::GCERT_REVOCATION_RESPONDER. When none
+ *    can be used, the response is judged on through step 6 and then, if it
+ *    would have been usable, is ::GCERT_REVOCATION_RESPONDER_UNCHECKED, with
+ *    ::GCERT_Revocation::responder set: a CRL away from usable, and only
+ *    then. No OCSP is asked about a responder, so this never recurses.
+ *    Local responders and the issuer are not checked here.
+ * 4. **The nonce** (RFC 8954, RFC 5019 4 and 7.1): with
+ *    ::GCERT_OcspOptions::nonce, a response nonce that differs is
+ *    ::GCERT_REVOCATION_NONCE; a response without one is judged by its times,
+ *    unless GCERT_RevocationPolicy::require_nonce makes that
+ *    ::GCERT_REVOCATION_NONCE too. Without a nonce of the caller's, the
+ *    response's is not compared with anything.
+ * 5. **The entries.** Every SingleResponse is walked (at most
+ *    GCERT_Limits::max_ocsp_singles; more is ::GCERT_ERR_LIMIT and
+ *    ::GCERT_REVOCATION_MALFORMED), and every one whose CertID is @p cert's
+ *    under any of SHA-1, SHA-256, SHA-384 and SHA-512 is read: responders
+ *    echo the hash of the request they were sent. The issuer-name hash may be
+ *    over @p cert's issuer field or @p issuer's subject when their encodings
+ *    differ (RFC 6960 4.1.1 hashes the issuer's name, which both are). Two
+ *    matches that disagree in status, revocation time or reason are
+ *    ::GCERT_REVOCATION_CONFLICT; matches that agree are one answer, with the
+ *    latest thisUpdate and the earliest nextUpdate among them. No match is
+ *    ::GCERT_REVOCATION_UNKNOWN_CERT; so is a status of unknown, which is
+ *    unusable, not good. A critical singleExtension this library does not
+ *    understand on a matching entry is ::GCERT_REVOCATION_MALFORMED.
+ * 6. **Freshness:** thisUpdate against the skew and nextUpdate, or the age
+ *    limit when there is no nextUpdate (::GCERT_REVOCATION_STALE when
+ *    GCERT_RevocationPolicy::require_next_update is set).
+ *
+ * @param issuer The certificate's issuer. Not NULL.
+ * @param opt NULL for the defaults; see ::GCERT_OcspOptions.
  * @param out Always written. Not NULL.
- * @return ::GCERT_OK, or ::GCERT_ERR_INVALID.
+ * @return ::GCERT_OK; ::GCERT_ERR_LIMIT when the response has more entries
+ *   or certificates than the limits allow (and @p out says
+ *   ::GCERT_REVOCATION_MALFORMED); ::GCERT_ERR_INVALID for a malformed call
+ *   (a NULL argument, a count without its array, a nonce longer than
+ *   ::GCERT_OCSP_NONCE_MAX); or ::GCERT_ERR_INTERNAL when a hash fails.
  */
 GCERT_API GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp,
-    const GCERT_X509 * issuer, const GCERT_X509 * responder, const GCERT_X509 * cert,
-    int64_t now, const GCERT_RevocationPolicy * policy, GCERT_Revocation * out);
+    const GCERT_X509 * issuer, const GCERT_X509 * cert, int64_t now,
+    const GCERT_OcspOptions * opt, GCERT_Revocation * out);
 
 /**
  * @brief Decide, from everything the caller found, whether to go on.
