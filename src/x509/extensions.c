@@ -71,13 +71,22 @@ GCERT_Result gcert_ext_general_name_ok(const GCERT_Der * gn) {
   switch (gn->number) {
     case GCERT_SAN_OTHER:
     case GCERT_SAN_X400:
-    case GCERT_SAN_DIRECTORY:
     case GCERT_SAN_EDI:
       return gn->constructed == 1 ? GCERT_OK : GCERT_ERR_CORRUPT;
+    case GCERT_SAN_DIRECTORY: {
+      /* [4] EXPLICIT Name: exactly one SEQUENCE, nothing after it. */
+      GCERT_Der name;
+      if (gn->constructed != 1 || whole(gn->value, gn->value_len, &name) != GCERT_OK ||
+          !gcert_der_is(&name, GCERT_DER_UNIVERSAL, 1, 16)) {
+        return GCERT_ERR_CORRUPT;
+      }
+      return GCERT_OK;
+    }
     case GCERT_SAN_EMAIL:
     case GCERT_SAN_DNS:
     case GCERT_SAN_URI:
-      if (gn->constructed != 0) {
+      /* An empty mailbox, host or URI names nothing. */
+      if (gn->constructed != 0 || gn->value_len == 0) {
         return GCERT_ERR_CORRUPT;
       }
       for (i = 0; i < gn->value_len; i++) {
@@ -97,9 +106,10 @@ GCERT_Result gcert_ext_general_name_ok(const GCERT_Der * gn) {
       return gcert_der_oid_ok(&oid) == GCERT_OK ? GCERT_OK : GCERT_ERR_CORRUPT;
     }
     default:
-      /* iPAddress: primitive. Its length is a constraint's business or a
-       * matcher's, not the syntax's. */
-      return gn->constructed == 0 ? GCERT_OK : GCERT_ERR_CORRUPT;
+      /* iPAddress: an IPv4 or IPv6 address. The 8- and 32-octet forms are
+       * a name constraint's, and none of these extensions holds one. */
+      return gn->constructed == 0 && (gn->value_len == 4 || gn->value_len == 16)
+          ? GCERT_OK : GCERT_ERR_CORRUPT;
   }
 }
 
@@ -298,8 +308,7 @@ static GCERT_Result rdn_ok(const GCERT_Der * rdn) {
   return GCERT_OK;
 }
 
-/* ReasonFlags, [1] IMPLICIT BIT STRING, read as keyUsage is: one or two
- * octets. Bit n of the result is the BIT STRING's bit n, which ASN.1 counts
+/* ReasonFlags, [1] IMPLICIT BIT STRING: at most two octets, in DER. Bit n of the result is the BIT STRING's bit n, which ASN.1 counts
  * from the first octet's most significant end; past aACompromise (bit 8)
  * nothing is defined, and a set bit there is malformed. */
 static GCERT_Result reasons_read(const GCERT_Der * field, unsigned * reasons) {
@@ -315,7 +324,15 @@ static GCERT_Result reasons_read(const GCERT_Der * field, unsigned * reasons) {
   bits.tag_class = GCERT_DER_UNIVERSAL;
   bits.number = 3;
   if (gcert_der_bit_payload(&bits, &payload, &payload_len) != GCERT_OK ||
-      payload_len == 0 || payload_len > 2) {
+      payload_len > 2) {
+    return GCERT_ERR_CORRUPT;
+  }
+  /* X.690 11.2.2: a named bit list in DER has its trailing zero bits
+   * removed, so the last bit encoded is a 1. That refuses a trailing zero
+   * octet, and an unused-bits count smaller than it could be. No bits at
+   * all is the empty list, encoded as the one octet 00. */
+  if (payload_len != 0 &&
+      (payload[payload_len - 1u] & (1u << field->value[0])) == 0) {
     return GCERT_ERR_CORRUPT;
   }
   out = 0;

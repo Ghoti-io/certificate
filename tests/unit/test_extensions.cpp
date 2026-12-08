@@ -376,6 +376,8 @@ TEST(Extensions, EveryReasonBitLandsWhereTheRfcNumbersIt) {
     {{0x81, 0x02, 0x02, 0x0c}, GCERT_DP_REASON_SUPERSEDED | GCERT_DP_REASON_CESSATION_OF_OPERATION},
     {{0x81, 0x02, 0x04, 0x10}, GCERT_DP_REASON_AFFILIATION_CHANGED},
     {{0x81, 0x03, 0x07, 0xff, 0x80}, 0x1ffu},
+    /* The empty list, the one octet X.690 11.2.2 leaves it: no reasons. */
+    {{0x81, 0x01, 0x00}, 0u},
   };
   for (const Case & k : cases) {
     Bytes der = raw({ext(kOidCdp,
@@ -415,7 +417,11 @@ TEST(Extensions, ADistributionPointMustNameAListOrItsIssuer) {
     {"constructed reasons", seq({full, tlv(0xa1, Bytes{0x03, 0x02, 0x05, 0x60})})},
     {"reasons of three octets", seq({full, Bytes{0x81, 0x04, 0x00, 0x60, 0x00, 0x01}})},
     {"reasons bit 9", seq({full, Bytes{0x81, 0x03, 0x06, 0x00, 0x40}})},
-    {"empty reasons", seq({full, Bytes{0x81, 0x01, 0x00}})},
+    /* X.690 11.2.2: a named bit list ends on a 1 bit. */
+    {"reasons ending in a zero octet", seq({full, Bytes{0x81, 0x02, 0x00, 0x00}})},
+    {"reasons with a trailing zero octet", seq({full, Bytes{0x81, 0x03, 0x00, 0x60, 0x00}})},
+    {"reasons with trailing zero bits", seq({full, Bytes{0x81, 0x02, 0x00, 0x60}})},
+    {"reasons with an empty list's unused count", seq({full, Bytes{0x81, 0x01, 0x07}})},
     {"reasons with a set unused bit", seq({full, Bytes{0x81, 0x02, 0x05, 0x61}})},
     {"empty relative name", seq({tlv(0xa0, tlv(0xa1, Bytes{}))})},
     {"primitive relative name", seq({tlv(0xa0, tlv(0x81, Bytes{0x01}))})},
@@ -433,10 +439,16 @@ TEST(Extensions, ADistributionPointMustNameAListOrItsIssuer) {
       GCERT_X509 c;
       EXPECT_EQ(parse(raw({ext(oid, value)}), &c), GCERT_ERR_CORRUPT) << k.what;
       c = blank();
-      c.crl_dp = value.data();
-      c.crl_dp_len = value.size();
+      const unsigned which = oid == kOidCdp ? GCERT_X509_CDP : GCERT_X509_FRESHEST_CRL;
+      if (which == GCERT_X509_CDP) {
+        c.crl_dp = value.data();
+        c.crl_dp_len = value.size();
+      } else {
+        c.freshest_crl = value.data();
+        c.freshest_crl_len = value.size();
+      }
       GCERT_Result last = GCERT_OK;
-      EXPECT_TRUE(dps(c, GCERT_X509_CDP, &last).empty()) << k.what;
+      EXPECT_TRUE(dps(c, which, &last).empty()) << k.what;
       EXPECT_EQ(last, GCERT_ERR_CORRUPT) << k.what;
     }
   }
@@ -468,6 +480,19 @@ TEST(Extensions, AGeneralNameIsHeldToItsChoice) {
     {"registeredID ending mid-arc", tlv(0x88, Bytes{0x2b, 0x86})},
     {"empty registeredID", tlv(0x88, Bytes{})},
     {"constructed registeredID", tlv(0xa8, tlv(0x06, Bytes{0x2b}))},
+    /* directoryName is one Name, a SEQUENCE, and nothing after it. */
+    {"directoryName with trailing bytes", tlv(0xa4, cat({pki::name("x"), Bytes{0x05, 0x00}}))},
+    {"directoryName holding a SET", tlv(0xa4, tlv(0x31, Bytes{}))},
+    {"empty directoryName", tlv(0xa4, Bytes{})},
+    {"directoryName holding two Names", tlv(0xa4, cat({pki::name("x"), pki::name("y")}))},
+    /* iPAddress is four octets or sixteen. */
+    {"iPAddress of 0 octets", tlv(0x87, Bytes{})},
+    {"iPAddress of 5 octets", tlv(0x87, Bytes{192, 0, 2, 1, 0})},
+    {"iPAddress of 8 octets", tlv(0x87, Bytes{192, 0, 2, 1, 255, 255, 255, 0})},
+    /* The IA5String choices are not empty. */
+    {"empty rfc822Name", tlv(0x81, Bytes{})},
+    {"empty dNSName", tlv(0x82, Bytes{})},
+    {"empty URI", tlv(0x86, Bytes{})},
   };
   for (const Case & k : cases) {
     GCERT_X509 c;
@@ -491,6 +516,12 @@ TEST(Extensions, AGeneralNameIsHeldToItsChoice) {
       pki::gn_dir(pki::name("d")), tlv(0xa5, Bytes{0x30, 0x00}),
       pki::gn_uri("http://b.example/"), pki::gn_ip(Bytes{192, 0, 2, 1}),
       pki::gn_rid(Bytes{0x2a, 0x03, 0x04})});
+  /* An empty Name is still one SEQUENCE, and a sixteen-octet address is
+   * IPv6. */
+  Bytes edges = cat({tlv(0xa4, Bytes{0x30, 0x00}), pki::gn_ip(Bytes(16, 0x20))});
+  GCERT_Result edge_last = GCERT_OK;
+  EXPECT_EQ(names(edges.data(), edges.size(), &edge_last).size(), 2u);
+  EXPECT_EQ(edge_last, GCERT_ERR_FORMAT);
   GCERT_Result last = GCERT_OK;
   std::vector<Name> n = names(all.data(), all.size(), &last);
   EXPECT_EQ(last, GCERT_ERR_FORMAT);
@@ -635,6 +666,23 @@ TEST(Extensions, ASecondCopyOfAnyOfTheFiveIsMalformed) {
   /* All five once each is fine. */
   GCERT_X509 c;
   EXPECT_EQ(parse(raw({once[0], once[1], once[2], once[3], once[4]}), &c), GCERT_OK);
+}
+
+TEST(Extensions, ASecondCopyOfAnUnknownExtensionIsMalformed) {
+  /* RFC 5280 4.2: "MUST NOT include more than one instance of a particular
+   * extension", known or not, critical or not. */
+  const Bytes unknown = ext(Bytes{0x2a, 0x03, 0x04}, Bytes{0x05, 0x00});
+  const Bytes other = ext(Bytes{0x2a, 0x03, 0x05}, Bytes{0x05, 0x00});
+  const Bytes nocheck = ext(kOidNocheck, Bytes{0x05, 0x00});
+  GCERT_X509 c;
+  EXPECT_EQ(parse(raw({unknown}), &c), GCERT_OK);
+  EXPECT_EQ(parse(raw({unknown, other}), &c), GCERT_OK);
+  EXPECT_EQ(parse(raw({unknown, unknown}), &c), GCERT_ERR_CORRUPT);
+  /* Apart, and with a different value: it is the extnID that repeats. */
+  EXPECT_EQ(parse(raw({unknown, nocheck, ext(Bytes{0x2a, 0x03, 0x04}, Bytes{0x04, 0x00})}), &c),
+      GCERT_ERR_CORRUPT);
+  /* An OID that is a prefix of another is a different OID. */
+  EXPECT_EQ(parse(raw({ext(Bytes{0x2a, 0x03}, Bytes{0x05, 0x00}), unknown}), &c), GCERT_OK);
 }
 
 /* --- The iterators' contract --------------------------------------------- */
@@ -939,6 +987,19 @@ TEST(MustStaple, TheAnchorConstrainsAsNameConstraintsDo) {
   EXPECT_EQ(path(cert("leaf", "mid", kLeaf, kMid, false, &f5), {good_mid}, anchor), GCERT_OK);
 }
 
+TEST(MustStaple, ASelfIssuedIntermediateIsNotExempt) {
+  /* RFC 7633 4.2.2 names no exception for a self-issued certificate, as
+   * RFC 5280 does for name constraints: a re-keyed CA under an anchor that
+   * lists a feature must list it too. */
+  const Bytes f5 = features({5});
+  const Bytes anchor = cert("root", "root", kRoot, kRoot, true, &f5);
+  const Bytes leaf = cert("leaf", "root", kLeaf, kMid, false, &f5);
+  const Bytes rekeyed = cert("root", "root", kMid, kRoot, true, nullptr);
+  EXPECT_EQ(path(leaf, {rekeyed}, anchor), GCERT_ERR_MISMATCH);
+  const Bytes rekeyed_listing = cert("root", "root", kMid, kRoot, true, &f5);
+  EXPECT_EQ(path(leaf, {rekeyed_listing}, anchor), GCERT_OK);
+}
+
 TEST(MustStaple, AnIssuerThatListsNothingConstrainsNothing) {
   const Bytes none_listed = features({});
   const Bytes anchor = cert("root", "root", kRoot, kRoot, true, nullptr);
@@ -987,6 +1048,8 @@ TEST(IssueExtensions, ExtrasThatDoNotParseAreRefusedAndTheOutputWiped) {
     {"a second subjectAltName", pki::san_extension({pki::gn_dns("b.example")})},
     {"not an Extension at all", Bytes{0x05}},
     {"an unknown critical extension", ext(Bytes{0x2a, 0x03, 0x04}, Bytes{0x05, 0x00}, true)},
+    {"an unknown extension twice", cat({ext(Bytes{0x2a, 0x03, 0x04}, Bytes{0x05, 0x00}),
+        ext(Bytes{0x2a, 0x03, 0x04}, Bytes{0x05, 0x00})})},
   };
   for (const Case & kase : cases) {
     GCERT_X509_Tbs tbs;

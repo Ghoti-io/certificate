@@ -137,7 +137,7 @@ SELFTEST_EXCLUDED = {
     "chain": "a search whose verdict is gcert_x509_path's; its tests build hierarchies",
     "policy": "a tree over a path's own certificates; its known answers are PKITS 4.8 to 4.12 and the hierarchies test_certificate_policies.cpp builds",
     "trust": "a container of caller-supplied certificates; nothing here has a known answer of its own",
-    "general_names": "a walk over a value the certificate parser has already checked; its known answers are an OpenSSL-made fixture and the encodings test_extensions.cpp builds",
+    "general_names": "takes the caller's bytes and validates them itself, so it needs no parser before it; but it decodes and writes nothing a self test could compare, and its known answers are an OpenSSL-made fixture and the encodings test_extensions.cpp builds",
 }
 
 
@@ -227,8 +227,14 @@ def main():
         "gcert_key_matches", "gcert_key_public", "gcert_key_scheme_fits", "gcert_key_sign",
         "gcert_key_scheme_fits_tls12", "gcert_key_sign_tls12",
         "gcert_x509_verify_signature_tls12",
-        "gcert_x509_aia_next", "gcert_x509_crl_dp_next",
-        "gcert_x509_tls_feature_next", "gcert_general_names_next",
+        # The three extension walks match the x509 row by prefix: each reads
+        # a value gcert_x509_parse has already checked, and x509's known
+        # answers (x509.vec, and the OpenSSL-made rev-ext.der) are theirs.
+        "gcert_x509_aia_next",          # authorityInfoAccess, RFC 5280 4.2.2.1
+        "gcert_x509_crl_dp_next",       # cRLDistributionPoints and freshestCRL, 4.2.1.13 and 4.2.1.15
+        "gcert_x509_tls_feature_next",  # the TLS feature extension, RFC 7633
+        # Its own row, general_names, excused from the self test above.
+        "gcert_general_names_next",
     }
     clean = classify(present, rows)
     if clean:

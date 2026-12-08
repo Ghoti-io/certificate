@@ -274,6 +274,10 @@ typedef struct GCERT_X509 {
 /**
  * @brief Parse one certificate.
  *
+ * Any extension present twice, known or not, critical or not, is
+ * ::GCERT_ERR_CORRUPT (RFC 5280 4.2). A critical extension this parser does
+ * not recognize is ::GCERT_ERR_UNSUPPORTED.
+ *
  * @param der DER encoding. NULL only when @p len is 0.
  * @param len Length of @p der. Above ::GCERT_X509_DER_MAX is
  *   ::GCERT_ERR_LIMIT.
@@ -724,9 +728,13 @@ GCERT_API GCERT_Result gcert_x509_eku_next(const GCERT_X509 * cert,
  * than ::gcert_x509_san_next, which is not changed): a context-specific tag
  * 0 to 8, the `GCERT_SAN_*` choices in identity.h; otherName, x400Address,
  * directoryName and ediPartyName constructed and the rest primitive;
- * rfc822Name, dNSName and uniformResourceIdentifier ASCII (every byte below
- * 0x80); a registeredID a well-formed OID. A GeneralNames holds at least
- * one. Walk one with ::gcert_general_names_next.
+ * directoryName's content exactly one SEQUENCE (a Name, which is not
+ * otherwise decoded), whole, with nothing after it; rfc822Name, dNSName and
+ * uniformResourceIdentifier not empty and ASCII (every byte below 0x80); an
+ * iPAddress 4 or 16 octets; a registeredID a well-formed OID. otherName,
+ * x400Address and ediPartyName are not checked beyond their tag. A
+ * GeneralNames holds at least one. Walk one with
+ * ::gcert_general_names_next.
  */
 
 /** authorityInfoAccess accessMethod: id-ad-ocsp, 1.3.6.1.5.5.7.48.1. */
@@ -747,7 +755,7 @@ typedef struct GCERT_AccessDescription {
   size_t method_oid_len;          ///< Length of @p method_oid, at least 1.
   unsigned location_choice;       ///< accessLocation's GeneralName choice, a `GCERT_SAN_*` number (identity.h); a URL is ::GCERT_SAN_URI (6).
   const unsigned char * location; ///< accessLocation's content octets, as ::gcert_general_names_next reports a value.
-  size_t location_len;            ///< Length of @p location; may be 0.
+  size_t location_len;            ///< Length of @p location; 0 only for an otherName, x400Address or ediPartyName.
 } GCERT_AccessDescription;
 
 /**
@@ -832,8 +840,11 @@ typedef struct GCERT_DistPoint {
  * distributionPoint is a CHOICE of fullName [0] (a GeneralNames) and
  * nameRelativeToCRLIssuer [1] (an RDN: at least one AttributeTypeAndValue,
  * in DER's SET OF order), exactly one, with nothing after. reasons is a
- * BIT STRING read by the rules keyUsage is read by, so it holds one or two
- * octets, and a bit above 8 set is malformed. A DistributionPoint with
+ * BIT STRING, a named bit list in DER: no more than two octets, the
+ * unused bits zero, and the last octet's lowest used bit set (X.690 11.2.2),
+ * except for the empty list, the single octet 00. A bit above 8 set is
+ * malformed. GCERT_DistPoint::reasons of 0 with GCERT_DistPoint::reasons_set
+ * of 1 is that empty list: a point that names no reasons. A DistributionPoint with
  * neither a distributionPoint nor a cRLIssuer is malformed: section
  * 4.2.1.13 says it MUST hold one of them. The walk follows the rules above
  * ::gcert_x509_aia_next.
@@ -956,9 +967,12 @@ typedef struct GCERT_X509_Signer {
  * @p tbs->extensions, as given. Nothing else is written.
  *
  * The certificate is parsed with ::gcert_x509_parse before it is returned,
- * and one that does not parse (a malformed or duplicated extension among
- * @p tbs->extensions, say) is ::GCERT_ERR_INVALID with the output wiped. So
- * a result of ::GCERT_OK always parses.
+ * and a certificate that parse refuses is ::GCERT_ERR_INVALID with the
+ * output wiped, whatever parse returned: a malformed extension, any
+ * extension present twice (known or not, critical or not), a critical
+ * extension parse does not recognize, and anything parse reports as
+ * ::GCERT_ERR_LIMIT or ::GCERT_ERR_UNSUPPORTED. So a result of ::GCERT_OK
+ * always parses.
  *
  * @param out The certificate. Wiped on failure.
  * @param out_len Receives the certificate length.

@@ -129,9 +129,12 @@ GCERT_API GCERT_Result gcert_x509_san_next(const GCERT_X509 * cert, size_t * cur
  * outputs and @p *cursor are left as they were.
  *
  * Each entry is held to the GeneralName rules given there, which are
- * stricter than ::gcert_x509_san_next's: the constructed bit must be the
- * choice's, rfc822Name, dNSName and uniformResourceIdentifier are ASCII, and
- * a registeredID is a well-formed OID. An empty GeneralNames (@p names_len
+ * stricter than ::gcert_x509_san_next's, and are all that is checked: the
+ * tag is context-specific 0 to 8 and its constructed bit is the choice's; a
+ * directoryName holds exactly one SEQUENCE and nothing after it;
+ * rfc822Name, dNSName and uniformResourceIdentifier are not empty and are
+ * ASCII; an iPAddress is 4 or 16 octets; and a registeredID is a
+ * well-formed OID. An empty GeneralNames (@p names_len
  * of 0) is ::GCERT_ERR_CORRUPT: the type is `SIZE (1..MAX)`.
  *
  * @param choice Receives the entry's `GCERT_SAN_*` choice number.

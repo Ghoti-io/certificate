@@ -465,6 +465,42 @@ static GCERT_Result parse_aki(const unsigned char * p, size_t n, GCERT_X509 * ou
   return GCERT_OK;
 }
 
+/* RFC 5280 4.2: "A certificate MUST NOT include more than one instance of
+ * a particular extension." True when an extension before @p end in the
+ * Extensions contents @p body has the extnID @p oid. Every extension before
+ * this one has already been read whole by parse_extensions, so the walk
+ * cannot fail.
+ *
+ * The bound: this compares each extension's OID with every earlier one, so
+ * a certificate is quadratic in its extension count. An Extension is at
+ * least 7 bytes and a certificate at most GCERT_X509_DER_MAX, so there are
+ * at most 9,362 of them, and so at most about 44 million comparisons of a
+ * few bytes each. A real certificate carries about ten. */
+static int extension_repeated(const unsigned char * body, const unsigned char * end,
+    const GCERT_Der * oid) {
+  const unsigned char * cursor = body;
+  size_t left = (size_t)(end - body);
+
+  while (left != 0) {
+    GCERT_Der ext;
+    GCERT_Der earlier;
+    const unsigned char * ep;
+    size_t eleft;
+    if (gcert_der_next(&cursor, &left, &ext) != GCERT_OK) {
+      return 1;
+    }
+    ep = ext.value;
+    eleft = ext.value_len;
+    if (gcert_der_next(&ep, &eleft, &earlier) != GCERT_OK) {
+      return 1;
+    }
+    if (gcert_der_eq(earlier.value, earlier.value_len, oid->value, oid->value_len)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static GCERT_Result parse_extensions(const unsigned char * p, size_t n,
     GCERT_X509 * out) {
   GCERT_Der seq;
@@ -491,6 +527,7 @@ static GCERT_Result parse_extensions(const unsigned char * p, size_t n,
     size_t eleft;
     int critical;
     unsigned flag;
+    const unsigned char * here = cursor;
     result = gcert_der_next(&cursor, &left, &ext);
     if (result != GCERT_OK || !gcert_der_is(&ext, GCERT_DER_UNIVERSAL, 1, 16)) {
       return GCERT_ERR_CORRUPT;
@@ -498,7 +535,8 @@ static GCERT_Result parse_extensions(const unsigned char * p, size_t n,
     ep = ext.value;
     eleft = ext.value_len;
     result = gcert_der_next(&ep, &eleft, &oid);
-    if (result != GCERT_OK || gcert_der_oid_ok(&oid) != GCERT_OK) {
+    if (result != GCERT_OK || gcert_der_oid_ok(&oid) != GCERT_OK ||
+        extension_repeated(seq.value, here, &oid)) {
       return GCERT_ERR_CORRUPT;
     }
     critical = 0;
