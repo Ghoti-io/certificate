@@ -472,10 +472,10 @@ static GCERT_Result parse_aki(const unsigned char * p, size_t n, GCERT_X509 * ou
  * cannot fail.
  *
  * The bound: this compares each extension's OID with every earlier one, so
- * a certificate is quadratic in its extension count. An Extension is at
- * least 7 bytes and a certificate at most GCERT_X509_DER_MAX, so there are
- * at most 9,362 of them, and so at most about 44 million comparisons of a
- * few bytes each. A real certificate carries about ten. */
+ * a certificate is quadratic in its extension count. parse_extensions
+ * refuses more than GCERT_X509_EXTENSIONS_MAX (256) before calling this, so
+ * there are at most 256 * 255 / 2 = 32,640 comparisons of a few bytes each.
+ * A real certificate carries well under 30. */
 static int extension_repeated(const unsigned char * body, const unsigned char * end,
     const GCERT_Der * oid) {
   const unsigned char * cursor = body;
@@ -518,6 +518,21 @@ static GCERT_Result parse_extensions(const unsigned char * p, size_t n,
   seen = 0;
   if (left == 0) {
     return GCERT_ERR_CORRUPT;
+  }
+  /* Count first, so a certificate over the cap costs one linear pass and no
+   * comparisons. A malformed element ends the count; the walk below reports
+   * it. */
+  {
+    const unsigned char * count_cursor = cursor;
+    size_t count_left = left;
+    size_t count = 0;
+    GCERT_Der any;
+    while (count_left != 0 &&
+        gcert_der_next(&count_cursor, &count_left, &any) == GCERT_OK) {
+      if (++count > GCERT_X509_EXTENSIONS_MAX) {
+        return GCERT_ERR_LIMIT;
+      }
+    }
   }
   while (left != 0) {
     GCERT_Der ext;

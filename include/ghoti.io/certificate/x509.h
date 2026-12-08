@@ -55,6 +55,9 @@ extern "C" {
 /** Largest certificate this parser will read. */
 #define GCERT_X509_DER_MAX 65536u
 
+/** Most extensions a certificate may carry; more is ::GCERT_ERR_LIMIT. */
+#define GCERT_X509_EXTENSIONS_MAX 256u
+
 /** Intermediates ::gcert_x509_path will walk, not counting the leaf or the anchor. */
 #define GCERT_X509_CHAIN_MAX 16u
 
@@ -276,7 +279,11 @@ typedef struct GCERT_X509 {
  *
  * Any extension present twice, known or not, critical or not, is
  * ::GCERT_ERR_CORRUPT (RFC 5280 4.2). A critical extension this parser does
- * not recognize is ::GCERT_ERR_UNSUPPORTED.
+ * not recognize is ::GCERT_ERR_UNSUPPORTED. More than
+ * ::GCERT_X509_EXTENSIONS_MAX extensions is ::GCERT_ERR_LIMIT, decided
+ * before any extension is compared with another: real certificates carry
+ * well under 30, and the cap bounds the repeat check at 32,640 comparisons
+ * of two OIDs.
  *
  * @param der DER encoding. NULL only when @p len is 0.
  * @param len Length of @p der. Above ::GCERT_X509_DER_MAX is

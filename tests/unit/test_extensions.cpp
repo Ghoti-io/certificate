@@ -668,6 +668,52 @@ TEST(Extensions, ASecondCopyOfAnyOfTheFiveIsMalformed) {
   EXPECT_EQ(parse(raw({once[0], once[1], once[2], once[3], once[4]}), &c), GCERT_OK);
 }
 
+/* @p n distinct minimal extensions, 11 bytes each:
+ * 30 09 06 03 2a 8x yy 04 02 05 00, OIDs 1.2.(128 x + yy). */
+std::vector<Bytes> minimal_extensions(size_t n) {
+  std::vector<Bytes> out;
+  for (size_t i = 0; i < n; i++) {
+    out.push_back(ext(Bytes{0x2a, static_cast<unsigned char>(0x81 + i / 128),
+        static_cast<unsigned char>(i % 128)}, Bytes{0x05, 0x00}));
+  }
+  return out;
+}
+
+TEST(Extensions, AtMostTheCapOfExtensions) {
+  GCERT_X509 c;
+  std::vector<Bytes> e = minimal_extensions(GCERT_X509_EXTENSIONS_MAX + 1u);
+  ASSERT_EQ(e[0].size(), 11u);
+  std::vector<Bytes> at_cap(e.begin(), e.end() - 1);
+  const Bytes cap = pki::raw_cert(pki::name("leaf"), pki::name("ca"), pki::key(1),
+      pki::key(2), at_cap);
+  EXPECT_EQ(parse(cap, &c), GCERT_OK);
+  EXPECT_EQ(parse(pki::raw_cert(pki::name("leaf"), pki::name("ca"), pki::key(1),
+      pki::key(2), e), &c), GCERT_ERR_LIMIT);
+  /* The count is decided before any comparison: a repeat over the cap is
+   * the limit, and under it the repeat. */
+  e.back() = e.front();
+  EXPECT_EQ(parse(pki::raw_cert(pki::name("leaf"), pki::name("ca"), pki::key(1),
+      pki::key(2), e), &c), GCERT_ERR_LIMIT);
+  at_cap.back() = at_cap.front();
+  EXPECT_EQ(parse(pki::raw_cert(pki::name("leaf"), pki::name("ca"), pki::key(1),
+      pki::key(2), at_cap), &c), GCERT_ERR_CORRUPT);
+}
+
+TEST(Extensions, TheRepeatCheckIsBoundedByTheCap) {
+  /* At the cap the pairwise check is 32,640 comparisons, well under a
+   * millisecond a parse; the budget is far from that, and a quadratic
+   * check past the cap fails AtMostTheCapOfExtensions first. */
+  const Bytes der = pki::raw_cert(pki::name("leaf"), pki::name("ca"), pki::key(1),
+      pki::key(2), minimal_extensions(GCERT_X509_EXTENSIONS_MAX));
+  GCERT_X509 c;
+  auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 100; i++) {
+    ASSERT_EQ(parse(der, &c), GCERT_OK);
+  }
+  double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  EXPECT_LT(seconds, 2.0);
+}
+
 TEST(Extensions, ASecondCopyOfAnUnknownExtensionIsMalformed) {
   /* RFC 5280 4.2: "MUST NOT include more than one instance of a particular
    * extension", known or not, critical or not. */
