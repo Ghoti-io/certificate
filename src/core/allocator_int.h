@@ -35,7 +35,10 @@
 #ifndef GHOTI_IO_CERTIFICATE_CORE_ALLOCATOR_INT_H
 #define GHOTI_IO_CERTIFICATE_CORE_ALLOCATOR_INT_H
 
+#include <ghoti.io/certificate/macros.h>
+
 #include <ghoti.io/certificate/allocator.h>
+
 #include <stddef.h>
 
 /**
