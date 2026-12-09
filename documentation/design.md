@@ -151,7 +151,8 @@ evidence about the staple's responder.
 unchecked or with nothing but a bad staple, gets a depth-0 target. One that
 another source decided good or revoked gets none, even beside a bad staple:
 nothing fetched could change its outcome, and the bad staple is reported
-whatever is fetched. The target holds an OCSP request about it (SHA-1
+whatever is fetched (a pending staple's depth-1 target, below, is the one
+exception). The target holds an OCSP request about it (SHA-1
 CertID, as RFC 5019 profiles), then its authorityInfoAccess OCSP URLs, then
 its cRLDistributionPoints URLs, then its freshestCRL URLs: NIST's order,
 OCSP first. A request carries a nonce only when the caller asks for one,
@@ -168,8 +169,14 @@ listed revoked on its CA's list makes the response unusable
 list unusable, its revocations included (`GCERT_REVOCATION_SIGNER`). Every
 URL is reported as written; only `http:` (the scheme compared without
 regard to case) is marked fetchable, as RFC 5280 4.2.1.13 and RFC 6960
-Appendix A profile. There are at most the non-anchor path length plus one
-depth-1 target per certificate.
+Appendix A profile. A staple waiting on its responder's or CRL issuer's
+status gets that depth-1 target even when another source decided the
+certificate, and then no depth 0: a caller that needs the staple itself
+(a must-staple certificate) has no other way to learn what to fetch, and
+on a rerun with that answer fetched the staple is usable, or bad if the
+answer revokes its signer. There are at most three targets per non-anchor
+certificate: depth 0, the reported answer's depth 1, and a pending
+staple's when that is another certificate.
 
 **The budget.** `max_revocation_checks` (64 by default) bounds the
 signature verifications one check spends: OCSP responses, CRLs, delegated

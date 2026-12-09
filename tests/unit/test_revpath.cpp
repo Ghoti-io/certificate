@@ -980,6 +980,37 @@ TEST(RevPath, TheStapleStatusSaysWhatTheStapleSaysAlone) {
   EXPECT_EQ(pd.at(0).staple_status, GCERT_STAPLE_PENDING);
   EXPECT_EQ(pd.at(0).staple_reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
   EXPECT_EQ(pd.at(0).bad_staple, 0);
+  /* The store decided the leaf, yet the staple's responder is named for a
+   * fetch: one depth-1 target, its distribution point. */
+  ASSERT_EQ(pd.out->target_count, 1u);
+  EXPECT_EQ(pd.out->targets[0].position, 0u);
+  EXPECT_EQ(pd.out->targets[0].depth, 1);
+  EXPECT_EQ(Bytes(pd.out->targets[0].cert, pd.out->targets[0].cert + pd.out->targets[0].cert_len),
+      w.responder);
+  ASSERT_EQ(pd.out->targets[0].url_count, 1u);
+  EXPECT_EQ(url(pd.out->targets[0].urls[0]), "http://ca.example/resp.crl");
+  /* With the staple the only answer, its responder is the reported one too:
+   * one depth-1 target, not two. */
+  PathRun alone;
+  alone.path = {w.leaf, w.ca, w.root};
+  alone.staples = {staple(0, ocspb::build(delegated(w)))};
+  alone.load_crl(root_list());
+  alone.go();
+  EXPECT_EQ(alone.at(0).reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
+  ASSERT_EQ(alone.out->target_count, 2u);
+  EXPECT_EQ(alone.out->targets[0].depth, 0);
+  EXPECT_EQ(alone.out->targets[1].depth, 1);
+  /* Fetched, the answer makes the staple usable, or bad when it lists the
+   * responder. */
+  pd.fetched = {fetched_crl(0, responder_list())};
+  pd.go();
+  EXPECT_EQ(pd.at(0).staple_status, GCERT_STAPLE_USABLE);
+  EXPECT_EQ(pd.out->target_count, 0u);
+  pd.fetched = {fetched_crl(0, responder_list({crlb::entry(4, 1)}))};
+  EXPECT_EQ(pd.go().verdict, GCERT_PATH_BAD_STAPLE);
+  EXPECT_EQ(pd.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(pd.at(0).staple_status, GCERT_STAPLE_BAD);
+  EXPECT_EQ(pd.at(0).staple_reason, GCERT_REVOCATION_RESPONDER);
   /* Unsatisfactory, while a stored answer decides. */
   PathRun b;
   b.path = {w.leaf, w.ca, w.root};

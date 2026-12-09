@@ -851,7 +851,7 @@ typedef enum GCERT_StapleStatus {
   GCERT_STAPLE_NONE = 0,  ///< No staple was offered for the certificate.
   GCERT_STAPLE_USABLE,    ///< The staple was read in full and would decide alone: good or revoked, its signer accepted, a delegated responder's own status included, from whatever evidence the check holds (the store's and the fetched CRLs among it).
   GCERT_STAPLE_BAD,       ///< Unsatisfactory: ::GCERT_RevocationOutcome::bad_staple, with ::GCERT_RevocationOutcome::staple_reason.
-  GCERT_STAPLE_PENDING,   ///< Usable once a fetch answers its signer's status: ::GCERT_RevocationOutcome::staple_reason is ::GCERT_REVOCATION_RESPONDER_UNCHECKED or ::GCERT_REVOCATION_SIGNER_UNCHECKED.
+  GCERT_STAPLE_PENDING,   ///< Usable once a fetch answers its signer's status: ::GCERT_RevocationOutcome::staple_reason is ::GCERT_REVOCATION_RESPONDER_UNCHECKED or ::GCERT_REVOCATION_SIGNER_UNCHECKED, and a depth-1 ::GCERT_RevocationTarget names what to fetch, whichever source decided the certificate.
   GCERT_STAPLE_UNJUDGED   ///< Not judged: GCERT_RevocationCheck::max_revocation_checks cut its reading short or stopped the check before it, or the certificate is ::GCERT_OUTCOME_NOT_CHECKED.
 } GCERT_StapleStatus;
 
@@ -956,7 +956,12 @@ typedef struct GCERT_RevocationUrl {
  * @p position depends on: a delegated OCSP responder whose own revocation is
  * unchecked (RFC 6960 4.2.2.2.1), or a CRL issuer's (RFC 5280 6.3.3 (f)).
  * Its cRLDistributionPoints URLs are the target, never an OCSP request about
- * it, and never anything deeper. URLs come only from certificates on the
+ * it, and never anything deeper. A staple that is ::GCERT_STAPLE_PENDING gets
+ * the depth-1 target for its responder (or CRL issuer) whatever decided
+ * @p position, even good or revoked from another source, and then no depth
+ * 0: fetching it and passing the answer as GCERT_RevocationCheck::fetched
+ * makes the staple ::GCERT_STAPLE_USABLE, or ::GCERT_STAPLE_BAD when that
+ * answer revokes the responder. URLs come only from certificates on the
  * validated path and, at depth 1, from the responder or CRL issuer that
  * path's issuer certified. Every pointer is owned by the result.
  */
@@ -997,7 +1002,7 @@ typedef struct GCERT_RevocationResult {
   GCERT_PathVerdict verdict;
   const GCERT_RevocationOutcome * outcomes; ///< One per path certificate, in path order, the anchor included.
   size_t outcome_count;                     ///< GCERT_RevocationCheck::path_len.
-  const GCERT_RevocationTarget * targets;   ///< What to fetch; at most the non-anchor path length plus one depth-1 target per certificate. NULL when @p target_count is 0.
+  const GCERT_RevocationTarget * targets;   ///< What to fetch; at most three per non-anchor certificate: depth 0, the reported answer's depth 1, and a pending staple's depth 1 when that is another certificate. NULL when @p target_count is 0.
   size_t target_count;
   uint32_t checks;                          ///< Signature verifications this check spent.
 } GCERT_RevocationResult;

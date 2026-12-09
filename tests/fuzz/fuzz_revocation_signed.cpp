@@ -327,7 +327,7 @@ bool refused(GCERT_PathVerdict v) {
 void documented(const GCERT_RevocationResult & r, size_t n) {
   trap_unless(r.verdict >= GCERT_PATH_CHECKED && r.verdict <= GCERT_PATH_UNCHECKED_HARD);
   trap_unless(r.outcome_count == n && r.outcomes != nullptr);
-  trap_unless(r.target_count <= 2 * (n - 1));
+  trap_unless(r.target_count <= 3 * (n - 1));
   trap_unless((r.targets == nullptr) == (r.target_count == 0));
   for (size_t i = 0; i < n; i++) {
     const GCERT_RevocationOutcome & o = r.outcomes[i];

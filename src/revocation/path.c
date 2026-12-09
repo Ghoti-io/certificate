@@ -118,6 +118,8 @@ typedef struct Ctx {
   uint32_t spent;
   int limit_hit;                  /* a verification was refused: stop after this certificate */
   int item_limited;               /* ... during the item being evaluated */
+  const unsigned char * pending;  /* the certificate being decided: its pending */
+  size_t pending_len;             /* staple's responder or CRL issuer, owned by the result */
   GCERT_RevHook hook;
   CertMemo * cmemo;
   size_t cmemo_count;
@@ -767,6 +769,13 @@ static GCERT_Result decide(Ctx * c, const Items * items, int limited,
       staple->r.reason == GCERT_REVOCATION_SIGNER_UNCHECKED) {
     out->staple_status = GCERT_STAPLE_PENDING;
     out->staple_reason = staple->r.reason;
+    if (staple->r.responder != NULL) {
+      c->pending = own_copy(c->res, staple->r.responder, staple->r.responder_len);
+      if (c->pending == NULL) {
+        return GCERT_ERR_OOM;
+      }
+      c->pending_len = staple->r.responder_len;
+    }
   } else {
     out->staple_status = GCERT_STAPLE_BAD;
   }
@@ -948,19 +957,38 @@ done:
   return r;
 }
 
-static GCERT_Result targets_for(Ctx * c, size_t i, const GCERT_RevocationOutcome * out) {
+/* The targets for certificate @p i: when it is undecided, depth 0 and the
+ * reported responder's or CRL issuer's depth 1; whatever decided it, the
+ * depth 1 of a pending staple's responder (c->pending), unless that is the
+ * one already added. So at most three per certificate. */
+static GCERT_Result targets_for(Ctx * c, size_t i, const GCERT_RevocationOutcome * out,
+    int decided) {
   const GCERT_X509 * cert = &c->in->path[i];
   const GCERT_X509 * issuer = &c->in->path[i + 1];
-  GCERT_Result r = add_target(c, i, 0, cert, issuer);
-  if (r != GCERT_OK) {
-    return r;
-  }
-  if ((out->reason == GCERT_REVOCATION_RESPONDER_UNCHECKED ||
-          out->reason == GCERT_REVOCATION_SIGNER_UNCHECKED) && out->responder != NULL) {
-    GCERT_X509 x;
-    if (gcert_x509_parse(out->responder, out->responder_len, &x) == GCERT_OK) {
-      return add_target(c, i, 1, &x, issuer);
+  const unsigned char * added = NULL;
+  size_t added_len = 0;
+  GCERT_X509 x;
+  GCERT_Result r;
+  if (!decided) {
+    r = add_target(c, i, 0, cert, issuer);
+    if (r != GCERT_OK) {
+      return r;
     }
+    if ((out->reason == GCERT_REVOCATION_RESPONDER_UNCHECKED ||
+            out->reason == GCERT_REVOCATION_SIGNER_UNCHECKED) && out->responder != NULL &&
+        gcert_x509_parse(out->responder, out->responder_len, &x) == GCERT_OK) {
+      r = add_target(c, i, 1, &x, issuer);
+      if (r != GCERT_OK) {
+        return r;
+      }
+      added = out->responder;
+      added_len = out->responder_len;
+    }
+  }
+  if (c->pending != NULL && !(added != NULL && gcert_der_eq(added, added_len, c->pending,
+          c->pending_len)) &&
+      gcert_x509_parse(c->pending, c->pending_len, &x) == GCERT_OK) {
+    return add_target(c, i, 1, &x, issuer);
   }
   return GCERT_OK;
 }
@@ -1297,7 +1325,7 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
   c.res = res;
   res->outcomes = (GCERT_RevocationOutcome *)gcert_wiped_calloc(c.alloc, n,
       sizeof *res->outcomes);
-  res->target_cap = 2 * (n - 1);
+  res->target_cap = 3 * (n - 1);
   res->targets = (GCERT_RevocationTarget *)gcert_wiped_calloc(c.alloc, res->target_cap,
       sizeof *res->targets);
   c.staples = (Rec *)zalloc(&c, in->staple_count, sizeof *c.staples);
@@ -1360,6 +1388,8 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
     int stopped = 0;
     for (i = 0; i < n; i++) {
       GCERT_RevocationOutcome * o = &res->outcomes[i];
+      c.pending = NULL;  /* set by check_one only */
+      c.pending_len = 0;
       memset(o, 0, sizeof *o);
       o->reason_code = GCERT_REVOCATION_NO_REASON;
       if (i >= checked || stopped) {
@@ -1389,10 +1419,11 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
         any_revoked = 1;
       } else if (o->status != GCERT_OUTCOME_GOOD) {
         any_unchecked = 1;
-        r = targets_for(&c, i, o);
-        if (r != GCERT_OK) {
-          goto fail;
-        }
+      }
+      r = targets_for(&c, i, o, o->status == GCERT_OUTCOME_REVOKED ||
+          o->status == GCERT_OUTCOME_GOOD);
+      if (r != GCERT_OK) {
+        goto fail;
       }
       if (o->bad_staple) {
         any_bad = 1;
