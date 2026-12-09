@@ -1068,6 +1068,27 @@ TEST(RevPath, OnlyTheCurrentListCounts) {
   k.load_crl(root_list());
   EXPECT_EQ(k.go().verdict, GCERT_PATH_REVOKED);
   EXPECT_EQ(k.at(0).reason_code, 6);
+  /* A newer list of the same key that could not decide itself, stale or
+   * carrying a critical extension not understood, displaces nothing: the
+   * older list's hold stands, in either order. */
+  crlb::Crl stale = newer;
+  stale.this_update = kNow - 3 * pki::kDay;
+  stale.next_update = kNow - pki::kDay;
+  crlb::Crl odd = newer;
+  odd.extensions.push_back(
+      pki::extension(Bytes{0x2a, 0x03, 0x04, 0x05}, true, pki::tlv(0x05, Bytes{})));
+  for (const crlb::Crl * bad : {&stale, &odd}) {
+    Bytes bd = crlb::build(*bad);
+    for (int flip = 0; flip < 2; flip++) {
+      PathRun u;
+      u.path = {w.leaf, w.ca, w.root};
+      u.fetched = flip ? std::vector<Answer>{fetched_crl(0, bd), fetched_crl(0, od)}
+                       : std::vector<Answer>{fetched_crl(0, od), fetched_crl(0, bd)};
+      u.fetched.push_back(fetched_crl(1, root_list()));
+      EXPECT_EQ(u.go().verdict, GCERT_PATH_REVOKED) << (bad == &stale) << flip;
+      EXPECT_EQ(u.at(0).reason_code, 6) << (bad == &stale) << flip;
+    }
+  }
 }
 
 TEST(RevPath, WhatIsStoredDoesNotDependOnTheOrderOfTheAnswers) {

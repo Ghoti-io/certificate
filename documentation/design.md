@@ -310,14 +310,19 @@ has none), every complete list is taken through the steps in order:
    the status is kept, and an indirect CRL issuer may list itself on its
    own list (PKITS 4.14.30).
    Only the current list counts: a complete list is passed over when
-   another complete candidate of the same issuer, issuingDistributionPoint
-   and authorityKeyIdentifier has a greater cRLNumber and is verified by
-   the same key. RFC 5280 checks against the current CRL, and without this
-   a certificateHold that a newer list lifted would still revoke from the
-   older one whenever both were offered, which with a store is every check
-   until the older one is superseded. A newer list under another key
-   displaces nothing (a forged number must not hide a genuine entry), and
-   both count. Deltas keep step 8's rules.
+   another complete candidate of the same issuer,
+   issuingDistributionPoint and authorityKeyIdentifier has a greater
+   cRLNumber, is verified by the same key, and could decide itself
+   (steps 3, 5 and 6: usable, fresh or kept by a delta, entries usable).
+   RFC 5280 checks against the current CRL, and without this a
+   certificateHold that a newer list lifted would still revoke from the
+   older one whenever both were offered, which with a store is every
+   check until the older one is superseded. A newer list under another
+   key displaces nothing (a forged number must not hide a genuine
+   entry), and nor does a stale or unusable one: it could not decide, so
+   displacing the older list would leave a revocation on it unread and
+   the certificate merely unchecked, which a soft-fail policy accepts.
+   Deltas keep step 8's rules.
 5. **Fresh** (a), as for OCSP: thisUpdate within the skew, nextUpdate
    not passed, or the age limit without one. A stale complete list is kept
    (a)(1)(i) when deltas are in use, the certificate or the list carries

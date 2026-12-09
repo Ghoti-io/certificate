@@ -769,13 +769,45 @@ static const GCERT_Crl * find_delta(Ctx * c, size_t i, const GCERT_X509 * signer
   return best;
 }
 
+/* Could candidate @p j, signed by @p signer, decide for @p cert: usable as
+ * a list (step 3), fresh or rescued by a delta (step 5), and its entries
+ * usable (step 6)? */
+static int could_decide(Ctx * c, size_t j, const GCERT_X509 * signer, const GCERT_X509 * cert) {
+  const GCERT_Crl * n = c->crls[j].crl;
+  GCERT_RevocationReason why;
+  GCERT_CrlLookup look;
+  GCERT_Result r;
+  if (n->unusable_critical) {
+    return 0;
+  }
+  why = list_fresh(c, j);
+  if (why == GCERT_REVOCATION_STALE && c->p.use_deltas >= 0 &&
+      (cert->freshest_crl != NULL || n->freshest_crl != NULL)) {
+    memset(&look, 0, sizeof look);
+    if (find_delta(c, j, signer, cert, &look) != NULL) {
+      why = GCERT_REVOCATION_NONE;
+    }
+  }
+  if (why != GCERT_REVOCATION_NONE || c->error != GCERT_OK) {
+    return 0;
+  }
+  r = lookup(c, j, cert, &look);
+  if (r == GCERT_ERR_INVALID) {
+    c->error = r;
+    return 0;
+  }
+  return r == GCERT_OK && entries_usable(n, &look);
+}
+
 /* Is candidate @p i not the current list of its issuer and scope: is there a
  * complete list of the same issuer, issuingDistributionPoint and
  * authorityKeyIdentifier, with a greater cRLNumber, that @p signer's key
- * also signed? Then only that one counts (RFC 5280 uses the current CRL):
- * a hold the newer list lifted must not revoke from the older. A list
- * signed by another key never displaces it. */
-static int superseded(Ctx * c, size_t i, const GCERT_X509 * signer) {
+ * also signed and that could itself decide for @p cert? Then only that one
+ * counts (RFC 5280 uses the current CRL): a hold the newer list lifted must
+ * not revoke from the older. A list signed by another key, or one that
+ * could not decide (stale, not yet valid, not usable), never displaces it,
+ * or an entry on the older list would go unread with nothing in its place. */
+static int superseded(Ctx * c, size_t i, const GCERT_X509 * signer, const GCERT_X509 * cert) {
   const GCERT_Crl * l = c->crls[i].crl;
   size_t j;
   if (!l->crl_number_set) {
@@ -791,8 +823,11 @@ static int superseded(Ctx * c, size_t i, const GCERT_X509 * signer) {
         !gcert_dn_same(n->issuer, n->issuer_len, l->issuer, l->issuer_len)) {
       continue;
     }
-    if (signed_by(c, j, signer)) {
+    if (signed_by(c, j, signer) && could_decide(c, j, signer, cert)) {
       return 1;
+    }
+    if (c->error != GCERT_OK) {
+      return 0;
     }
   }
   return 0;
@@ -901,7 +936,7 @@ static void consider(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer
   }
   /* Only the current list of this issuer, scope and key counts; an older
    * one is passed over, neither deciding nor failing. */
-  if (superseded(c, i, signer)) {
+  if (superseded(c, i, signer, cert) || c->error != GCERT_OK) {
     return;
   }
   /* 5. Fresh. A stale complete list stands when a fresh delta updates it

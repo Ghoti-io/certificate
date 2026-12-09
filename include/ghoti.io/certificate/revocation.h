@@ -371,10 +371,12 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    passed over, neither deciding nor failing, when another complete
  *    candidate has the same issuer, the same issuingDistributionPoint and
  *    authorityKeyIdentifier (byte for byte, or both absent), a greater
- *    cRLNumber, and is verified by the signer's key, whatever its
- *    freshness. So a certificateHold the newer list lifted does not revoke
- *    from the older, in either order of the candidates. A newer list signed
- *    by another key displaces nothing, and both count. Deltas are chosen
+ *    cRLNumber, is verified by the signer's key, and could decide itself:
+ *    usable as a list (step 3), fresh or kept by a delta (step 5), and its
+ *    entries usable (step 6). So a certificateHold the newer list lifted
+ *    does not revoke from the older, in either order of the candidates. A
+ *    newer list signed by another key, or one that could not decide,
+ *    displaces nothing. Deltas are chosen
  *    by step 8's own rules.
  * 5. **Fresh** at @p now, by the rules of ::gcert_ocsp_check
  *    (::GCERT_REVOCATION_STALE, ::GCERT_REVOCATION_NOT_YET_VALID). A stale
