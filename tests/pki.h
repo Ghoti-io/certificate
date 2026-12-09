@@ -44,13 +44,17 @@ inline Key key(unsigned char tag) {
 inline void len(Bytes & out, size_t n) {
   if (n < 128) {
     out.push_back(static_cast<unsigned char>(n));
-  } else if (n < 256) {
-    out.push_back(0x81);  /* DER: the shortest length form */
-    out.push_back(static_cast<unsigned char>(n));
-  } else {
-    out.push_back(0x82);
-    out.push_back(static_cast<unsigned char>(n >> 8));
-    out.push_back(static_cast<unsigned char>(n));
+    return;
+  }
+  /* DER: the shortest long form, as many bytes as the length needs. */
+  unsigned char b[sizeof(size_t)];
+  size_t k = 0;
+  for (size_t m = n; m != 0; m >>= 8) {
+    b[k++] = static_cast<unsigned char>(m);
+  }
+  out.push_back(static_cast<unsigned char>(0x80 | k));
+  while (k != 0) {
+    out.push_back(b[--k]);
   }
 }
 

@@ -209,6 +209,8 @@ def main():
         "gcert_pkcs8_parse", "gcert_pkcs8_decrypt",
         "gcert_pkcs12_open",
         "gcert_crl_parse", "gcert_crl_signed_by", "gcert_crl_contains",
+        "gcert_crl_index_build", "gcert_crl_index_free",
+        "gcert_crl_freshest_next", "gcert_crl_aia_next",
         "gcert_ocsp_parse", "gcert_ocsp_signed_by", "gcert_ocsp_status",
         "gcert_ocsp_cert_next", "gcert_ocsp_responder_id", "gcert_ocsp_nonce",
         "gcert_ocsp_request_build", "gcert_ocsp_nonce_generate",

@@ -101,7 +101,7 @@ int main(int argc, char ** argv) {
       !parse_hex(argv[3], serial, sizeof serial, &serial_len)) {
     return 2;
   }
-  if (gcert_crl_parse(list, list_len, &crl) != GCERT_OK ||
+  if (gcert_crl_parse(list, list_len, NULL, &crl) != GCERT_OK ||
       gcert_x509_parse(issuer, issuer_len, &ca) != GCERT_OK ||
       gcert_crl_signed_by(&crl, &ca) != GCERT_OK ||
       gcert_crl_contains(&crl, serial, serial_len) != GCERT_OK) {

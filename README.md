@@ -32,7 +32,7 @@ next to the function.
 | Path building | From a peer's chain in any order, with extras and gaps: the trust anchors first, then the pool, every candidate that reaches an anchor handed to the path check, whose verdict is the answer. The pool and the search are bounded. A refusal says why. |
 | Certificate policies | RFC 5280 section 6.1's valid-policy tree over a path, with the caller's initial policy set and its three inhibit and explicit flags; the answer is the set of policies the path is valid for. certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy are checked against RFC 5280's profile. The tree is bounded. |
 | Names | RFC 9525: a DNS name, an IP address, a URI, a mailbox. A wildcard is the whole leftmost label and matches one, and needs two labels after the star. The common name is not read unless asked. |
-| CRL | Parse, check the signature, look up a serial, and check it for a certificate: the right issuer, allowed to sign, fresh. |
+| CRL | Parse a list of any size up to a bound (64 MiB by default) as a view, with every CRL and entry extension RFC 5280 defines; index it for log-n lookup; and check a certificate against the lists the caller has, as RFC 5280 6.3 says: distribution-point scope, reasons, indirect lists, delta CRLs, holds and removeFromCRL, a CRL issuer found in a pool with its own path to the same anchor and its own revocation checked, and the reason code, revocation and invalidity dates reported. |
 | OCSP | A basic response, with `producedAt`, `thisUpdate` and `nextUpdate`, its ResponderID, the certificates it carries, its nonce and a revocation reason. Checked for a certificate as RFC 6960 says: the signer chosen by the ResponderID among the caller's local responders, the issuer and a delegated responder (signed by the issuer, OCSP signing, digitalSignature when it has keyUsage, in force), and a delegated responder's own revocation read from id-pkix-ocsp-nocheck or a CRL the caller supplies; every entry for the certificate read under any of the four CertID hashes, and entries that disagree refused; fresh, and a status that is not unknown; a nonce in the response matched against the caller's request, and its absence refused only when the policy requires a nonce. A request built with the CertID hash and nonce the caller chooses, and the URL for an HTTP GET. |
 | Revocation decision | Several pieces of evidence, or none, reduced to go on or refuse. Hard fail by default; soft fail is the caller's choice. |
 | Keys | A private key from PKCS#8, or PEM (PKCS#8, encrypted, PKCS#1, SEC1), that signs with a named scheme and is wiped when freed; and the check of a signature against a certificate's key. Schemes are read as TLS 1.3 reads them, or, through the `_tls12` functions, as TLS 1.2 does, where an ECDSA scheme names only its hash and the key may be on either curve. |
@@ -235,8 +235,12 @@ a trap, and the fuzz build was seen to fail on the same planted overflow and
 shift; `make coverage` is 87.5% of 6,124 lines, and 94.4% to 95.8% for the
 name comparison, the name constraints and the policy processing; the library
 exported 65 functions then, 69 after the four walks of the revocation
-extensions, and exports 75 since the OCSP request and the response's
-ResponderID, certificates and nonce (2026-12-08).
+extensions, 75 after the OCSP request and the response's ResponderID,
+certificates and nonce, and exports 79 since the CRL index and the
+freshestCRL and authorityInfoAccess walks of a list (2026-12-08). With the
+CRL check, `make test` is 352 tests in 24 binaries under GCC 16.2.0 and
+`make check-oracle` agrees with OpenSSL 3.5.7 except where declared; the
+sanitizer, fuzz and coverage figures above were not measured again.
 
 Across architectures, on the same day: the library and its dependencies
 compile under `-Werror` with GCC 16.2.0 for x86-64, i686, aarch64, s390x,

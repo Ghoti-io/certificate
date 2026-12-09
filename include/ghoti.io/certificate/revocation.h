@@ -37,9 +37,12 @@
  * and cannot be made differently by every caller who forgot to look at an
  * error code.
  *
- * Not handled: delta CRLs, indirect CRLs and CRLs partitioned by an issuing
- * distribution point (each is a critical extension that crl.h refuses, so
- * the answer is a parse error from there, not a wrong answer from here).
+ * CRLs are checked as RFC 5280 6.3.3 says, over a set of candidate lists for
+ * one certificate (::gcert_crl_check): the scope an issuingDistributionPoint
+ * gives a list, partitions by reason, indirect lists, delta lists, and the
+ * CRL issuer's own certification path and revocation status. A list with a
+ * critical extension not understood, in the list or in an entry, is never
+ * used.
  *
  * OCSP is checked as RFC 6960 says: the signer is chosen by the response's
  * ResponderID among the issuer, a responder the issuer delegated to (handed
@@ -55,6 +58,7 @@
 #ifndef GHOTI_IO_GCERT_REVOCATION_H
 #define GHOTI_IO_GCERT_REVOCATION_H
 
+#include <ghoti.io/certificate/allocator.h>
 #include <ghoti.io/certificate/core.h>
 #include <ghoti.io/certificate/crl.h>
 #include <ghoti.io/certificate/macros.h>
@@ -82,8 +86,8 @@ extern "C" {
  *
  * A zeroed struct is the default policy: **hard fail**, five minutes of
  * clock skew, a seven-day age limit for answers that carry no nextUpdate,
- * an answer without nextUpdate accepted under that limit, and a nonce not
- * required. @p clock_skew and @p max_age of 0 mean those defaults; to allow
+ * an answer without nextUpdate accepted under that limit, a nonce not
+ * required, and delta CRLs applied. @p clock_skew and @p max_age of 0 mean those defaults; to allow
  * no skew at all set @p clock_skew to 1.
  */
 typedef struct GCERT_RevocationPolicy {
@@ -104,6 +108,12 @@ typedef struct GCERT_RevocationPolicy {
    * among them, is never affected: nothing could have been echoed.
    */
   int require_nonce;
+  /**
+   * Whether ::gcert_crl_check applies delta CRLs (RFC 5280's use-deltas):
+   * 0 (the default) or positive, it does; negative, it ignores them and
+   * judges by complete lists alone.
+   */
+  int use_deltas;
 } GCERT_RevocationPolicy;
 
 /** @brief What a piece of evidence says about the certificate. */
@@ -137,7 +147,29 @@ typedef enum GCERT_RevocationReason {
    */
   GCERT_REVOCATION_RESPONDER_UNCHECKED,
   GCERT_REVOCATION_CONFLICT,         ///< Two entries for the certificate disagree in status, revocation time or reason.
-  GCERT_REVOCATION_NONCE             ///< The nonce is not the one the caller sent, or is missing when the policy requires it.
+  GCERT_REVOCATION_NONCE,            ///< The nonce is not the one the caller sent, or is missing when the policy requires it.
+  /**
+   * CRLs: usable lists were found, and together they do not cover every
+   * reason (RFC 5280 6.3.3 ends with reasons_mask short of all-reasons):
+   * some reasons are not covered. A partition by onlySomeReasons is missing.
+   */
+  GCERT_REVOCATION_REASONS,
+  GCERT_REVOCATION_SCOPE,            ///< CRLs: a list from the right issuer is not in scope for the certificate: its issuingDistributionPoint names another distribution point, or holds only CA, only end-entity or only attribute certificates, or none of its reasons apply. Also: no candidate at all.
+  /**
+   * CRLs: the list needs a CRL issuer other than the certificate's issuer (an
+   * indirect list, or one signed with another key of the CA), and no
+   * certificate in GCERT_CrlOptions::pool signs it, may sign CRLs, and has a
+   * path to GCERT_CrlOptions::anchor; or the one that does is revoked.
+   */
+  GCERT_REVOCATION_SIGNER,
+  /**
+   * CRLs: the list is otherwise usable, and its CRL issuer is not the
+   * certificate's issuer and its own revocation could not be established
+   * from the candidates. ::GCERT_Revocation::responder names that CRL
+   * issuer's certificate, whose cRLDistributionPoints say what to fetch.
+   * The CRL counterpart of ::GCERT_REVOCATION_RESPONDER_UNCHECKED.
+   */
+  GCERT_REVOCATION_SIGNER_UNCHECKED
 } GCERT_RevocationReason;
 
 /** @brief Which key signed an OCSP response that was used. */
@@ -153,34 +185,68 @@ typedef enum GCERT_OcspSigner {
  *
  * The times are filled in whenever the answer for the certificate was found
  * and read: for OCSP, an answer that is good, revoked, unknown, stale, not
- * yet valid, or whose responder is unchecked; for a CRL, one that is good,
- * revoked, stale or not yet valid. ::GCERT_REVOCATION_CONFLICT and every
+ * yet valid, or whose responder is unchecked; for CRLs, an answer that is
+ * good or revoked, and an unusable one whose deciding list was read as far as
+ * its times (stale, not yet valid, or found after that). ::GCERT_REVOCATION_CONFLICT and every
  * failure before the answer is read leave them 0, and the signer
  * ::GCERT_OCSP_SIGNER_NONE. @p expires is when the answer stops being fresh
  * under the policy the check used: nextUpdate plus the skew, or, without
  * nextUpdate, thisUpdate plus the age limit; for OCSP from a delegated
  * responder vouched for by CRLs, no later than the earliest expiry among
  * those CRLs' verdicts, since the answer is only as good as that evidence.
+ * For CRLs it is the earliest expiry among the lists that decided (every
+ * complete and delta list that a good answer rests on, or the one that
+ * revoked), and no later than the verdict on a CRL issuer's own revocation
+ * that one of them rested on; @p this_update and @p next_update are those of
+ * the list whose expiry that is.
  */
 typedef struct GCERT_Revocation {
   GCERT_RevocationStatus status;  ///< Good, revoked, or unusable.
   GCERT_RevocationReason reason;  ///< Why unusable; ::GCERT_REVOCATION_NONE otherwise.
-  int64_t revoked_at;             ///< For a revocation in OCSP, when; 0 when unknown, and for a CRL.
-  int reason_code;                ///< For a revocation in OCSP, the RFC 5280 CRLReason; ::GCERT_REVOCATION_NO_REASON when absent, and for a CRL.
+  int64_t revoked_at;             ///< For a revocation, when (OCSP's revocationTime, a CRL entry's revocationDate); 0 when unknown.
+  int64_t invalidity_date;        ///< For a revocation on a CRL, the entry's invalidityDate (RFC 5280 5.3.2): when the key is known or suspected to have been compromised; 0 when absent, and for OCSP.
+  int reason_code;                ///< For a revocation, the RFC 5280 CRLReason (6 is certificateHold); ::GCERT_REVOCATION_NO_REASON when absent.
   int64_t this_update;            ///< thisUpdate of the answer; 0 when not read.
   int64_t next_update;            ///< nextUpdate of the answer; 0 when absent or not read.
   int64_t expires;                ///< When the answer stops being fresh; 0 when not read.
   GCERT_OcspSigner signer;        ///< Who signed the OCSP response, set whenever the times are (see above); ::GCERT_OCSP_SIGNER_NONE otherwise, and for a CRL.
   /**
-   * With ::GCERT_REVOCATION_RESPONDER_UNCHECKED, and with
+   * The certificate whose own revocation is in question, as DER: with
+   * ::GCERT_REVOCATION_RESPONDER_UNCHECKED, and with
    * ::GCERT_REVOCATION_RESPONDER when a supplied CRL revokes the delegated
-   * responder, that responder's certificate, as DER, in the response's
-   * `certs` or the caller's certificate (NULL when the caller's view has no
-   * GCERT_X509::der). Otherwise NULL.
+   * responder, that responder's certificate, in the response's `certs` or
+   * the caller's certificate (NULL when the caller's view has no
+   * GCERT_X509::der); with ::GCERT_REVOCATION_SIGNER_UNCHECKED, the CRL
+   * issuer's certificate, in GCERT_CrlOptions::pool. Otherwise NULL.
    */
   const unsigned char * responder;
   size_t responder_len;           ///< Length of @p responder.
 } GCERT_Revocation;
+
+/**
+ * @brief One CRL offered to ::gcert_crl_check: a complete list or a delta.
+ */
+typedef struct GCERT_CrlCandidate {
+  const GCERT_Crl * crl;          ///< The parsed list. Not NULL.
+  const GCERT_CrlIndex * index;   ///< Its index, built by ::gcert_crl_index_build from this list, or NULL to walk the entries (the small-list path).
+} GCERT_CrlCandidate;
+
+/**
+ * @brief What ::gcert_crl_check is told besides the candidates. A zeroed
+ *   struct, or NULL, is the defaults: the default policy and limits, the
+ *   default allocator, and no anchor and no pool, so that only lists the
+ *   certificate's issuer signed can be used.
+ */
+typedef struct GCERT_CrlOptions {
+  const GCERT_RevocationPolicy * policy;  ///< NULL for the defaults.
+  const GCERT_Limits * limits;            ///< NULL for the defaults; ::GCERT_Limits::max_chain_pool and ::GCERT_Limits::max_chain_attempts bound each CRL issuer's path build.
+  const GCERT_Allocator * alloc;          ///< NULL for ::gcert_allocator_default; the path builds and name expansions allocate.
+  const unsigned char * anchor;           ///< The DER of the target path's trust anchor: a CRL issuer other than the certificate's issuer must have a path to this anchor (RFC 5280 6.3.3 (f)). NULL for none.
+  size_t anchor_len;                      ///< Length of @p anchor.
+  const void * const * pool;              ///< Certificates (DER) a CRL issuer and its path may be found among, the target path's own included; NULL only when @p pool_count is 0.
+  const size_t * pool_lens;               ///< Length of each.
+  size_t pool_count;                      ///< How many; at most ::GCERT_Limits::max_chain_pool.
+} GCERT_CrlOptions;
 
 /**
  * @brief An OCSP responder the caller trusts for a CA, or for all of them
@@ -218,26 +284,116 @@ typedef struct GCERT_OcspOptions {
 GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
 
 /**
- * @brief Check @p cert against a CRL from @p issuer.
+ * @brief Decide @p cert's revocation status from a set of candidate CRLs,
+ * as RFC 5280 section 6.3.3 does.
  *
- * Tests, in this order: that @p cert was issued by @p issuer and the list
- * names @p issuer (names compared as ::gcert_x509_name_equal does, so an
- * issuer whose name was re-encoded still matches, and one that cannot be
- * compared does not); that @p issuer may sign lists (cRLSign when keyUsage is
- * present, and a CA when basicConstraints is); that its key signed it; that
- * it is fresh at @p now; and then whether the serial is on it. A usable
- * list's thisUpdate, nextUpdate and expiry are reported in @p out. The date
- * and reason of a listed certificate are not read yet:
- * GCERT_Revocation::revoked_at is 0 and GCERT_Revocation::reason_code is
- * ::GCERT_REVOCATION_NO_REASON.
+ * The candidates are every list the caller holds that might bear on the
+ * certificate, complete and delta, in any order; the check chooses among
+ * them, and the answer does not depend on their order. **Every list in
+ * scope is read**, not only those a reasons mask still needs, so that a
+ * revocation on any usable list is reported whichever list came first.
  *
- * @param policy NULL for the defaults.
+ * @p cert must name @p issuer as its issuer (names compared as
+ * ::gcert_x509_name_equal does), or the answer is
+ * ::GCERT_REVOCATION_WRONG_ISSUER. Then, for each of @p cert's
+ * cRLDistributionPoints (or, with none, one implicit point whose CRL issuer
+ * is @p issuer), each complete list is taken through these steps, and the
+ * first that fails is that list's reason:
+ *
+ * 1. **Issuer** (6.3.3 (b)(1)). With a cRLIssuer in the point, the list's
+ *    issuer must be a directoryName there, and the list must say
+ *    indirectCRL; otherwise its issuer must be @p cert's issuer.
+ *    (::GCERT_REVOCATION_WRONG_ISSUER, or ::GCERT_REVOCATION_SCOPE for a
+ *    list that is not indirect.)
+ * 2. **Scope** (b)(2), ::GCERT_REVOCATION_SCOPE. An issuingDistributionPoint
+ *    name must match a name of the point (or, when the point has none, of
+ *    its cRLIssuer); a point from a certificate without cRLDistributionPoints
+ *    matches no name. A nameRelativeToCRLIssuer is appended to its CRL
+ *    issuer's name first: the list's issuer for the list, and for the point
+ *    its cRLIssuer's first directoryName or else @p cert's issuer.
+ *    directoryNames are compared by RFC 5280 7.1 (::gcert_x509_name_equal),
+ *    every other form by its bytes. onlyContainsUserCerts excludes a
+ *    certificate whose basicConstraints says cA; onlyContainsCACerts needs
+ *    one that does; onlyContainsAttributeCerts excludes every certificate.
+ *    The reasons the list covers here (c) are the point's reasons and the
+ *    list's onlySomeReasons, either of which may be absent (all reasons),
+ *    intersected; none is out of scope.
+ * 3. **Usable** (::GCERT_REVOCATION_MALFORMED): no critical extension not
+ *    understood, in the list or in an entry; no certificateIssuer unless the
+ *    list is indirect; no two entries for the certificate; entries well
+ *    formed.
+ * 4. **The CRL issuer** (e), (f), (g). @p issuer, when the list names it
+ *    and the list's authorityKeyIdentifier (if any) is @p issuer's
+ *    subjectKeyIdentifier (if any); it must be allowed to sign lists
+ *    (cRLSign when keyUsage is present, a CA when basicConstraints is:
+ *    ::GCERT_REVOCATION_CANNOT_SIGN) and its key must verify the list
+ *    (::GCERT_REVOCATION_BAD_SIGNATURE). Otherwise, or when that fails, a
+ *    certificate in GCERT_CrlOptions::pool whose subject is the list's issuer
+ *    (and whose subjectKeyIdentifier is the list's authorityKeyIdentifier when
+ *    both are present), that may sign lists, whose key verifies the list, and
+ *    for which ::gcert_chain_build finds a path to GCERT_CrlOptions::anchor
+ *    at @p now; when none is found, ::GCERT_REVOCATION_SIGNER, unless
+ *    @p issuer was a candidate and failed, which is then the reason. A pool
+ *    certificate identical to the anchor needs no path.
+ * 5. **Fresh** at @p now, by the rules of ::gcert_ocsp_check
+ *    (::GCERT_REVOCATION_STALE, ::GCERT_REVOCATION_NOT_YET_VALID). A
+ *    complete list must be fresh itself.
+ * 6. **The CRL issuer's own revocation**, one level down, when it is
+ *    not @p issuer and not the anchor: it is checked by this same procedure
+ *    against all the candidates, with the issuer its path ended at, except
+ *    that a CRL issuer found at that level has its path validated and its
+ *    own revocation is not asked about, so the check never recurses further.
+ *    Revoked: ::GCERT_REVOCATION_SIGNER. No usable answer:
+ *    ::GCERT_REVOCATION_SIGNER_UNCHECKED, with GCERT_Revocation::responder
+ *    set to the CRL issuer's certificate.
+ * 7. **A delta** (h), unless GCERT_RevocationPolicy::use_deltas is negative:
+ *    among the candidates with deltaCRLIndicator, one with the same issuer,
+ *    the same issuingDistributionPoint (byte for byte, or both absent), the
+ *    same authorityKeyIdentifier, a cRLNumber greater than the complete
+ *    list's and a BaseCRLNumber no greater than it, usable (as step 3; a
+ *    delta without cRLNumber is not, RFC 5280 5.2.4), fresh, and signed by
+ *    the same CRL issuer. Of several, the one with the greatest cRLNumber.
+ *    A delta never stands without such a complete list, and one that does
+ *    not qualify is passed over; a delta offered as if it were a complete
+ *    list, from the right issuer, is ::GCERT_REVOCATION_SCOPE at step 1.
+ * 8. **The status** (i), (j). An entry for @p cert is one whose serial is
+ *    @p cert's and whose issuer in effect (the list's, or the
+ *    certificateIssuer carried forward) names @p cert's issuer. Listed on the
+ *    delta: revoked, unless its reason is removeFromCRL (8), which means not
+ *    revoked whatever the complete list says. Otherwise listed on the
+ *    complete list with any reason but removeFromCRL: revoked.
+ *    certificateHold (6) is revoked.
+ *
+ * A list that passes every step adds its reasons to the reasons mask (k).
+ * **REVOKED** when any list revokes, with GCERT_Revocation::reason_code (or
+ * ::GCERT_REVOCATION_NO_REASON), GCERT_Revocation::revoked_at and
+ * GCERT_Revocation::invalidity_date from the entry. **GOOD** only when the
+ * mask holds every reason (all of keyCompromise to aACompromise, ReasonFlags
+ * bits 1 to 8). Otherwise **UNUSABLE**, with ::GCERT_REVOCATION_REASONS
+ * when usable lists covered some reasons, or the most telling reason any
+ * list failed for, in this order: ::GCERT_REVOCATION_SIGNER_UNCHECKED,
+ * ::GCERT_REVOCATION_SIGNER, ::GCERT_REVOCATION_BAD_SIGNATURE,
+ * ::GCERT_REVOCATION_CANNOT_SIGN, ::GCERT_REVOCATION_STALE,
+ * ::GCERT_REVOCATION_NOT_YET_VALID, ::GCERT_REVOCATION_MALFORMED, then
+ * ::GCERT_REVOCATION_REASONS, ::GCERT_REVOCATION_SCOPE and
+ * ::GCERT_REVOCATION_WRONG_ISSUER. No candidates at all is
+ * ::GCERT_REVOCATION_SCOPE. The times are documented with
+ * ::GCERT_Revocation.
+ *
+ * @param cert The certificate. Not NULL.
+ * @param issuer Its issuer, from the validated path. Not NULL.
+ * @param crls @p count candidates; NULL only when @p count is 0.
+ * @param opt NULL for the defaults; see ::GCERT_CrlOptions.
  * @param out Always written. Not NULL.
- * @return ::GCERT_OK, or ::GCERT_ERR_INVALID.
+ * @return ::GCERT_OK; ::GCERT_ERR_LIMIT when a CRL issuer's path build
+ *   passed GCERT_Limits::max_chain_pool or GCERT_Limits::max_chain_attempts
+ *   (and @p out says ::GCERT_REVOCATION_SIGNER); ::GCERT_ERR_OOM; or
+ *   ::GCERT_ERR_INVALID for a malformed call (a NULL argument, a count
+ *   without its array, an index built from another list).
  */
-GCERT_API GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 * issuer,
-    const GCERT_X509 * cert, int64_t now, const GCERT_RevocationPolicy * policy,
-    GCERT_Revocation * out);
+GCERT_API GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509 * issuer,
+    const GCERT_CrlCandidate * crls, size_t count, const GCERT_CrlOptions * opt,
+    int64_t now, GCERT_Revocation * out);
 
 /**
  * @brief Check @p cert against an OCSP response.
@@ -269,8 +425,9 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 *
  *    verified; ::GCERT_REVOCATION_RESPONDER when none qualified.
  * 3. **A delegated responder's own revocation** (RFC 6960 4.2.2.2.1): with
  *    id-pkix-ocsp-nocheck it is trusted for its validity. Otherwise each of
- *    ::GCERT_OcspOptions::responder_crls that ::gcert_crl_check can use for
- *    it decides: revoked on any is ::GCERT_REVOCATION_RESPONDER, with
+ *    ::GCERT_OcspOptions::responder_crls, offered to ::gcert_crl_check on
+ *    its own (as the one candidate, with @p issuer as the responder's issuer
+ *    and no pool), that yields an answer for it decides: revoked on any is ::GCERT_REVOCATION_RESPONDER, with
  *    ::GCERT_Revocation::responder set to the revoked responder; good on
  *    any vouches for it, and the result expires no later than that CRL's
  *    verdict. When none can be used, the response is judged on through

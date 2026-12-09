@@ -28,7 +28,10 @@
 
 #include <ghoti.io/certificate/macros.h>
 
+#include <ghoti.io/certificate/chain.h>
+#include <ghoti.io/certificate/identity.h>
 #include <ghoti.io/certificate/revocation.h>
+#include <ghoti.io/certificate/trust.h>
 #include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/sha1.h>
 #include <ghoti.io/security/sha256.h>
@@ -38,6 +41,7 @@
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "../core/sec_result.h"
+#include "../x509/crl_int.h"
 #include "../x509/ocsp_int.h"
 
 #include <stdint.h>
@@ -51,6 +55,7 @@ void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy) {
   memset(policy, 0, sizeof *policy);
   policy->clock_skew = GCERT_REVOCATION_SKEW_DEFAULT;
   policy->max_age = GCERT_REVOCATION_MAX_AGE_DEFAULT;
+  policy->use_deltas = 1;
 }
 
 static void resolve(const GCERT_RevocationPolicy * in, GCERT_RevocationPolicy * out) {
@@ -61,6 +66,7 @@ static void resolve(const GCERT_RevocationPolicy * in, GCERT_RevocationPolicy * 
   out->soft_fail = in->soft_fail;
   out->require_next_update = in->require_next_update;
   out->require_nonce = in->require_nonce;
+  out->use_deltas = in->use_deltas < 0 ? -1 : 1;
   if (in->clock_skew > 0) {
     out->clock_skew = in->clock_skew;
   }
@@ -136,53 +142,832 @@ static GCERT_RevocationReason fresh(int64_t this_update, int have_next, int64_t 
   return GCERT_REVOCATION_NONE;
 }
 
-GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 * issuer,
-    const GCERT_X509 * cert, int64_t now, const GCERT_RevocationPolicy * policy,
-    GCERT_Revocation * out) {
+/* --- CRLs: RFC 5280 6.3.3 -------------------------------------------------- */
+
+static int same_tbs(const GCERT_X509 * a, const GCERT_X509 * b);
+
+
+/* all-reasons: ReasonFlags bits 1 (keyCompromise) to 8 (aACompromise). Bit 0,
+ * `unused`, names no reason, so a list need not cover it. */
+#define ALL_REASONS 0x1feu
+#define REASON_REMOVE_FROM_CRL 8
+
+/* The reasons a list can fail for, least telling first. When no list
+ * decides, the answer is the most telling reason any list failed for, which
+ * does not depend on the order the lists came in. */
+static int rank(GCERT_RevocationReason r) {
+  switch (r) {
+    case GCERT_REVOCATION_WRONG_ISSUER:
+      return 1;
+    case GCERT_REVOCATION_SCOPE:
+      return 2;
+    case GCERT_REVOCATION_REASONS:
+      return 3;
+    case GCERT_REVOCATION_MALFORMED:
+      return 4;
+    case GCERT_REVOCATION_NOT_YET_VALID:
+      return 5;
+    case GCERT_REVOCATION_STALE:
+      return 6;
+    case GCERT_REVOCATION_CANNOT_SIGN:
+      return 7;
+    case GCERT_REVOCATION_BAD_SIGNATURE:
+      return 8;
+    case GCERT_REVOCATION_SIGNER:
+      return 9;
+    case GCERT_REVOCATION_SIGNER_UNCHECKED:
+      return 10;
+    default:
+      return 0;
+  }
+}
+
+/* A certificate from GCERT_CrlOptions::pool, parsed when first needed, and
+ * what has been learned of it as a CRL issuer. */
+typedef struct PoolCert {
+  int parsed;                 /* 0 not yet, 1 parsed, -1 does not parse */
+  GCERT_X509 x;
+  int path;                   /* 0 not tried, 1 a path to the anchor, -1 none */
+  int is_anchor;              /* it is the anchor itself */
+  GCERT_X509 issuer;          /* the certificate its path ended at */
+  int status_done;
+  GCERT_Revocation status;    /* its own revocation, decided at depth 1 */
+} PoolCert;
+
+typedef struct Ctx {
+  const GCERT_CrlCandidate * crls;
+  size_t count;
+  const GCERT_CrlOptions * opt;
   GCERT_RevocationPolicy p;
+  GCERT_Limits lim;
+  const GCERT_Allocator * alloc;
+  int64_t now;
+  GCERT_TrustStore * store;   /* the anchor, made when a path is first wanted */
+  GCERT_X509 anchor;
+  int anchor_parsed;          /* 0 not yet, 1 parsed, -1 does not parse */
+  PoolCert * pool;
+  GCERT_Result error;         /* GCERT_ERR_LIMIT, _OOM or _INVALID: ends the check */
+} Ctx;
+
+/* What one certificate's check has gathered so far. */
+typedef struct Gather {
+  unsigned mask;              /* reasons_mask */
+  int revoked;
+  GCERT_CrlEntry entry;       /* the revoking entry */
+  int have_times;             /* a list decided: the times below are its */
+  int64_t this_update;
+  int64_t next_update;
+  int64_t expires;
+  int64_t floor;              /* the earliest expiry of a CRL issuer's verdict relied on */
+  GCERT_RevocationReason fail;
+  int fail_times;
+  int64_t fail_this;
+  int64_t fail_next;
+  int64_t fail_expires;
+  const unsigned char * responder;
+  size_t responder_len;
+} Gather;
+
+static int same_bytes(const unsigned char * a, size_t a_len, const unsigned char * b,
+    size_t b_len) {
+  if (a == NULL || b == NULL) {
+    return a == NULL && b == NULL;
+  }
+  return gcert_der_eq(a, a_len, b, b_len);
+}
+
+static void list_times(const GCERT_Crl * l, const GCERT_RevocationPolicy * p, int64_t * tu,
+    int64_t * nu, int64_t * exp) {
+  GCERT_Revocation r;
+  set_times(&r, l->this_update, l->next_set, l->next_update, p);
+  *tu = r.this_update;
+  *nu = r.next_update;
+  *exp = r.expires;
+}
+
+/* Record that a list failed for @p why; @p l is set when it was read as far
+ * as its times. */
+static void failed(Gather * g, GCERT_RevocationReason why, const GCERT_Crl * l,
+    const GCERT_RevocationPolicy * p, const unsigned char * responder, size_t responder_len) {
+  if (rank(why) <= rank(g->fail)) {
+    return;
+  }
+  g->fail = why;
+  g->fail_times = l != NULL;
+  if (l != NULL) {
+    list_times(l, p, &g->fail_this, &g->fail_next, &g->fail_expires);
+  }
+  g->responder = responder;
+  g->responder_len = responder_len;
+}
+
+/* Fold a deciding list's times in: the one that expires first binds. */
+static void decided_by(Gather * g, int64_t tu, int64_t nu, int64_t exp) {
+  if (!g->have_times || exp < g->expires) {
+    g->have_times = 1;
+    g->this_update = tu;
+    g->next_update = nu;
+    g->expires = exp;
+  }
+}
+
+/* A DER length, written at @p out. */
+static size_t put_len(unsigned char * out, size_t n) {
+  size_t k = 0;
+  size_t i;
+  size_t m;
+  if (n < 0x80u) {
+    out[0] = (unsigned char)n;
+    return 1;
+  }
+  for (m = n; m != 0; m >>= 8) {
+    k++;
+  }
+  out[0] = (unsigned char)(0x80u | k);
+  for (i = 0; i < k; i++) {
+    out[1 + i] = (unsigned char)(n >> (8 * (k - 1 - i)));
+  }
+  return 1 + k;
+}
+
+/* @p base, a Name, with the RDN @p rdn (its whole TLV, tag [1] IMPLICIT)
+ * appended: a nameRelativeToCRLIssuer made a full name (RFC 5280
+ * 4.2.1.13). The result is allocated. */
+static GCERT_Result append_rdn(Ctx * c, const unsigned char * base, size_t base_len,
+    const unsigned char * rdn, size_t rdn_len, unsigned char ** out, size_t * out_len) {
+  GCERT_Der b;
+  GCERT_Der r;
+  unsigned char head[12];
+  size_t set_hl;
+  size_t inner;
+  size_t seq_hl;
+  unsigned char * buf;
+
+  if (gcert_der_tlv(base, base_len, &b) != GCERT_OK || b.total_len != base_len ||
+      gcert_der_tlv(rdn, rdn_len, &r) != GCERT_OK || r.total_len != rdn_len ||
+      r.value_len > ((size_t)-1) / 4 || b.value_len > ((size_t)-1) / 4) {
+    return GCERT_ERR_CORRUPT;
+  }
+  head[0] = 0x31;
+  set_hl = 1 + put_len(head + 1, r.value_len);
+  inner = b.value_len + set_hl + r.value_len;
+  buf = (unsigned char *)c->alloc->malloc_fn(c->alloc->ctx, inner + 12);
+  if (buf == NULL) {
+    return GCERT_ERR_OOM;
+  }
+  buf[0] = 0x30;
+  seq_hl = 1 + put_len(buf + 1, inner);
+  memcpy(buf + seq_hl, b.value, b.value_len);
+  memcpy(buf + seq_hl + b.value_len, head, set_hl);
+  memcpy(buf + seq_hl + b.value_len + set_hl, r.value, r.value_len);
+  *out = buf;
+  *out_len = seq_hl + inner;
+  return GCERT_OK;
+}
+
+/* A distribution point's names: a GeneralNames' contents, or one
+ * directoryName (a relative name made full). */
+typedef struct Names {
+  const unsigned char * list;
+  size_t list_len;
+  const unsigned char * dn;
+  size_t dn_len;
+  unsigned char * owned;      /* @p dn, when allocated here */
+} Names;
+
+static GCERT_Result names_of(Ctx * c, unsigned kind, const unsigned char * name, size_t len,
+    const unsigned char * base, size_t base_len, Names * out) {
+  memset(out, 0, sizeof *out);
+  if (kind == GCERT_DP_NAME_FULL) {
+    out->list = name;
+    out->list_len = len;
+    return GCERT_OK;
+  }
+  if (kind == GCERT_DP_NAME_RELATIVE) {
+    GCERT_Result r;
+    if (base == NULL) {
+      return GCERT_OK;  /* nothing to append to: it names nothing */
+    }
+    r = append_rdn(c, base, base_len, name, len, &out->owned, &out->dn_len);
+    out->dn = out->owned;
+    return r;
+  }
+  return GCERT_OK;
+}
+
+static void names_free(Ctx * c, Names * n) {
+  if (n->owned != NULL) {
+    c->alloc->free_fn(c->alloc->ctx, n->owned);
+  }
+  memset(n, 0, sizeof *n);
+}
+
+/* Does the GeneralName (@p choice, @p v) match one of @p b? directoryNames by
+ * RFC 5280 7.1, anything else by its bytes. */
+static int name_in(unsigned choice, const unsigned char * v, size_t vlen, const Names * b) {
+  size_t cursor = 0;
+  unsigned bc;
+  const unsigned char * bv;
+  size_t blen;
+  if (b->dn != NULL) {
+    return choice == GCERT_SAN_DIRECTORY && gcert_dn_same(v, vlen, b->dn, b->dn_len);
+  }
+  if (b->list == NULL) {
+    return 0;
+  }
+  while (gcert_general_names_next(b->list, b->list_len, &cursor, &bc, &bv, &blen) == GCERT_OK) {
+    if (bc != choice) {
+      continue;
+    }
+    if (choice == GCERT_SAN_DIRECTORY ? gcert_dn_same(v, vlen, bv, blen)
+                                      : gcert_der_eq(v, vlen, bv, blen)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int names_match(const Names * a, const Names * b) {
+  size_t cursor = 0;
+  unsigned ac;
+  const unsigned char * av;
+  size_t alen;
+  if (a->dn != NULL) {
+    return name_in(GCERT_SAN_DIRECTORY, a->dn, a->dn_len, b);
+  }
+  if (a->list == NULL) {
+    return 0;
+  }
+  while (gcert_general_names_next(a->list, a->list_len, &cursor, &ac, &av, &alen) == GCERT_OK) {
+    if (name_in(ac, av, alen, b)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* The first directoryName of a GeneralNames' contents, or NULL. */
+static const unsigned char * first_dn(const unsigned char * list, size_t list_len,
+    size_t * out_len) {
+  size_t cursor = 0;
+  unsigned choice;
+  const unsigned char * v;
+  size_t vlen;
+  while (gcert_general_names_next(list, list_len, &cursor, &choice, &v, &vlen) == GCERT_OK) {
+    if (choice == GCERT_SAN_DIRECTORY) {
+      *out_len = vlen;
+      return v;
+    }
+  }
+  return NULL;
+}
+
+/* The list's authorityKeyIdentifier does not rule @p x out. */
+static int aki_fits(const GCERT_Crl * l, const GCERT_X509 * x) {
+  return l->aki == NULL || x->ski == NULL || gcert_der_eq(l->aki, l->aki_len, x->ski, x->ski_len);
+}
+
+static PoolCert * pool_cert(Ctx * c, size_t k) {
+  PoolCert * pc = &c->pool[k];
+  if (pc->parsed == 0) {
+    pc->parsed = gcert_x509_parse(c->opt->pool[k], c->opt->pool_lens[k], &pc->x) == GCERT_OK
+        ? 1 : -1;
+  }
+  return pc->parsed == 1 ? pc : NULL;
+}
+
+/* Has pool certificate @p k a path to the anchor? Remembered. */
+static int pool_path(Ctx * c, size_t k) {
+  PoolCert * pc = &c->pool[k];
+  GCERT_Chain chain;
+  GCERT_Result r;
+
+  if (pc->path != 0) {
+    return pc->path == 1;
+  }
+  pc->path = -1;
+  if (c->opt->anchor == NULL) {
+    return 0;
+  }
+  if (gcert_der_eq(c->opt->pool[k], c->opt->pool_lens[k], c->opt->anchor,
+          c->opt->anchor_len)) {
+    pc->path = 1;
+    pc->is_anchor = 1;
+    return 1;
+  }
+  if (c->anchor_parsed == 0) {
+    c->anchor_parsed = gcert_x509_parse(c->opt->anchor, c->opt->anchor_len, &c->anchor) ==
+        GCERT_OK ? 1 : -1;
+  }
+  if (c->anchor_parsed != 1) {
+    return 0;
+  }
+  if (c->store == NULL) {
+    r = gcert_trust_new(c->alloc, NULL, &c->store);
+    if (r == GCERT_OK) {
+      r = gcert_trust_add_der(c->store, c->opt->anchor, c->opt->anchor_len);
+    }
+    if (r != GCERT_OK) {
+      /* No store to build against: no pool certificate gets a path. */
+      gcert_trust_free(c->store);
+      c->store = NULL;
+      c->anchor_parsed = -1;
+      if (r == GCERT_ERR_OOM) {
+        c->error = r;
+      }
+      return 0;
+    }
+  }
+  r = gcert_chain_build(c->store, c->opt->pool[k], c->opt->pool_lens[k], c->opt->pool,
+      c->opt->pool_lens, c->opt->pool_count, c->now, 0, &c->lim, &chain);
+  if (r == GCERT_ERR_LIMIT || r == GCERT_ERR_OOM) {
+    c->error = r;
+    return 0;
+  }
+  if (r != GCERT_OK) {
+    return 0;
+  }
+  if (chain.mid_count == 0) {
+    pc->issuer = c->anchor;
+  } else {
+    PoolCert * up = pool_cert(c, chain.mid[chain.mid_count - 1]);
+    if (up == NULL) {
+      return 0;
+    }
+    pc->issuer = up->x;
+  }
+  pc->path = 1;
+  return 1;
+}
+
+/* Step 4: who signed @p l. *signer and *pool_at (-1 for @p issuer) on
+ * GCERT_REVOCATION_NONE; otherwise why none did. */
+static GCERT_RevocationReason find_signer(Ctx * c, const GCERT_Crl * l,
+    const GCERT_X509 * issuer, const GCERT_X509 ** signer, long * pool_at) {
+  GCERT_RevocationReason own = GCERT_REVOCATION_NONE;
+  int path_failed = 0;
+  size_t k;
+
+  if (gcert_dn_same(l->issuer, l->issuer_len, issuer->subject, issuer->subject_len) &&
+      aki_fits(l, issuer)) {
+    if (!may_sign(issuer, 1)) {
+      own = GCERT_REVOCATION_CANNOT_SIGN;
+    } else if (gcert_crl_signed_by(l, issuer) == GCERT_OK) {
+      *signer = issuer;
+      *pool_at = -1;
+      return GCERT_REVOCATION_NONE;
+    } else {
+      own = GCERT_REVOCATION_BAD_SIGNATURE;
+    }
+  }
+  for (k = 0; c->opt != NULL && k < c->opt->pool_count; k++) {
+    PoolCert * pc = pool_cert(c, k);
+    if (pc == NULL || pc->x.subject == NULL ||
+        !gcert_dn_same(pc->x.subject, pc->x.subject_len, l->issuer, l->issuer_len) ||
+        !aki_fits(l, &pc->x) || same_tbs(&pc->x, issuer) || !may_sign(&pc->x, 1) ||
+        gcert_crl_signed_by(l, &pc->x) != GCERT_OK) {
+      continue;
+    }
+    if (!pool_path(c, k)) {
+      if (c->error != GCERT_OK) {
+        return GCERT_REVOCATION_SIGNER;
+      }
+      path_failed = 1;
+      continue;
+    }
+    *signer = &pc->x;
+    *pool_at = (long)k;
+    return GCERT_REVOCATION_NONE;
+  }
+  if (!path_failed && own != GCERT_REVOCATION_NONE) {
+    return own;
+  }
+  return GCERT_REVOCATION_SIGNER;
+}
+
+static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
+    GCERT_Revocation * out);
+
+/* Step 6: the CRL issuer's own revocation, decided once per check. */
+static const GCERT_Revocation * signer_status(Ctx * c, size_t k) {
+  PoolCert * pc = &c->pool[k];
+  if (!pc->status_done) {
+    pc->status_done = 1;
+    if (pc->is_anchor) {
+      unusable(&pc->status, GCERT_REVOCATION_NONE);
+      pc->status.status = GCERT_REVOCATION_GOOD;
+      pc->status.expires = INT64_MAX;
+    } else {
+      GCERT_Result r = run(c, &pc->x, &pc->issuer, 1, &pc->status);
+      if (r != GCERT_OK && c->error == GCERT_OK) {
+        c->error = r;
+      }
+    }
+  }
+  return &pc->status;
+}
+
+/* Is @p e's list usable as far as its entries go (step 3)? */
+static int entries_usable(const GCERT_Crl * l, const GCERT_CrlLookup * look) {
+  return !look->critical_unknown &&
+      (!look->cert_issuer_seen || (l->idp_set && l->idp.indirect_crl));
+}
+
+/* Step 7: the delta that applies to @p l, if any, and what it says. */
+static const GCERT_Crl * find_delta(Ctx * c, const GCERT_Crl * l, const GCERT_X509 * signer,
+    const GCERT_X509 * cert, GCERT_CrlLookup * dlook) {
+  const GCERT_Crl * best = NULL;
+  GCERT_Result r;
+  size_t j;
+
+  if (c->p.use_deltas < 0 || !l->crl_number_set) {
+    return NULL;
+  }
+  for (j = 0; j < c->count; j++) {
+    const GCERT_Crl * d = c->crls[j].crl;
+    GCERT_CrlLookup look;
+    if (!d->delta || !d->crl_number_set || d->unusable_critical ||
+        !gcert_dn_same(d->issuer, d->issuer_len, l->issuer, l->issuer_len) ||
+        !same_bytes(d->idp_value, d->idp_value_len, l->idp_value, l->idp_value_len) ||
+        !same_bytes(d->aki, d->aki_len, l->aki, l->aki_len) ||
+        gcert_crl_number_cmp(d->base_crl_number, d->base_crl_number_len, l->crl_number,
+            l->crl_number_len) > 0 ||
+        gcert_crl_number_cmp(d->crl_number, d->crl_number_len, l->crl_number,
+            l->crl_number_len) <= 0) {
+      continue;
+    }
+    if (best != NULL) {
+      int cmp = gcert_crl_number_cmp(d->crl_number, d->crl_number_len, best->crl_number,
+          best->crl_number_len);
+      /* The greatest number; between two of one number, the lesser bytes,
+       * so that the order of the candidates does not choose. */
+      if (cmp < 0 ||
+          (cmp == 0 && gcert_crl_bytes_cmp(d->tbs, d->tbs_len, best->tbs, best->tbs_len) >= 0)) {
+        continue;
+      }
+    }
+    if (fresh(d->this_update, d->next_set, d->next_update, c->now, &c->p) !=
+            GCERT_REVOCATION_NONE ||
+        gcert_crl_signed_by(d, signer) != GCERT_OK) {
+      continue;
+    }
+    r = gcert_crl_lookup(d, c->crls[j].index, cert->issuer, cert->issuer_len, cert->serial,
+        cert->serial_len, &look);
+    if (r == GCERT_ERR_INVALID) {
+      c->error = r;  /* an index built from another list */
+      return NULL;
+    }
+    if (r != GCERT_OK) {
+      continue;
+    }
+    if (!entries_usable(d, &look)) {
+      continue;
+    }
+    best = d;
+    *dlook = look;
+  }
+  return best;
+}
+
+static int is_ca(const GCERT_X509 * x) {
+  return x->basic_constraints && x->ca;
+}
+
+/* Take candidate @p i through steps 1 to 8 for one distribution point. */
+static void consider(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
+    const GCERT_DistPoint * dp, const Names * dp_names, size_t i, Gather * g) {
+  const GCERT_Crl * l = c->crls[i].crl;
+  const GCERT_X509 * signer = NULL;
+  long pool_at = -1;
   GCERT_RevocationReason why;
-  GCERT_Result result;
+  GCERT_CrlLookup look;
+  GCERT_CrlLookup dlook;
+  const GCERT_Crl * d;
+  unsigned interim;
+  int64_t tu, nu, exp;
+  int64_t floor = INT64_MAX;
+  GCERT_Result r;
+
+  /* 1. Issuer. */
+  if (dp->crl_issuer != NULL) {
+    if (!gcert_crl_names_hold_dn(dp->crl_issuer, dp->crl_issuer_len, l->issuer,
+            l->issuer_len)) {
+      failed(g, GCERT_REVOCATION_WRONG_ISSUER, NULL, &c->p, NULL, 0);
+      return;
+    }
+    if (!(l->idp_set && l->idp.indirect_crl)) {
+      failed(g, GCERT_REVOCATION_SCOPE, NULL, &c->p, NULL, 0);
+      return;
+    }
+  } else if (!gcert_dn_same(l->issuer, l->issuer_len, cert->issuer, cert->issuer_len)) {
+    failed(g, GCERT_REVOCATION_WRONG_ISSUER, NULL, &c->p, NULL, 0);
+    return;
+  }
+  /* A delta counts only beside its complete list (step 7): on its own, a
+   * list from the right issuer that does not answer. */
+  if (l->delta) {
+    failed(g, GCERT_REVOCATION_SCOPE, NULL, &c->p, NULL, 0);
+    return;
+  }
+  /* 2. Scope. */
+  if (l->idp_set) {
+    if (l->idp.name_kind != GCERT_DP_NAME_NONE) {
+      Names mine;
+      int ok;
+      r = names_of(c, l->idp.name_kind, l->idp.name, l->idp.name_len, l->issuer,
+          l->issuer_len, &mine);
+      if (r != GCERT_OK) {
+        names_free(c, &mine);
+        if (r == GCERT_ERR_OOM) {
+          c->error = r;
+        }
+        failed(g, GCERT_REVOCATION_MALFORMED, NULL, &c->p, NULL, 0);
+        return;
+      }
+      if (dp->name_kind != GCERT_DP_NAME_NONE) {
+        ok = names_match(&mine, dp_names);
+      } else if (dp->crl_issuer != NULL) {
+        Names theirs;
+        memset(&theirs, 0, sizeof theirs);
+        theirs.list = dp->crl_issuer;
+        theirs.list_len = dp->crl_issuer_len;
+        ok = names_match(&mine, &theirs);
+      } else {
+        ok = 0;  /* a partition, and nothing puts the certificate in it */
+      }
+      names_free(c, &mine);
+      if (!ok) {
+        failed(g, GCERT_REVOCATION_SCOPE, NULL, &c->p, NULL, 0);
+        return;
+      }
+    }
+    if ((l->idp.only_user_certs && is_ca(cert)) || (l->idp.only_ca_certs && !is_ca(cert)) ||
+        l->idp.only_attribute_certs) {
+      failed(g, GCERT_REVOCATION_SCOPE, NULL, &c->p, NULL, 0);
+      return;
+    }
+  }
+  interim = (dp->reasons_set ? dp->reasons : ALL_REASONS) &
+      (l->idp_set && l->idp.only_some_reasons_set ? l->idp.only_some_reasons : ALL_REASONS) &
+      ALL_REASONS;
+  if (interim == 0) {
+    failed(g, GCERT_REVOCATION_SCOPE, NULL, &c->p, NULL, 0);
+    return;
+  }
+  /* 3. Usable. */
+  if (l->unusable_critical) {
+    failed(g, GCERT_REVOCATION_MALFORMED, NULL, &c->p, NULL, 0);
+    return;
+  }
+  r = gcert_crl_lookup(l, c->crls[i].index, cert->issuer, cert->issuer_len, cert->serial,
+      cert->serial_len, &look);
+  if (r == GCERT_ERR_INVALID) {
+    c->error = r;
+    return;
+  }
+  if (r != GCERT_OK || !entries_usable(l, &look)) {
+    failed(g, GCERT_REVOCATION_MALFORMED, NULL, &c->p, NULL, 0);
+    return;
+  }
+  /* 4. The CRL issuer. */
+  why = find_signer(c, l, issuer, &signer, &pool_at);
+  if (c->error != GCERT_OK) {
+    return;
+  }
+  if (why != GCERT_REVOCATION_NONE) {
+    failed(g, why, NULL, &c->p, NULL, 0);
+    return;
+  }
+  /* 5. Fresh. */
+  why = fresh(l->this_update, l->next_set, l->next_update, c->now, &c->p);
+  if (why != GCERT_REVOCATION_NONE) {
+    failed(g, why, l, &c->p, NULL, 0);
+    return;
+  }
+  /* 6. The CRL issuer's own revocation, one level down and no further. */
+  if (pool_at >= 0 && depth == 0 && !c->pool[pool_at].is_anchor) {
+    const GCERT_Revocation * st = signer_status(c, (size_t)pool_at);
+    const PoolCert * pc = &c->pool[pool_at];
+    if (c->error != GCERT_OK) {
+      return;
+    }
+    if (st->status == GCERT_REVOCATION_REVOKED) {
+      failed(g, GCERT_REVOCATION_SIGNER, l, &c->p, NULL, 0);
+      return;
+    }
+    if (st->status != GCERT_REVOCATION_GOOD) {
+      failed(g, GCERT_REVOCATION_SIGNER_UNCHECKED, l, &c->p, pc->x.der, pc->x.der_len);
+      return;
+    }
+    floor = st->expires;
+  }
+  /* 7. A delta. */
+  memset(&dlook, 0, sizeof dlook);
+  d = find_delta(c, l, signer, cert, &dlook);
+  if (c->error != GCERT_OK) {
+    return;
+  }
+  /* 8. The status. */
+  list_times(l, &c->p, &tu, &nu, &exp);
+  if (d != NULL && dlook.found) {
+    if (dlook.entry.reason_code != REASON_REMOVE_FROM_CRL) {
+      int64_t dtu, dnu, dexp;
+      list_times(d, &c->p, &dtu, &dnu, &dexp);
+      if (!g->revoked || dlook.entry.revoked_at < g->entry.revoked_at) {
+        g->revoked = 1;
+        g->entry = dlook.entry;
+        g->have_times = 0;
+        decided_by(g, dtu, dnu, dexp < floor ? dexp : floor);
+      }
+      return;
+    }
+    /* removeFromCRL: not revoked, whatever the complete list says. */
+  } else if (look.found && look.entry.reason_code != REASON_REMOVE_FROM_CRL) {
+    if (!g->revoked || look.entry.revoked_at < g->entry.revoked_at) {
+      g->revoked = 1;
+      g->entry = look.entry;
+      g->have_times = 0;
+      decided_by(g, tu, nu, exp < floor ? exp : floor);
+      if (d != NULL) {
+        int64_t dtu, dnu, dexp;
+        list_times(d, &c->p, &dtu, &dnu, &dexp);
+        decided_by(g, dtu, dnu, dexp);
+      }
+    }
+    return;
+  }
+  /* Not revoked on this list: its reasons are covered. */
+  g->mask |= interim;
+  if (!g->revoked) {
+    decided_by(g, tu, nu, exp);
+    if (d != NULL) {
+      int64_t dtu, dnu, dexp;
+      list_times(d, &c->p, &dtu, &dnu, &dexp);
+      decided_by(g, dtu, dnu, dexp);
+    }
+    if (floor < g->floor) {
+      g->floor = floor;
+    }
+  }
+}
+
+static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
+    GCERT_Revocation * out) {
+  Gather g;
+  GCERT_DistPoint dp;
+  size_t cursor = 0;
+  int implicit = cert->crl_dp == NULL;
+  size_t i;
+
+  memset(&g, 0, sizeof g);
+  g.fail = GCERT_REVOCATION_NONE;
+  g.floor = INT64_MAX;
+  for (;;) {
+    Names dp_names;
+    GCERT_Result r;
+    if (implicit) {
+      memset(&dp, 0, sizeof dp);
+      dp.name_kind = GCERT_DP_NAME_NONE;
+    } else {
+      r = gcert_x509_crl_dp_next(cert, GCERT_X509_CDP, &cursor, &dp);
+      if (r == GCERT_ERR_FORMAT) {
+        break;
+      }
+      if (r != GCERT_OK) {
+        failed(&g, GCERT_REVOCATION_MALFORMED, NULL, &c->p, NULL, 0);
+        break;
+      }
+    }
+    {
+      const unsigned char * base = cert->issuer;
+      size_t base_len = cert->issuer_len;
+      if (dp.crl_issuer != NULL) {
+        base = first_dn(dp.crl_issuer, dp.crl_issuer_len, &base_len);
+      }
+      r = names_of(c, dp.name_kind, dp.name, dp.name_len, base, base_len, &dp_names);
+    }
+    if (r != GCERT_OK) {
+      names_free(c, &dp_names);
+      if (r == GCERT_ERR_OOM) {
+        return r;
+      }
+      failed(&g, GCERT_REVOCATION_MALFORMED, NULL, &c->p, NULL, 0);
+    } else {
+      for (i = 0; i < c->count && c->error == GCERT_OK; i++) {
+        consider(c, cert, issuer, depth, &dp, &dp_names, i, &g);
+      }
+      names_free(c, &dp_names);
+    }
+    if (c->error != GCERT_OK || implicit) {
+      break;
+    }
+  }
+  if (c->error != GCERT_OK) {
+    unusable(out, c->error == GCERT_ERR_LIMIT ? GCERT_REVOCATION_SIGNER
+                                              : GCERT_REVOCATION_MALFORMED);
+    return c->error;
+  }
+  if (g.revoked) {
+    unusable(out, GCERT_REVOCATION_NONE);
+    out->status = GCERT_REVOCATION_REVOKED;
+    out->revoked_at = g.entry.revoked_at;
+    out->invalidity_date = g.entry.invalidity_date;
+    out->reason_code = g.entry.reason_code;
+    out->this_update = g.this_update;
+    out->next_update = g.next_update;
+    out->expires = g.expires;
+    return GCERT_OK;
+  }
+  if (g.mask == ALL_REASONS) {
+    unusable(out, GCERT_REVOCATION_NONE);
+    out->status = GCERT_REVOCATION_GOOD;
+    out->this_update = g.this_update;
+    out->next_update = g.next_update;
+    out->expires = g.expires < g.floor ? g.expires : g.floor;
+    return GCERT_OK;
+  }
+  if (g.mask != 0) {
+    failed(&g, GCERT_REVOCATION_REASONS, NULL, &c->p, NULL, 0);
+    if (g.fail == GCERT_REVOCATION_REASONS) {
+      g.fail_times = 1;
+      g.fail_this = g.this_update;
+      g.fail_next = g.next_update;
+      g.fail_expires = g.expires;
+    }
+  }
+  if (g.fail == GCERT_REVOCATION_NONE) {
+    g.fail = GCERT_REVOCATION_SCOPE;  /* nothing was offered */
+  }
+  unusable(out, g.fail);
+  if (g.fail_times) {
+    out->this_update = g.fail_this;
+    out->next_update = g.fail_next;
+    out->expires = g.fail_expires;
+  }
+  out->responder = g.responder;
+  out->responder_len = g.responder != NULL ? g.responder_len : 0;
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509 * issuer,
+    const GCERT_CrlCandidate * crls, size_t count, const GCERT_CrlOptions * opt,
+    int64_t now, GCERT_Revocation * out) {
+  Ctx c;
+  GCERT_CrlOptions none;
+  GCERT_Result r;
+  size_t i;
 
   if (out == NULL) {
     return GCERT_ERR_INVALID;
   }
   unusable(out, GCERT_REVOCATION_MALFORMED);
-  if (crl == NULL || issuer == NULL || cert == NULL || cert->serial == NULL ||
-      crl->issuer == NULL) {
+  if (cert == NULL || issuer == NULL || cert->serial == NULL || cert->issuer == NULL ||
+      issuer->subject == NULL || (crls == NULL && count != 0)) {
     return GCERT_ERR_INVALID;
   }
-  resolve(policy, &p);
-  if (!issued_by(cert, issuer) ||
-      !gcert_dn_same(crl->issuer, crl->issuer_len, issuer->subject, issuer->subject_len)) {
+  for (i = 0; i < count; i++) {
+    if (crls[i].crl == NULL || crls[i].crl->issuer == NULL) {
+      return GCERT_ERR_INVALID;
+    }
+  }
+  if (opt == NULL) {
+    memset(&none, 0, sizeof none);
+    opt = &none;
+  }
+  if ((opt->pool == NULL && opt->pool_count != 0) ||
+      (opt->pool_count != 0 && opt->pool_lens == NULL) ||
+      (opt->anchor == NULL && opt->anchor_len != 0)) {
+    return GCERT_ERR_INVALID;
+  }
+  memset(&c, 0, sizeof c);
+  c.crls = crls;
+  c.count = count;
+  c.opt = opt;
+  c.now = now;
+  c.error = GCERT_OK;
+  resolve(opt->policy, &c.p);
+  gcert_limits_default(&c.lim);
+  if (opt->limits != NULL) {
+    c.lim = *opt->limits;
+  }
+  c.alloc = opt->alloc != NULL ? opt->alloc : gcert_allocator_default();
+  if (!issued_by(cert, issuer)) {
     unusable(out, GCERT_REVOCATION_WRONG_ISSUER);
     return GCERT_OK;
   }
-  if (!may_sign(issuer, 1)) {
-    unusable(out, GCERT_REVOCATION_CANNOT_SIGN);
-    return GCERT_OK;
+  if (opt->pool_count != 0) {
+    c.pool = (PoolCert *)c.alloc->calloc_fn(c.alloc->ctx, opt->pool_count, sizeof *c.pool);
+    if (c.pool == NULL) {
+      return GCERT_ERR_OOM;
+    }
   }
-  result = gcert_crl_signed_by(crl, issuer);
-  if (result != GCERT_OK) {
-    unusable(out, GCERT_REVOCATION_BAD_SIGNATURE);
-    return GCERT_OK;
+  r = run(&c, cert, issuer, 0, out);
+  if (c.pool != NULL) {
+    c.alloc->free_fn(c.alloc->ctx, c.pool);
   }
-  why = fresh(crl->this_update, crl->next_set, crl->next_update, now, &p);
-  if (why != GCERT_REVOCATION_NONE) {
-    unusable(out, why);
-    set_times(out, crl->this_update, crl->next_set, crl->next_update, &p);
-    return GCERT_OK;
-  }
-  result = gcert_crl_contains(crl, cert->serial, cert->serial_len);
-  unusable(out, GCERT_REVOCATION_NONE);
-  if (result == GCERT_OK || result == GCERT_ERR_MISMATCH) {
-    out->status = result == GCERT_OK ? GCERT_REVOCATION_REVOKED : GCERT_REVOCATION_GOOD;
-    set_times(out, crl->this_update, crl->next_set, crl->next_update, &p);
-    return GCERT_OK;
-  }
-  unusable(out, GCERT_REVOCATION_MALFORMED);
-  return GCERT_OK;
+  gcert_trust_free(c.store);
+  return r;
 }
-
 /* The digest an OCSP CertID names, by its GSEC_HMAC_* id. */
 static int digest(uint32_t hash, const unsigned char * p, size_t n, unsigned char * out) {
   GSEC_Result r;
@@ -455,7 +1240,15 @@ GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer
     int good = 0;
     for (i = 0; opt != NULL && i < opt->responder_crl_count; i++) {
       GCERT_Revocation verdict;
-      result = gcert_crl_check(opt->responder_crls[i], issuer, signer, now, &p, &verdict);
+      GCERT_CrlCandidate one;
+      GCERT_CrlOptions copt;
+      /* Each list on its own, as the one candidate: revoked on any revokes,
+       * and good on any vouches, whatever the others say. */
+      one.crl = opt->responder_crls[i];
+      one.index = NULL;
+      memset(&copt, 0, sizeof copt);
+      copt.policy = &p;
+      result = gcert_crl_check(signer, issuer, &one, 1, &copt, now, &verdict);
       if (result != GCERT_OK) {
         unusable(out, GCERT_REVOCATION_MALFORMED);
         return result;

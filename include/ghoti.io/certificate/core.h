@@ -101,6 +101,12 @@ GCERT_API const char * gcert_result_string(GCERT_Result result);
 /** Default for ::GCERT_Limits::max_ocsp_certs. */
 #define GCERT_OCSP_CERTS_DEFAULT 4u
 
+/** Default for ::GCERT_Limits::max_crl_bytes: 64 MiB. */
+#define GCERT_CRL_BYTES_DEFAULT (64u * 1024u * 1024u)
+
+/** Default for ::GCERT_Limits::max_crl_entries. */
+#define GCERT_CRL_ENTRIES_DEFAULT 4000000u
+
 /**
  * @brief Caps on quantities a file can ask the library to spend.
  *
@@ -179,6 +185,24 @@ typedef struct GCERT_Limits {
    * ::GCERT_OCSP_CERTS_DEFAULT; 0 means the default.
    */
   uint32_t max_ocsp_certs;
+  /**
+   * Largest CRL ::gcert_crl_parse accepts, in bytes. Default
+   * ::GCERT_CRL_BYTES_DEFAULT; 0 means the default. Larger is
+   * ::GCERT_ERR_LIMIT. A CRL is not a certificate: the lists of large
+   * public CAs run to megabytes, and since 2023 the CA/Browser Forum's
+   * Baseline Requirements make CRLs, not OCSP, the mandatory source for
+   * publicly trusted TLS certificates. Parsing is a view and costs nothing
+   * per byte; what this bounds is the walk ::gcert_crl_index_build and an
+   * unindexed ::gcert_crl_check make over the entries.
+   */
+  uint32_t max_crl_bytes;
+  /**
+   * Most entries ::gcert_crl_index_build puts in one index. Default
+   * ::GCERT_CRL_ENTRIES_DEFAULT; 0 means the default. More is
+   * ::GCERT_ERR_LIMIT, not a truncated index. The index holds 24 bytes per
+   * entry on a 64-bit build, so the default bounds one at about 96 MB.
+   */
+  uint32_t max_crl_entries;
 } GCERT_Limits;
 
 /**

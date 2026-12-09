@@ -53,6 +53,13 @@ TEST(Limits, DefaultCapsPbeIterations) {
   EXPECT_EQ(limits.max_pbe_iterations, GCERT_PBE_ITERATIONS_DEFAULT);
 }
 
+TEST(Limits, CrlBoundsHaveTheirOwnDefaults) {
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  EXPECT_EQ(limits.max_crl_bytes, 64u * 1024u * 1024u);
+  EXPECT_EQ(limits.max_crl_entries, 4000000u);
+}
+
 TEST(Limits, NullDefaultIsIgnored) {
   gcert_limits_default(nullptr);
 }

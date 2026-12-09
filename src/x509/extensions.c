@@ -311,7 +311,7 @@ static GCERT_Result rdn_ok(const GCERT_Der * rdn) {
 /* ReasonFlags, [1] IMPLICIT BIT STRING: at most two octets, in DER. Bit n of the result is the BIT STRING's bit n, which ASN.1 counts
  * from the first octet's most significant end; past aACompromise (bit 8)
  * nothing is defined, and a set bit there is malformed. */
-static GCERT_Result reasons_read(const GCERT_Der * field, unsigned * reasons) {
+GCERT_Result gcert_ext_reasons_read(const GCERT_Der * field, unsigned * reasons) {
   GCERT_Der bits = *field;
   const unsigned char * payload;
   size_t payload_len;
@@ -349,6 +349,39 @@ static GCERT_Result reasons_read(const GCERT_Der * field, unsigned * reasons) {
   return GCERT_OK;
 }
 
+/* distributionPoint [0]: a DistributionPointName, a CHOICE, so its [0] is
+ * explicit. Shared by cRLDistributionPoints, freshestCRL and a CRL's
+ * issuingDistributionPoint, which all carry one. */
+GCERT_Result gcert_ext_dp_name(const GCERT_Der * field, unsigned * kind,
+    const unsigned char ** name_out, size_t * name_len) {
+  GCERT_Der name;
+
+  if (field->constructed != 1 || whole(field->value, field->value_len, &name) != GCERT_OK ||
+      name.tag_class != GCERT_DER_CONTEXT) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (name.number == 0) {
+    if (name.constructed != 1 ||
+        gcert_ext_general_names_ok(name.value, name.value_len) != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
+    *kind = GCERT_DP_NAME_FULL;
+    *name_out = name.value;
+    *name_len = name.value_len;
+    return GCERT_OK;
+  }
+  if (name.number == 1) {
+    if (rdn_ok(&name) != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
+    *kind = GCERT_DP_NAME_RELATIVE;
+    *name_out = field->value;
+    *name_len = field->value_len;
+    return GCERT_OK;
+  }
+  return GCERT_ERR_CORRUPT;
+}
+
 static GCERT_Result dp_entry(const GCERT_Der * dp, void * out) {
   const unsigned char * p;
   size_t left;
@@ -372,32 +405,11 @@ static GCERT_Result dp_entry(const GCERT_Der * dp, void * out) {
     }
     last = (int)field.number;
     if (field.number == 0) {
-      /* distributionPoint: a CHOICE, so its [0] is explicit. */
-      GCERT_Der name;
-      if (field.constructed != 1 || whole(field.value, field.value_len, &name) != GCERT_OK ||
-          name.tag_class != GCERT_DER_CONTEXT) {
-        return GCERT_ERR_CORRUPT;
-      }
-      if (name.number == 0) {
-        if (name.constructed != 1 ||
-            gcert_ext_general_names_ok(name.value, name.value_len) != GCERT_OK) {
-          return GCERT_ERR_CORRUPT;
-        }
-        got.name_kind = GCERT_DP_NAME_FULL;
-        got.name = name.value;
-        got.name_len = name.value_len;
-      } else if (name.number == 1) {
-        if (rdn_ok(&name) != GCERT_OK) {
-          return GCERT_ERR_CORRUPT;
-        }
-        got.name_kind = GCERT_DP_NAME_RELATIVE;
-        got.name = field.value;
-        got.name_len = field.value_len;
-      } else {
+      if (gcert_ext_dp_name(&field, &got.name_kind, &got.name, &got.name_len) != GCERT_OK) {
         return GCERT_ERR_CORRUPT;
       }
     } else if (field.number == 1) {
-      if (reasons_read(&field, &got.reasons) != GCERT_OK) {
+      if (gcert_ext_reasons_read(&field, &got.reasons) != GCERT_OK) {
         return GCERT_ERR_CORRUPT;
       }
       got.reasons_set = 1;
@@ -460,6 +472,46 @@ GCERT_Result gcert_x509_crl_dp_next(const GCERT_X509 * cert, unsigned which,
   }
   at = *cursor;
   result = seq_of_step(value, value_len, 1, dp_entry, &at, &got);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  *out = got;
+  *cursor = at;
+  return GCERT_OK;
+}
+
+/* The same two walks over a value that is not in a certificate: a CRL's
+ * freshestCRL and authorityInfoAccess. */
+GCERT_Result gcert_ext_dp_list_ok(const unsigned char * p, size_t n) {
+  const unsigned char * body;
+  size_t body_len;
+  return seq_of_ok(p, n, 1, dp_entry, &body, &body_len);
+}
+
+GCERT_Result gcert_ext_dp_list_next(const unsigned char * p, size_t n, size_t * cursor,
+    GCERT_DistPoint * out) {
+  GCERT_DistPoint got;
+  size_t at = *cursor;
+  GCERT_Result result = seq_of_step(p, n, 1, dp_entry, &at, &got);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  *out = got;
+  *cursor = at;
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_ext_aia_ok(const unsigned char * p, size_t n) {
+  const unsigned char * body;
+  size_t body_len;
+  return seq_of_ok(p, n, 1, aia_entry, &body, &body_len);
+}
+
+GCERT_Result gcert_ext_aia_next(const unsigned char * p, size_t n, size_t * cursor,
+    GCERT_AccessDescription * out) {
+  GCERT_AccessDescription got;
+  size_t at = *cursor;
+  GCERT_Result result = seq_of_step(p, n, 1, aia_entry, &at, &got);
   if (result != GCERT_OK) {
     return result;
   }

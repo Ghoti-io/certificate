@@ -171,7 +171,7 @@ GCERT_Result check_crl(const unsigned char * data, size_t len) {
   if (gcert_x509_parse(ca_der.data(), ca_der.size(), &ca) != GCERT_OK) {
     return GCERT_ERR_INTERNAL;
   }
-  GCERT_Result parse = gcert_crl_parse(data, len, &crl);
+  GCERT_Result parse = gcert_crl_parse(data, len, nullptr, &crl);
   if (parse != GCERT_OK) {
     return parse;
   }

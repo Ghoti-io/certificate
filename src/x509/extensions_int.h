@@ -50,6 +50,24 @@ GCERT_Result gcert_ext_general_name_ok(const GCERT_Der * gn);
 /** A GeneralNames' contents: at least one GeneralName, each one well formed. */
 GCERT_Result gcert_ext_general_names_ok(const unsigned char * p, size_t n);
 
+/** ReasonFlags ([n] IMPLICIT BIT STRING) as the `GCERT_DP_REASON_*` bits. */
+GCERT_Result gcert_ext_reasons_read(const GCERT_Der * field, unsigned * reasons);
+
+/** A DistributionPointName, from the explicit [0] that carries it. */
+GCERT_Result gcert_ext_dp_name(const GCERT_Der * field, unsigned * kind,
+    const unsigned char ** name, size_t * name_len);
+
+/** A SEQUENCE OF DistributionPoint (cRLDistributionPoints' and freshestCRL's
+ *  syntax), whole, and one step of a walk over it. */
+GCERT_Result gcert_ext_dp_list_ok(const unsigned char * p, size_t n);
+GCERT_Result gcert_ext_dp_list_next(const unsigned char * p, size_t n, size_t * cursor,
+    GCERT_DistPoint * out);
+
+/** authorityInfoAccess's syntax, whole, and one step of a walk over it. */
+GCERT_Result gcert_ext_aia_ok(const unsigned char * p, size_t n);
+GCERT_Result gcert_ext_aia_next(const unsigned char * p, size_t n, size_t * cursor,
+    GCERT_AccessDescription * out);
+
 /* The parser's half: check the extension value (the OCTET STRING's contents)
  * and record it in @p out. GCERT_ERR_CORRUPT when it is malformed. */
 GCERT_Result gcert_ext_parse_aia(const unsigned char * p, size_t n, int critical,

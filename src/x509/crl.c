@@ -21,87 +21,340 @@
 /**
  * @file
  *
- * CertificateList. Revoked serials stay in the caller's buffer and are
- * walked when asked.
+ * CertificateList (RFC 5280 5.1 to 5.3): the parse, which reads every CRL
+ * extension and leaves the entries in the caller's buffer; the entry walk;
+ * the lookup by issuer and serial; and the sorted index.
  */
 
 #include <ghoti.io/certificate/macros.h>
 
 #include <ghoti.io/certificate/crl.h>
+#include <ghoti.io/certificate/identity.h>
 
 #include "../der/der_int.h"
+#include "../names/dn_int.h"
+#include "crl_int.h"
+#include "extensions_int.h"
 #include "signed.h"
 
+#include <stdlib.h>
 #include <string.h>
 
-static int same_uint(const unsigned char * a, size_t a_len, const unsigned char * b,
-    size_t b_len) {
-  while (a_len > 0 && a[0] == 0) {
-    a++;
-    a_len--;
+/* id-ce (2.5.29) arcs of the CRL and entry extensions RFC 5280 defines. */
+static const unsigned char OID_AKI[] = {0x55, 0x1d, 0x23};
+static const unsigned char OID_CRL_NUMBER[] = {0x55, 0x1d, 0x14};
+static const unsigned char OID_IDP[] = {0x55, 0x1d, 0x1c};
+static const unsigned char OID_DELTA[] = {0x55, 0x1d, 0x1b};
+static const unsigned char OID_FRESHEST[] = {0x55, 0x1d, 0x2e};
+static const unsigned char OID_AIA[] = {0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01};
+static const unsigned char OID_REASON[] = {0x55, 0x1d, 0x15};
+static const unsigned char OID_INVALIDITY[] = {0x55, 0x1d, 0x18};
+static const unsigned char OID_CERT_ISSUER[] = {0x55, 0x1d, 0x1d};
+
+/* CRLReason removeFromCRL; reason 7 is unassigned. */
+#define REASON_MAX 10
+#define REASON_UNASSIGNED 7
+
+static int strip_zeros(const unsigned char ** p, size_t * n) {
+  while (*n > 1 && (*p)[0] == 0) {
+    (*p)++;
+    (*n)--;
   }
-  while (b_len > 0 && b[0] == 0) {
-    b++;
-    b_len--;
-  }
-  return gcert_der_eq(a, a_len, b, b_len);
+  return 1;
 }
 
-static GCERT_Result skip_extensions(const unsigned char * p, size_t n) {
-  GCERT_Der seq;
-  GCERT_Result result;
-  const unsigned char * cursor;
-  size_t left;
+/* The first differing byte of two equal-length runs, by a loop over all of
+ * them: these are public bytes, but the library spells an ordering compare
+ * one way everywhere, so that no early-exit compare is there to be copied. */
+static int run_cmp(const unsigned char * a, const unsigned char * b, size_t n) {
+  int c = 0;
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (c == 0 && a[i] != b[i]) {
+      c = a[i] < b[i] ? -1 : 1;
+    }
+  }
+  return c;
+}
 
-  result = gcert_der_tlv(p, n, &seq);
-  if (result != GCERT_OK || seq.total_len != n ||
-      !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16)) {
+int gcert_crl_bytes_cmp(const unsigned char * a, size_t a_len, const unsigned char * b,
+    size_t b_len) {
+  size_t n = a_len < b_len ? a_len : b_len;
+  int c;
+  if (a == NULL || b == NULL) {
+    return (a != NULL) - (b != NULL);
+  }
+  c = run_cmp(a, b, n);
+  if (c != 0) {
+    return c;
+  }
+  return a_len < b_len ? -1 : a_len > b_len ? 1 : 0;
+}
+
+int gcert_crl_number_cmp(const unsigned char * a, size_t a_len, const unsigned char * b,
+    size_t b_len) {
+  strip_zeros(&a, &a_len);
+  strip_zeros(&b, &b_len);
+  if (a_len != b_len) {
+    return a_len < b_len ? -1 : 1;
+  }
+  return run_cmp(a, b, a_len);
+}
+
+static GCERT_Result whole(const unsigned char * p, size_t n, GCERT_Der * out) {
+  if (p == NULL || n == 0 || gcert_der_tlv(p, n, out) != GCERT_OK || out->total_len != n) {
     return GCERT_ERR_CORRUPT;
   }
-  cursor = seq.value;
-  left = seq.value_len;
+  return GCERT_OK;
+}
+
+/* One Extension: its extnID, criticality and extnValue's contents. */
+static GCERT_Result extension(const GCERT_Der * ext, GCERT_Der * oid, int * critical,
+    GCERT_Der * value) {
+  const unsigned char * p;
+  size_t left;
+  GCERT_Der field;
+
+  if (!gcert_der_is(ext, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  p = ext->value;
+  left = ext->value_len;
+  if (gcert_der_next(&p, &left, oid) != GCERT_OK || gcert_der_oid_ok(oid) != GCERT_OK ||
+      gcert_der_next(&p, &left, &field) != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *critical = 0;
+  if (gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 1)) {
+    /* DER leaves the FALSE default out, so a present BOOLEAN is TRUE. */
+    if (field.value_len != 1 || field.value[0] != 0xff) {
+      return GCERT_ERR_CORRUPT;
+    }
+    *critical = 1;
+    if (gcert_der_next(&p, &left, &field) != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
+  }
+  if (left != 0 || !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 4)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *value = field;
+  return GCERT_OK;
+}
+
+/* RFC 5280 5.2 and 5.3: an extnID appears at most once. Every extension
+ * before @p end in @p body has been read by extension(), so this walk cannot
+ * fail; the caller has bounded the count, so the comparison is bounded. */
+static int repeated(const unsigned char * body, const unsigned char * end,
+    const GCERT_Der * oid) {
+  const unsigned char * p = body;
+  size_t left = (size_t)(end - body);
   while (left != 0) {
     GCERT_Der ext;
-    GCERT_Der field;
-    GCERT_Der oid;
+    GCERT_Der other;
     const unsigned char * ep;
     size_t eleft;
-    static const unsigned char OID_CRL_NUMBER[] = {0x55, 0x1d, 0x14};
-    result = gcert_der_next(&cursor, &left, &ext);
-    if (result != GCERT_OK || !gcert_der_is(&ext, GCERT_DER_UNIVERSAL, 1, 16)) {
-      return GCERT_ERR_CORRUPT;
+    if (gcert_der_next(&p, &left, &ext) != GCERT_OK) {
+      return 0;
     }
     ep = ext.value;
     eleft = ext.value_len;
-    result = gcert_der_next(&ep, &eleft, &oid);
-    if (result != GCERT_OK || gcert_der_oid_ok(&oid) != GCERT_OK) {
+    if (gcert_der_next(&ep, &eleft, &other) != GCERT_OK) {
+      return 0;
+    }
+    if (gcert_der_eq(other.value, other.value_len, oid->value, oid->value_len)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* A cRLNumber or BaseCRLNumber: a non-negative INTEGER of at most 20 octets,
+ * the whole extension value. */
+static GCERT_Result crl_number(const GCERT_Der * value, const unsigned char ** be,
+    size_t * be_len) {
+  GCERT_Der num;
+  if (whole(value->value, value->value_len, &num) != GCERT_OK ||
+      gcert_der_unsigned(&num, be, be_len) != GCERT_OK || *be_len > GCERT_CRL_NUMBER_MAX) {
+    return GCERT_ERR_CORRUPT;
+  }
+  return GCERT_OK;
+}
+
+/* AuthorityKeyIdentifier: keyIdentifier [0], authorityCertIssuer [1],
+ * authorityCertSerialNumber [2], in order, each at most once. */
+static GCERT_Result aki(const GCERT_Der * value, GCERT_Crl * out) {
+  GCERT_Der seq;
+  const unsigned char * p;
+  size_t left;
+  int last = -1;
+
+  if (whole(value->value, value->value_len, &seq) != GCERT_OK ||
+      !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  p = seq.value;
+  left = seq.value_len;
+  while (left != 0) {
+    GCERT_Der field;
+    if (gcert_der_next(&p, &left, &field) != GCERT_OK ||
+        field.tag_class != GCERT_DER_CONTEXT || field.number > 2 ||
+        (int)field.number <= last) {
       return GCERT_ERR_CORRUPT;
     }
-    result = gcert_der_next(&ep, &eleft, &field);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    if (gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 1)) {
-      int critical = field.value_len == 1 && field.value[0] == 0xff;
-      if (field.value_len != 1 || (field.value[0] != 0 && field.value[0] != 0xff)) {
+    last = (int)field.number;
+    if (field.number == 0) {
+      if (field.constructed != 0) {
         return GCERT_ERR_CORRUPT;
       }
-      if (critical && !gcert_der_oid_is(&oid, OID_CRL_NUMBER, sizeof OID_CRL_NUMBER)) {
-        return GCERT_ERR_UNSUPPORTED;
-      }
-      result = gcert_der_next(&ep, &eleft, &field);
-      if (result != GCERT_OK) {
-        return result;
+      if (field.value_len != 0) {
+        out->aki = field.value;
+        out->aki_len = field.value_len;
       }
     }
-    if (eleft != 0 || !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 4)) {
+  }
+  return GCERT_OK;
+}
+
+/* issuingDistributionPoint (RFC 5280 5.2.5). Its fields are IMPLICIT, so a
+ * BOOLEAN is a primitive [n] holding one octet, and DER leaves a FALSE
+ * default out: a present one must be TRUE. */
+static GCERT_Result idp(const GCERT_Der * value, GCERT_Crl * out) {
+  GCERT_Der seq;
+  const unsigned char * p;
+  size_t left;
+  int last = -1;
+  GCERT_CrlIdp got;
+
+  if (whole(value->value, value->value_len, &seq) != GCERT_OK ||
+      !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16) || seq.value_len == 0) {
+    return GCERT_ERR_CORRUPT;
+  }
+  memset(&got, 0, sizeof got);
+  got.name_kind = GCERT_DP_NAME_NONE;
+  p = seq.value;
+  left = seq.value_len;
+  while (left != 0) {
+    GCERT_Der field;
+    if (gcert_der_next(&p, &left, &field) != GCERT_OK ||
+        field.tag_class != GCERT_DER_CONTEXT || field.number > 5 ||
+        (int)field.number <= last) {
+      return GCERT_ERR_CORRUPT;
+    }
+    last = (int)field.number;
+    switch (field.number) {
+      case 0:
+        if (gcert_ext_dp_name(&field, &got.name_kind, &got.name, &got.name_len) != GCERT_OK) {
+          return GCERT_ERR_CORRUPT;
+        }
+        break;
+      case 3:
+        if (gcert_ext_reasons_read(&field, &got.only_some_reasons) != GCERT_OK) {
+          return GCERT_ERR_CORRUPT;
+        }
+        got.only_some_reasons_set = 1;
+        break;
+      default:
+        if (field.constructed != 0 || field.value_len != 1 || field.value[0] != 0xff) {
+          return GCERT_ERR_CORRUPT;
+        }
+        if (field.number == 1) {
+          got.only_user_certs = 1;
+        } else if (field.number == 2) {
+          got.only_ca_certs = 1;
+        } else if (field.number == 4) {
+          got.indirect_crl = 1;
+        } else {
+          got.only_attribute_certs = 1;
+        }
+        break;
+    }
+  }
+  if (got.only_user_certs + got.only_ca_certs + got.only_attribute_certs > 1) {
+    return GCERT_ERR_CORRUPT;
+  }
+  out->idp_set = 1;
+  out->idp = got;
+  out->idp_value = value->value;
+  out->idp_value_len = value->value_len;
+  return GCERT_OK;
+}
+
+/* crlExtensions' contents: [0] EXPLICIT Extensions. */
+static GCERT_Result crl_extensions(const GCERT_Der * wrapper, GCERT_Crl * out) {
+  GCERT_Der seq;
+  const unsigned char * p;
+  size_t left;
+  size_t count = 0;
+  GCERT_Result result;
+
+  if (wrapper->constructed != 1 || whole(wrapper->value, wrapper->value_len, &seq) != GCERT_OK ||
+      !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16) || seq.value_len == 0) {
+    return GCERT_ERR_CORRUPT;
+  }
+  /* The count first, so the repeat check below is bounded before it runs. */
+  p = seq.value;
+  left = seq.value_len;
+  while (left != 0) {
+    GCERT_Der ext;
+    if (gcert_der_next(&p, &left, &ext) != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
+    if (++count > GCERT_X509_EXTENSIONS_MAX) {
+      return GCERT_ERR_LIMIT;
+    }
+  }
+  p = seq.value;
+  left = seq.value_len;
+  while (left != 0) {
+    GCERT_Der ext;
+    GCERT_Der oid;
+    GCERT_Der value;
+    int critical;
+    const unsigned char * here = p;
+    if (gcert_der_next(&p, &left, &ext) != GCERT_OK ||
+        extension(&ext, &oid, &critical, &value) != GCERT_OK ||
+        repeated(seq.value, here, &oid)) {
+      return GCERT_ERR_CORRUPT;
+    }
+    if (gcert_der_oid_is(&oid, OID_AKI, sizeof OID_AKI)) {
+      result = aki(&value, out);
+    } else if (gcert_der_oid_is(&oid, OID_CRL_NUMBER, sizeof OID_CRL_NUMBER)) {
+      result = crl_number(&value, &out->crl_number, &out->crl_number_len);
+      out->crl_number_set = result == GCERT_OK;
+    } else if (gcert_der_oid_is(&oid, OID_IDP, sizeof OID_IDP)) {
+      result = idp(&value, out);
+      out->idp_critical = critical;
+    } else if (gcert_der_oid_is(&oid, OID_DELTA, sizeof OID_DELTA)) {
+      result = crl_number(&value, &out->base_crl_number, &out->base_crl_number_len);
+      out->delta = result == GCERT_OK;
+      out->delta_critical = critical;
+    } else if (gcert_der_oid_is(&oid, OID_FRESHEST, sizeof OID_FRESHEST)) {
+      result = gcert_ext_dp_list_ok(value.value, value.value_len);
+      out->freshest_crl = value.value;
+      out->freshest_crl_len = value.value_len;
+    } else if (gcert_der_oid_is(&oid, OID_AIA, sizeof OID_AIA)) {
+      result = gcert_ext_aia_ok(value.value, value.value_len);
+      out->aia = value.value;
+      out->aia_len = value.value_len;
+    } else {
+      /* RFC 5280 5.2: a critical extension not understood means the list
+       * MUST NOT be used. Not a broken encoding, so the parse goes on and
+       * says so. */
+      if (critical) {
+        out->unusable_critical = 1;
+      }
+      result = GCERT_OK;
+    }
+    if (result != GCERT_OK) {
       return GCERT_ERR_CORRUPT;
     }
   }
   return GCERT_OK;
 }
 
-GCERT_Result gcert_crl_parse(const void * der, size_t len, GCERT_Crl * out) {
+GCERT_Result gcert_crl_parse(const void * der, size_t len, const GCERT_Limits * limits,
+    GCERT_Crl * out) {
   GCERT_Der seq;
   GCERT_Der tbs;
   GCERT_Der alg;
@@ -114,14 +367,20 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, GCERT_Crl * out) {
   size_t bits_len;
   uint32_t inner_key;
   uint32_t inner_hash;
-  int saw_revoked = 0;
+  uint32_t max_bytes = GCERT_CRL_BYTES_DEFAULT;
 
   if (out == NULL || (der == NULL && len != 0)) {
     return GCERT_ERR_INVALID;
   }
   memset(out, 0, sizeof *out);
-  if (len == 0 || len > GCERT_X509_DER_MAX) {
-    return len == 0 ? GCERT_ERR_CORRUPT : GCERT_ERR_LIMIT;
+  if (limits != NULL && limits->max_crl_bytes != 0) {
+    max_bytes = limits->max_crl_bytes;
+  }
+  if (len == 0) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (len > max_bytes) {
+    return GCERT_ERR_LIMIT;
   }
   result = gcert_der_tlv(der, len, &seq);
   if (result != GCERT_OK || seq.total_len != len ||
@@ -136,54 +395,48 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, GCERT_Crl * out) {
   }
   out->tbs = p - tbs.total_len;
   out->tbs_len = tbs.total_len;
-  result = gcert_der_next(&p, &left, &alg);
-  if (result != GCERT_OK) {
-    return result;
-  }
-  result = gcert_der_next(&p, &left, &sig);
-  if (result != GCERT_OK || left != 0) {
+  if (gcert_der_next(&p, &left, &alg) != GCERT_OK ||
+      gcert_der_next(&p, &left, &sig) != GCERT_OK || left != 0) {
     return GCERT_ERR_CORRUPT;
   }
+
+  /* TBSCertList: version (v2) OPTIONAL, signature, issuer, thisUpdate,
+   * nextUpdate OPTIONAL, revokedCertificates OPTIONAL, crlExtensions [0]
+   * OPTIONAL. */
   p = tbs.value;
   left = tbs.value_len;
-  result = gcert_der_next(&p, &left, &field);
-  if (result != GCERT_OK) {
-    return result;
+  if (gcert_der_next(&p, &left, &field) != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
   }
   if (gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 2)) {
     const unsigned char * be;
     size_t be_len;
     result = gcert_der_unsigned(&field, &be, &be_len);
-    if (result != GCERT_OK || be_len != 1 || be[0] != 1) {
+    if (result != GCERT_OK || be_len != 1 || be[0] != 1 ||
+        gcert_der_next(&p, &left, &field) != GCERT_OK) {
       return GCERT_ERR_CORRUPT;
-    }
-    result = gcert_der_next(&p, &left, &field);
-    if (result != GCERT_OK) {
-      return result;
     }
   }
   result = x509_sig_alg(&field, &inner_key, &inner_hash);
   if (result != GCERT_OK) {
     return result;
   }
-  result = gcert_der_next(&p, &left, &field);
-  if (result != GCERT_OK || !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 1, 16)) {
+  if (gcert_der_next(&p, &left, &field) != GCERT_OK ||
+      !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 1, 16)) {
     return GCERT_ERR_CORRUPT;
   }
   out->issuer = p - field.total_len;
   out->issuer_len = field.total_len;
-  result = gcert_der_next(&p, &left, &field);
-  if (result != GCERT_OK) {
-    return result;
+  if (gcert_der_next(&p, &left, &field) != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
   }
   result = gcert_der_time(&field, &out->this_update);
   if (result != GCERT_OK) {
     return result;
   }
   if (left != 0) {
-    result = gcert_der_next(&p, &left, &field);
-    if (result != GCERT_OK) {
-      return result;
+    if (gcert_der_next(&p, &left, &field) != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
     }
     if (gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 23) ||
         gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 24)) {
@@ -192,52 +445,33 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, GCERT_Crl * out) {
         return result;
       }
       out->next_set = 1;
-    } else if (gcert_der_is(&field, GCERT_DER_UNIVERSAL, 1, 16)) {
+      field.total_len = 0;  /* consumed */
+      if (left != 0 && gcert_der_next(&p, &left, &field) != GCERT_OK) {
+        return GCERT_ERR_CORRUPT;
+      }
+    }
+    if (field.total_len != 0 && gcert_der_is(&field, GCERT_DER_UNIVERSAL, 1, 16)) {
       out->revoked = field.value;
       out->revoked_len = field.value_len;
-      saw_revoked = 1;
-    } else if (field.tag_class == GCERT_DER_CONTEXT && field.constructed == 1 &&
-        field.number == 0) {
-      result = skip_extensions(field.value, field.value_len);
-      if (result != GCERT_OK || left != 0) {
-        return result != GCERT_OK ? result : GCERT_ERR_CORRUPT;
+      field.total_len = 0;
+      if (left != 0 && gcert_der_next(&p, &left, &field) != GCERT_OK) {
+        return GCERT_ERR_CORRUPT;
       }
-    } else {
-      return GCERT_ERR_CORRUPT;
+    }
+    if (field.total_len != 0) {
+      if (field.tag_class != GCERT_DER_CONTEXT || field.number != 0 || left != 0) {
+        return GCERT_ERR_CORRUPT;
+      }
+      result = crl_extensions(&field, out);
+      if (result != GCERT_OK) {
+        return result;
+      }
     }
   }
-  if (out->next_set && !saw_revoked && left != 0) {
-    result = gcert_der_next(&p, &left, &field);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    if (gcert_der_is(&field, GCERT_DER_UNIVERSAL, 1, 16)) {
-      out->revoked = field.value;
-      out->revoked_len = field.value_len;
-      saw_revoked = 1;
-    } else if (field.tag_class == GCERT_DER_CONTEXT && field.constructed == 1 &&
-        field.number == 0) {
-      result = skip_extensions(field.value, field.value_len);
-      if (result != GCERT_OK || left != 0) {
-        return result != GCERT_OK ? result : GCERT_ERR_CORRUPT;
-      }
-    } else {
-      return GCERT_ERR_CORRUPT;
-    }
-  }
-  if (saw_revoked && left != 0) {
-    result = gcert_der_next(&p, &left, &field);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    if (!(field.tag_class == GCERT_DER_CONTEXT && field.constructed == 1 &&
-        field.number == 0) || left != 0) {
-      return GCERT_ERR_CORRUPT;
-    }
-    result = skip_extensions(field.value, field.value_len);
-    if (result != GCERT_OK) {
-      return result;
-    }
+  /* RFC 5280 5.2.4: a delta CRL MUST carry a cRLNumber. Without one there is
+   * no way to place it after a complete list, so it may not be used. */
+  if (out->delta && !out->crl_number_set) {
+    out->unusable_critical = 1;
   }
   result = x509_sig_alg(&alg, &out->sig_key, &out->sig_hash);
   if (result != GCERT_OK || out->sig_key != inner_key || out->sig_hash != inner_hash) {
@@ -259,40 +493,535 @@ GCERT_Result gcert_crl_signed_by(const GCERT_Crl * crl, const GCERT_X509 * issue
       crl->tbs, crl->tbs_len, issuer);
 }
 
-GCERT_Result gcert_crl_contains(const GCERT_Crl * crl, const void * serial,
-    size_t serial_len) {
-  const unsigned char * p;
-  size_t left;
-
-  if (crl == NULL || (serial == NULL && serial_len != 0)) {
+GCERT_Result gcert_crl_freshest_next(const GCERT_Crl * crl, size_t * cursor,
+    GCERT_DistPoint * out) {
+  if (crl == NULL || cursor == NULL || out == NULL) {
     return GCERT_ERR_INVALID;
   }
-  p = crl->revoked;
-  left = crl->revoked_len;
+  if (crl->freshest_crl == NULL) {
+    return crl->freshest_crl_len != 0 ? GCERT_ERR_CORRUPT : GCERT_ERR_FORMAT;
+  }
+  return gcert_ext_dp_list_next(crl->freshest_crl, crl->freshest_crl_len, cursor, out);
+}
+
+GCERT_Result gcert_crl_aia_next(const GCERT_Crl * crl, size_t * cursor,
+    GCERT_AccessDescription * out) {
+  if (crl == NULL || cursor == NULL || out == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  if (crl->aia == NULL) {
+    return crl->aia_len != 0 ? GCERT_ERR_CORRUPT : GCERT_ERR_FORMAT;
+  }
+  return gcert_ext_aia_next(crl->aia, crl->aia_len, cursor, out);
+}
+
+/* --- Entries --------------------------------------------------------------- */
+
+/* A serial: any minimally encoded INTEGER (gcert_der_next has refused a
+ * non-minimal one). A positive one is reported as its magnitude. */
+static GCERT_Result entry_serial(const GCERT_Der * num, GCERT_CrlEntry * out) {
+  if (!gcert_der_is(num, GCERT_DER_UNIVERSAL, 0, 2) || num->value_len == 0) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if ((num->value[0] & 0x80u) != 0) {
+    if (num->value_len >= 2 && num->value[0] == 0xff && (num->value[1] & 0x80u) != 0) {
+      return GCERT_ERR_CORRUPT;  /* not minimal */
+    }
+    out->negative = 1;
+    out->serial = num->value;
+    out->serial_len = num->value_len;
+    return GCERT_OK;
+  }
+  return gcert_der_unsigned(num, &out->serial, &out->serial_len) == GCERT_OK
+      ? GCERT_OK : GCERT_ERR_CORRUPT;
+}
+
+/* crlEntryExtensions: Extensions, a SEQUENCE SIZE (1..MAX). */
+static GCERT_Result entry_extensions(const GCERT_Der * seq, GCERT_CrlEntry * out,
+    const unsigned char ** carry, size_t * carry_len) {
+  const unsigned char * p;
+  size_t left;
+  size_t count = 0;
+
+  if (!gcert_der_is(seq, GCERT_DER_UNIVERSAL, 1, 16) || seq->value_len == 0) {
+    return GCERT_ERR_CORRUPT;
+  }
+  p = seq->value;
+  left = seq->value_len;
   while (left != 0) {
-    GCERT_Der entry;
-    GCERT_Der num;
-    const unsigned char * ep;
-    size_t eleft;
-    const unsigned char * be;
-    size_t be_len;
-    GCERT_Result result = gcert_der_next(&p, &left, &entry);
-    if (result != GCERT_OK || !gcert_der_is(&entry, GCERT_DER_UNIVERSAL, 1, 16)) {
+    GCERT_Der ext;
+    if (gcert_der_next(&p, &left, &ext) != GCERT_OK) {
       return GCERT_ERR_CORRUPT;
     }
-    ep = entry.value;
-    eleft = entry.value_len;
-    result = gcert_der_next(&ep, &eleft, &num);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    result = gcert_der_unsigned(&num, &be, &be_len);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    if (same_uint(be, be_len, serial, serial_len)) {
-      return GCERT_OK;
+    /* Counted before any two are compared: the repeat check is quadratic,
+     * and it runs for every entry of a list that may hold millions. */
+    if (++count > GCERT_CRL_ENTRY_EXTENSIONS_MAX) {
+      return GCERT_ERR_CORRUPT;
     }
   }
-  return GCERT_ERR_MISMATCH;
+  p = seq->value;
+  left = seq->value_len;
+  while (left != 0) {
+    GCERT_Der ext;
+    GCERT_Der oid;
+    GCERT_Der value;
+    GCERT_Der inner;
+    int critical;
+    const unsigned char * here = p;
+    if (gcert_der_next(&p, &left, &ext) != GCERT_OK ||
+        extension(&ext, &oid, &critical, &value) != GCERT_OK ||
+        repeated(seq->value, here, &oid)) {
+      return GCERT_ERR_CORRUPT;
+    }
+    if (gcert_der_oid_is(&oid, OID_REASON, sizeof OID_REASON)) {
+      /* CRLReason ::= ENUMERATED, 0 to 10, 7 unassigned. */
+      if (whole(value.value, value.value_len, &inner) != GCERT_OK ||
+          !gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 0, 10) || inner.value_len != 1 ||
+          inner.value[0] > REASON_MAX || inner.value[0] == REASON_UNASSIGNED) {
+        return GCERT_ERR_CORRUPT;
+      }
+      out->reason_code = inner.value[0];
+    } else if (gcert_der_oid_is(&oid, OID_INVALIDITY, sizeof OID_INVALIDITY)) {
+      if (whole(value.value, value.value_len, &inner) != GCERT_OK ||
+          !gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 0, 24) ||
+          gcert_der_time(&inner, &out->invalidity_date) != GCERT_OK) {
+        return GCERT_ERR_CORRUPT;
+      }
+    } else if (gcert_der_oid_is(&oid, OID_CERT_ISSUER, sizeof OID_CERT_ISSUER)) {
+      if (whole(value.value, value.value_len, &inner) != GCERT_OK ||
+          !gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 1, 16) ||
+          gcert_ext_general_names_ok(inner.value, inner.value_len) != GCERT_OK) {
+        return GCERT_ERR_CORRUPT;
+      }
+      out->has_cert_issuer = 1;
+      *carry = inner.value;
+      *carry_len = inner.value_len;
+    } else if (critical) {
+      out->critical_unknown = 1;
+    }
+  }
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_crl_entry_next(const GCERT_Crl * crl, size_t * cursor,
+    const unsigned char ** carry, size_t * carry_len, GCERT_CrlEntry * out) {
+  const unsigned char * p;
+  size_t left;
+  GCERT_Der entry;
+  GCERT_Der field;
+  const unsigned char * ep;
+  size_t eleft;
+  GCERT_CrlEntry got;
+  GCERT_Result result;
+
+  if (*cursor > crl->revoked_len) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (*cursor == crl->revoked_len) {
+    return GCERT_ERR_FORMAT;
+  }
+  p = crl->revoked + *cursor;
+  left = crl->revoked_len - *cursor;
+  if (gcert_der_next(&p, &left, &entry) != GCERT_OK ||
+      !gcert_der_is(&entry, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  memset(&got, 0, sizeof got);
+  got.reason_code = -1;
+  got.at = *cursor;
+  ep = entry.value;
+  eleft = entry.value_len;
+  if (gcert_der_next(&ep, &eleft, &field) != GCERT_OK || entry_serial(&field, &got) != GCERT_OK ||
+      gcert_der_next(&ep, &eleft, &field) != GCERT_OK ||
+      gcert_der_time(&field, &got.revoked_at) != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (eleft != 0) {
+    if (gcert_der_next(&ep, &eleft, &field) != GCERT_OK || eleft != 0) {
+      return GCERT_ERR_CORRUPT;
+    }
+    result = entry_extensions(&field, &got, carry, carry_len);
+    if (result != GCERT_OK) {
+      return result;
+    }
+  }
+  got.issuer = *carry;
+  got.issuer_len = *carry_len;
+  *out = got;
+  *cursor = (size_t)(p - crl->revoked);
+  return GCERT_OK;
+}
+
+int gcert_crl_names_hold_dn(const unsigned char * names, size_t names_len,
+    const unsigned char * name, size_t name_len) {
+  size_t cursor = 0;
+  unsigned choice;
+  const unsigned char * v;
+  size_t vlen;
+  while (gcert_general_names_next(names, names_len, &cursor, &choice, &v, &vlen) == GCERT_OK) {
+    if (choice == GCERT_SAN_DIRECTORY && gcert_dn_same(v, vlen, name, name_len)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Is @p e about the certificate with this issuer and serial? */
+static int entry_is(const GCERT_Crl * crl, const GCERT_CrlEntry * e,
+    const unsigned char * cert_issuer, size_t cert_issuer_len, const unsigned char * serial,
+    size_t serial_len) {
+  if (e->negative || gcert_crl_number_cmp(e->serial, e->serial_len, serial, serial_len) != 0) {
+    return 0;
+  }
+  if (e->issuer == NULL) {
+    return gcert_dn_same(crl->issuer, crl->issuer_len, cert_issuer, cert_issuer_len);
+  }
+  return gcert_crl_names_hold_dn(e->issuer, e->issuer_len, cert_issuer, cert_issuer_len);
+}
+
+/* --- The index ------------------------------------------------------------- */
+
+typedef struct IndexEntry {
+  const unsigned char * serial;   /* magnitude, leading zeros stripped */
+  uint32_t serial_len;
+  uint32_t group;                 /* index into groups */
+  size_t at;                      /* offset of the entry in GCERT_Crl::revoked */
+} IndexEntry;
+
+typedef struct Group {
+  const unsigned char * issuer;   /* certificateIssuer contents, or NULL for the list's issuer */
+  size_t issuer_len;
+  size_t first;                   /* first entry of this group, once sorted */
+  size_t count;
+} Group;
+
+struct GCERT_CrlIndex {
+  const GCERT_Allocator * alloc;
+  const unsigned char * revoked;  /* the list this indexes */
+  size_t revoked_len;
+  IndexEntry * entries;
+  size_t count;
+  Group * groups;
+  size_t group_count;
+  int critical_unknown;
+  int cert_issuer_seen;
+};
+
+#define bytes_cmp gcert_crl_bytes_cmp
+
+static int serial_cmp(const unsigned char * a, size_t a_len, const unsigned char * b,
+    size_t b_len) {
+  if (a_len != b_len) {
+    return a_len < b_len ? -1 : 1;
+  }
+  return run_cmp(a, b, a_len);
+}
+
+static int group_order(const void * x, const void * y) {
+  const Group * a = (const Group *)x;
+  const Group * b = (const Group *)y;
+  int c = bytes_cmp(a->issuer, a->issuer_len, b->issuer, b->issuer_len);
+  if (c != 0) {
+    return c;
+  }
+  /* Raw groups of equal bytes keep their order (first holds their first). */
+  return a->first < b->first ? -1 : a->first > b->first ? 1 : 0;
+}
+
+static int entry_order(const void * x, const void * y) {
+  const IndexEntry * a = (const IndexEntry *)x;
+  const IndexEntry * b = (const IndexEntry *)y;
+  if (a->group != b->group) {
+    return a->group < b->group ? -1 : 1;
+  }
+  return serial_cmp(a->serial, a->serial_len, b->serial, b->serial_len);
+}
+
+void gcert_crl_index_free(GCERT_CrlIndex * index) {
+  const GCERT_Allocator * a;
+  if (index == NULL) {
+    return;
+  }
+  a = index->alloc;
+  if (index->entries != NULL) {
+    a->free_fn(a->ctx, index->entries);
+  }
+  if (index->groups != NULL) {
+    a->free_fn(a->ctx, index->groups);
+  }
+  a->free_fn(a->ctx, index);
+}
+
+GCERT_Result gcert_crl_index_build(const GCERT_Crl * crl, const GCERT_Limits * limits,
+    const GCERT_Allocator * alloc, GCERT_CrlIndex ** out) {
+  GCERT_CrlIndex * idx;
+  uint32_t max_entries = GCERT_CRL_ENTRIES_DEFAULT;
+  size_t cursor = 0;
+  const unsigned char * carry = NULL;
+  size_t carry_len = 0;
+  size_t walked = 0;
+  size_t cap = 0;
+  size_t group_cap = 0;
+  size_t * remap = NULL;
+  size_t i;
+  GCERT_Result result;
+
+  if (out == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  *out = NULL;
+  if (crl == NULL || crl->tbs == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  if (alloc == NULL) {
+    alloc = gcert_allocator_default();
+  }
+  if (limits != NULL && limits->max_crl_entries != 0) {
+    max_entries = limits->max_crl_entries;
+  }
+  idx = (GCERT_CrlIndex *)alloc->calloc_fn(alloc->ctx, 1, sizeof *idx);
+  if (idx == NULL) {
+    return GCERT_ERR_OOM;
+  }
+  idx->alloc = alloc;
+  idx->revoked = crl->revoked;
+  idx->revoked_len = crl->revoked_len;
+
+  for (;;) {
+    GCERT_CrlEntry e;
+    const unsigned char * before = carry;
+    result = gcert_crl_entry_next(crl, &cursor, &carry, &carry_len, &e);
+    if (result == GCERT_ERR_FORMAT) {
+      break;
+    }
+    if (result != GCERT_OK) {
+      goto fail;
+    }
+    if (++walked > max_entries) {
+      result = GCERT_ERR_LIMIT;
+      goto fail;
+    }
+    idx->critical_unknown |= e.critical_unknown;
+    idx->cert_issuer_seen |= e.has_cert_issuer;
+    /* A new certificateIssuer, or the first entry, opens a raw group. */
+    if (idx->group_count == 0 || e.has_cert_issuer || before != carry) {
+      if (idx->group_count == group_cap) {
+        size_t next = group_cap == 0 ? 4 : group_cap * 2;
+        Group * g;
+        /* A caller may raise max_crl_entries past what a 32-bit size can
+         * hold as a table; that is a bound reached, not memory exhausted. */
+        if (next > ((size_t)-1) / sizeof *g) {
+          result = GCERT_ERR_LIMIT;
+          goto fail;
+        }
+        g = (Group *)alloc->realloc_fn(alloc->ctx, idx->groups, next * sizeof *g);
+        if (g == NULL) {
+          result = GCERT_ERR_OOM;
+          goto fail;
+        }
+        idx->groups = g;
+        group_cap = next;
+      }
+      idx->groups[idx->group_count].issuer = e.issuer;
+      idx->groups[idx->group_count].issuer_len = e.issuer_len;
+      idx->groups[idx->group_count].first = idx->group_count;
+      idx->groups[idx->group_count].count = 0;
+      idx->group_count++;
+    }
+    if (e.negative) {
+      continue;  /* checked, and matches no certificate */
+    }
+    if (idx->count == cap) {
+      size_t next = cap == 0 ? 64 : cap * 2;
+      IndexEntry * v;
+      if (next > max_entries) {
+        next = max_entries;
+      }
+      if (next > ((size_t)-1) / sizeof *v) {
+        result = GCERT_ERR_LIMIT;
+        goto fail;
+      }
+      v = (IndexEntry *)alloc->realloc_fn(alloc->ctx, idx->entries, next * sizeof *v);
+      if (v == NULL) {
+        result = GCERT_ERR_OOM;
+        goto fail;
+      }
+      idx->entries = v;
+      cap = next;
+    }
+    strip_zeros(&e.serial, &e.serial_len);
+    idx->entries[idx->count].serial = e.serial;
+    idx->entries[idx->count].serial_len = (uint32_t)e.serial_len;
+    idx->entries[idx->count].group = (uint32_t)(idx->group_count - 1);
+    idx->entries[idx->count].at = e.at;
+    idx->count++;
+  }
+
+  /* One group per distinct encoded issuer: sort the raw groups by their
+   * bytes, and map each raw group to the first of its kind. */
+  if (idx->group_count != 0) {
+    size_t distinct = 0;
+    remap = (size_t *)alloc->calloc_fn(alloc->ctx, idx->group_count, sizeof *remap);
+    if (remap == NULL) {
+      result = GCERT_ERR_OOM;
+      goto fail;
+    }
+    qsort(idx->groups, idx->group_count, sizeof *idx->groups, group_order);
+    for (i = 0; i < idx->group_count; i++) {
+      if (i != 0 && bytes_cmp(idx->groups[i].issuer, idx->groups[i].issuer_len,
+              idx->groups[distinct - 1].issuer, idx->groups[distinct - 1].issuer_len) == 0) {
+        remap[idx->groups[i].first] = distinct - 1;
+        continue;
+      }
+      remap[idx->groups[i].first] = distinct;
+      idx->groups[distinct] = idx->groups[i];
+      distinct++;
+    }
+    idx->group_count = distinct;
+    for (i = 0; i < idx->count; i++) {
+      idx->entries[i].group = (uint32_t)remap[idx->entries[i].group];
+    }
+    alloc->free_fn(alloc->ctx, remap);
+    remap = NULL;
+  }
+  if (idx->count != 0) {
+    qsort(idx->entries, idx->count, sizeof *idx->entries, entry_order);
+  }
+  for (i = 0; i < idx->group_count; i++) {
+    idx->groups[i].first = 0;
+    idx->groups[i].count = 0;
+  }
+  for (i = 0; i < idx->count; i++) {
+    Group * g = &idx->groups[idx->entries[i].group];
+    if (g->count == 0) {
+      g->first = i;
+    }
+    g->count++;
+    /* Two entries for one issuer and serial: the list answers twice. */
+    if (i != 0 && entry_order(&idx->entries[i - 1], &idx->entries[i]) == 0) {
+      result = GCERT_ERR_CORRUPT;
+      goto fail;
+    }
+  }
+  *out = idx;
+  return GCERT_OK;
+
+fail:
+  if (remap != NULL) {
+    alloc->free_fn(alloc->ctx, remap);
+  }
+  gcert_crl_index_free(idx);
+  return result;
+}
+
+/* Re-read the entry at @p at; the issuer in effect is the caller's. */
+static GCERT_Result entry_at(const GCERT_Crl * crl, size_t at, const unsigned char * issuer,
+    size_t issuer_len, GCERT_CrlEntry * out) {
+  size_t cursor = at;
+  const unsigned char * carry = issuer;
+  size_t carry_len = issuer_len;
+  GCERT_Result result = gcert_crl_entry_next(crl, &cursor, &carry, &carry_len, out);
+  if (result != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
+  }
+  out->issuer = issuer;
+  out->issuer_len = issuer_len;
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_crl_lookup(const GCERT_Crl * crl, const GCERT_CrlIndex * index,
+    const unsigned char * cert_issuer, size_t cert_issuer_len, const unsigned char * serial,
+    size_t serial_len, GCERT_CrlLookup * out) {
+  GCERT_Result result;
+
+  memset(out, 0, sizeof *out);
+  strip_zeros(&serial, &serial_len);
+  if (index != NULL) {
+    size_t g;
+    if (index->revoked != crl->revoked || index->revoked_len != crl->revoked_len) {
+      return GCERT_ERR_INVALID;
+    }
+    out->critical_unknown = index->critical_unknown;
+    out->cert_issuer_seen = index->cert_issuer_seen;
+    for (g = 0; g < index->group_count; g++) {
+      const Group * grp = &index->groups[g];
+      size_t lo = grp->first;
+      size_t hi = grp->first + grp->count;   /* the search is over [lo, hi) */
+      int match = grp->issuer == NULL
+          ? gcert_dn_same(crl->issuer, crl->issuer_len, cert_issuer, cert_issuer_len)
+          : gcert_crl_names_hold_dn(grp->issuer, grp->issuer_len, cert_issuer, cert_issuer_len);
+      if (!match) {
+        continue;
+      }
+      while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const IndexEntry * e = &index->entries[mid];
+        int c = serial_cmp(e->serial, e->serial_len, serial, serial_len);
+        if (c == 0) {
+          GCERT_CrlEntry got;
+          if (out->found) {
+            /* Under two encodings of one issuer: the list answers twice. */
+            return GCERT_ERR_CORRUPT;
+          }
+          result = entry_at(crl, e->at, grp->issuer, grp->issuer_len, &got);
+          if (result != GCERT_OK) {
+            return result;
+          }
+          out->found = 1;
+          out->entry = got;
+          break;
+        }
+        if (c < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+    }
+    return GCERT_OK;
+  }
+  {
+    /* The small-list path: every entry walked and checked. */
+    size_t cursor = 0;
+    const unsigned char * carry = NULL;
+    size_t carry_len = 0;
+    for (;;) {
+      GCERT_CrlEntry e;
+      result = gcert_crl_entry_next(crl, &cursor, &carry, &carry_len, &e);
+      if (result == GCERT_ERR_FORMAT) {
+        return GCERT_OK;
+      }
+      if (result != GCERT_OK) {
+        return result;
+      }
+      out->critical_unknown |= e.critical_unknown;
+      out->cert_issuer_seen |= e.has_cert_issuer;
+      if (entry_is(crl, &e, cert_issuer, cert_issuer_len, serial, serial_len)) {
+        if (out->found) {
+          return GCERT_ERR_CORRUPT;
+        }
+        out->found = 1;
+        out->entry = e;
+      }
+    }
+  }
+}
+
+GCERT_Result gcert_crl_contains(const GCERT_Crl * crl, const void * serial,
+    size_t serial_len) {
+  GCERT_CrlLookup found;
+  GCERT_Result result;
+
+  if (crl == NULL || crl->issuer == NULL || (serial == NULL && serial_len != 0)) {
+    return GCERT_ERR_INVALID;
+  }
+  result = gcert_crl_lookup(crl, NULL, crl->issuer, crl->issuer_len,
+      (const unsigned char *)serial, serial_len, &found);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (found.critical_unknown) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
+  return found.found ? GCERT_OK : GCERT_ERR_MISMATCH;
 }

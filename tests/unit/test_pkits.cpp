@@ -5,7 +5,8 @@
  * (verifying name chaining) and 4.13 (name constraints), run through
  * gcert_x509_path; sections 4.8 to 4.12 (certificate policies) through
  * gcert_x509_path_policy with each sub-test's initial inputs; and the
- * section 4.3 CRLs through gcert_crl_check.
+ * CRLs of section 4.3 and sections 4.4 (CRLs), 4.14 (distribution points)
+ * and 4.15 (delta CRLs) through gcert_crl_check.
  *
  * The data is fetched and checked by tools/pkits/fetch.sh; without it every
  * test here fails, naming the script, rather than skipping. The paths are
@@ -25,6 +26,7 @@
 #include "test_helpers.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <set>
@@ -200,59 +202,446 @@ TEST(Pkits, NameChainingAndNameConstraints) {
   EXPECT_EQ(valid + invalid, 49u);
 }
 
-/* The section 4.3 lists, checked against the certificates each path holds:
- * the anchor's list against the intermediate and the intermediate's list
- * against the end entity. The lists name their issuers in the encodings the
- * tests are about (the rollover's list is a UTF8String issuer over a
- * certificate that was PrintableString-named, the whitespace and
- * capitalization tests' certificates name GoodCA differently from its
- * list), so the issuer is matched by name, not by bytes. */
-TEST(Pkits, SectionFourThreeListsMatchTheirIssuersByName) {
-  struct Link {
-    const char * id;
-    const char * issuer;
-    const char * subject;
-    const char * list;
-  };
-  const Link links[] = {
-    {"4.3.3", "GoodCACert.crt", "ValidNameChainingWhitespaceTest3EE.crt", "GoodCACRL.crl"},
-    {"4.3.4", "GoodCACert.crt", "ValidNameChainingWhitespaceTest4EE.crt", "GoodCACRL.crl"},
-    {"4.3.5", "GoodCACert.crt", "ValidNameChainingCapitalizationTest5EE.crt", "GoodCACRL.crl"},
-    {"4.3.6", "UIDCACert.crt", "ValidNameUIDsTest6EE.crt", "UIDCACRL.crl"},
-    {"4.3.7", "RFC3280MandatoryAttributeTypesCACert.crt",
-        "ValidRFC3280MandatoryAttributeTypesTest7EE.crt", "RFC3280MandatoryAttributeTypesCACRL.crl"},
-    {"4.3.8", "RFC3280OptionalAttributeTypesCACert.crt",
-        "ValidRFC3280OptionalAttributeTypesTest8EE.crt", "RFC3280OptionalAttributeTypesCACRL.crl"},
-    {"4.3.9", "UTF8StringEncodedNamesCACert.crt", "ValidUTF8StringEncodedNamesTest9EE.crt",
-        "UTF8StringEncodedNamesCACRL.crl"},
-    {"4.3.10", "RolloverfromPrintableStringtoUTF8StringCACert.crt",
+/* --- 4.3 lists, 4.4, 4.14, 4.15: CRLs -------------------------------------
+ *
+ * Each row is a path and the lists that go with it: every list PKITS
+ * supplies for a CA on the path, for a CRL issuer a distribution point
+ * names, and the anchor's. The path is validated with gcert_x509_path, and
+ * then every certificate on it but the anchor is checked with
+ * gcert_crl_check against all of the row's lists, its issuer being the
+ * certificate before it, with the anchor, the path and the row's other
+ * certificates (the CRL signers PKITS supplies) as what a CRL issuer's path
+ * may be built from. A row is valid when the path validates and every
+ * certificate is good.
+ *
+ * Each row also records how it ends, so that an invalid row refused for the
+ * wrong reason fails: "good"; "path <result>" when gcert_x509_path refuses
+ * it; or "revoked N" / "unusable <reason> N" for the first certificate from
+ * the anchor's end that is not good, N counting from 1 at the certificate
+ * the anchor issued. The 4.3 rows are the name chaining tests' lists, whose
+ * issuers are named in the encodings those tests are about, so the issuer is
+ * matched by name, not by bytes. */
+
+namespace {
+
+struct CrlRow {
+  const char * id;
+  bool valid;                        ///< What PKITS expects.
+  std::vector<const char *> mids;    ///< Intermediates, anchor's end first.
+  const char * leaf;
+  std::vector<const char *> crls;    ///< The candidate lists.
+  std::vector<const char *> extra;   ///< Other certificates: CRL signers.
+  const char * ends;                 ///< How the row ends (above).
+};
+
+const std::vector<CrlRow> & crl_rows() {
+  static const std::vector<CrlRow> r = {
+    {"4.3.3", true, {"GoodCACert.crt"}, "ValidNameChainingWhitespaceTest3EE.crt",
+        {"GoodCACRL.crl", "TrustAnchorRootCRL.crl"}, {}, "good"},
+    {"4.3.4", true, {"GoodCACert.crt"}, "ValidNameChainingWhitespaceTest4EE.crt",
+        {"GoodCACRL.crl", "TrustAnchorRootCRL.crl"}, {}, "good"},
+    {"4.3.5", true, {"GoodCACert.crt"}, "ValidNameChainingCapitalizationTest5EE.crt",
+        {"GoodCACRL.crl", "TrustAnchorRootCRL.crl"}, {}, "good"},
+    {"4.3.6", true, {"UIDCACert.crt"}, "ValidNameUIDsTest6EE.crt",
+        {"UIDCACRL.crl", "TrustAnchorRootCRL.crl"}, {}, "good"},
+    {"4.3.7", true, {"RFC3280MandatoryAttributeTypesCACert.crt"},
+        "ValidRFC3280MandatoryAttributeTypesTest7EE.crt",
+        {"RFC3280MandatoryAttributeTypesCACRL.crl", "TrustAnchorRootCRL.crl"}, {}, "good"},
+    {"4.3.8", true, {"RFC3280OptionalAttributeTypesCACert.crt"},
+        "ValidRFC3280OptionalAttributeTypesTest8EE.crt",
+        {"RFC3280OptionalAttributeTypesCACRL.crl", "TrustAnchorRootCRL.crl"}, {}, "good"},
+    {"4.3.9", true, {"UTF8StringEncodedNamesCACert.crt"},
+        "ValidUTF8StringEncodedNamesTest9EE.crt",
+        {"UTF8StringEncodedNamesCACRL.crl", "TrustAnchorRootCRL.crl"}, {}, "good"},
+    {"4.3.10", true, {"RolloverfromPrintableStringtoUTF8StringCACert.crt"},
         "ValidRolloverfromPrintableStringtoUTF8StringTest10EE.crt",
-        "RolloverfromPrintableStringtoUTF8StringCACRL.crl"},
-    {"4.3.11", "UTF8StringCaseInsensitiveMatchCACert.crt",
-        "ValidUTF8StringCaseInsensitiveMatchTest11EE.crt", "UTF8StringCaseInsensitiveMatchCACRL.crl"},
+        {"RolloverfromPrintableStringtoUTF8StringCACRL.crl", "TrustAnchorRootCRL.crl"}, {},
+        "good"},
+    {"4.3.11", true, {"UTF8StringCaseInsensitiveMatchCACert.crt"},
+        "ValidUTF8StringCaseInsensitiveMatchTest11EE.crt",
+        {"UTF8StringCaseInsensitiveMatchCACRL.crl", "TrustAnchorRootCRL.crl"}, {}, "good"},
+    {"4.4.1", false, {"NoCRLCACert.crt"},
+        "InvalidMissingCRLTest1EE.crt",
+        {"TrustAnchorRootCRL.crl"},
+        {}, "unusable wrong-issuer 2"},
+    {"4.4.2", false, {"GoodCACert.crt", "RevokedsubCACert.crt"},
+        "InvalidRevokedCATest2EE.crt",
+        {"GoodCACRL.crl", "RevokedsubCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "revoked 2"},
+    {"4.4.3", false, {"GoodCACert.crt"},
+        "InvalidRevokedEETest3EE.crt",
+        {"GoodCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "revoked 2"},
+    {"4.4.4", false, {"BadCRLSignatureCACert.crt"},
+        "InvalidBadCRLSignatureTest4EE.crt",
+        {"BadCRLSignatureCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "unusable bad-signature 2"},
+    {"4.4.5", false, {"BadCRLIssuerNameCACert.crt"},
+        "InvalidBadCRLIssuerNameTest5EE.crt",
+        {"BadCRLIssuerNameCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "unusable wrong-issuer 2"},
+    {"4.4.6", false, {"WrongCRLCACert.crt"},
+        "InvalidWrongCRLTest6EE.crt",
+        {"TrustAnchorRootCRL.crl", "WrongCRLCACRL.crl"},
+        {}, "unusable wrong-issuer 2"},
+    {"4.4.7", true, {"TwoCRLsCACert.crt"},
+        "ValidTwoCRLsTest7EE.crt",
+        {"TrustAnchorRootCRL.crl", "TwoCRLsCABadCRL.crl", "TwoCRLsCAGoodCRL.crl"},
+        {}, "good"},
+    {"4.4.8", false, {"UnknownCRLEntryExtensionCACert.crt"},
+        "InvalidUnknownCRLEntryExtensionTest8EE.crt",
+        {"TrustAnchorRootCRL.crl", "UnknownCRLEntryExtensionCACRL.crl"},
+        {}, "unusable malformed 2"},
+    {"4.4.9", false, {"UnknownCRLExtensionCACert.crt"},
+        "InvalidUnknownCRLExtensionTest9EE.crt",
+        {"TrustAnchorRootCRL.crl", "UnknownCRLExtensionCACRL.crl"},
+        {}, "unusable malformed 2"},
+    {"4.4.10", false, {"UnknownCRLExtensionCACert.crt"},
+        "InvalidUnknownCRLExtensionTest10EE.crt",
+        {"TrustAnchorRootCRL.crl", "UnknownCRLExtensionCACRL.crl"},
+        {}, "unusable malformed 2"},
+    {"4.4.11", false, {"OldCRLnextUpdateCACert.crt"},
+        "InvalidOldCRLnextUpdateTest11EE.crt",
+        {"OldCRLnextUpdateCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "unusable stale 2"},
+    {"4.4.12", false, {"pre2000CRLnextUpdateCACert.crt"},
+        "Invalidpre2000CRLnextUpdateTest12EE.crt",
+        {"TrustAnchorRootCRL.crl", "pre2000CRLnextUpdateCACRL.crl"},
+        {}, "unusable stale 2"},
+    {"4.4.13", true, {"GeneralizedTimeCRLnextUpdateCACert.crt"},
+        "ValidGeneralizedTimeCRLnextUpdateTest13EE.crt",
+        {"GeneralizedTimeCRLnextUpdateCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "good"},
+    {"4.4.14", true, {"NegativeSerialNumberCACert.crt"},
+        "ValidNegativeSerialNumberTest14EE.crt",
+        {"NegativeSerialNumberCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "good"},
+    {"4.4.15", false, {"NegativeSerialNumberCACert.crt"},
+        "InvalidNegativeSerialNumberTest15EE.crt",
+        {"NegativeSerialNumberCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "path Corrupt input"},
+    {"4.4.16", true, {"LongSerialNumberCACert.crt"},
+        "ValidLongSerialNumberTest16EE.crt",
+        {"LongSerialNumberCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "good"},
+    {"4.4.17", true, {"LongSerialNumberCACert.crt"},
+        "ValidLongSerialNumberTest17EE.crt",
+        {"LongSerialNumberCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "good"},
+    {"4.4.18", false, {"LongSerialNumberCACert.crt"},
+        "InvalidLongSerialNumberTest18EE.crt",
+        {"LongSerialNumberCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "revoked 2"},
+    {"4.4.19", true, {"SeparateCertificateandCRLKeysCertificateSigningCACert.crt"},
+        "ValidSeparateCertificateandCRLKeysTest19EE.crt",
+        {"SeparateCertificateandCRLKeysCRL.crl", "TrustAnchorRootCRL.crl"},
+        {"SeparateCertificateandCRLKeysCRLSigningCert.crt"}, "good"},
+    {"4.4.20", false, {"SeparateCertificateandCRLKeysCertificateSigningCACert.crt"},
+        "InvalidSeparateCertificateandCRLKeysTest20EE.crt",
+        {"SeparateCertificateandCRLKeysCRL.crl", "TrustAnchorRootCRL.crl"},
+        {"SeparateCertificateandCRLKeysCRLSigningCert.crt"}, "revoked 2"},
+    {"4.4.21", false, {"SeparateCertificateandCRLKeysCA2CertificateSigningCACert.crt"},
+        "InvalidSeparateCertificateandCRLKeysTest21EE.crt",
+        {"SeparateCertificateandCRLKeysCA2CRL.crl", "TrustAnchorRootCRL.crl"},
+        {"SeparateCertificateandCRLKeysCA2CRLSigningCert.crt"}, "unusable signer 2"},
+    {"4.14.1", true, {"distributionPoint1CACert.crt"},
+        "ValiddistributionPointTest1EE.crt",
+        {"TrustAnchorRootCRL.crl", "distributionPoint1CACRL.crl"},
+        {}, "good"},
+    {"4.14.2", false, {"distributionPoint1CACert.crt"},
+        "InvaliddistributionPointTest2EE.crt",
+        {"TrustAnchorRootCRL.crl", "distributionPoint1CACRL.crl"},
+        {}, "revoked 2"},
+    {"4.14.3", false, {"distributionPoint1CACert.crt"},
+        "InvaliddistributionPointTest3EE.crt",
+        {"TrustAnchorRootCRL.crl", "distributionPoint1CACRL.crl"},
+        {}, "unusable scope 2"},
+    {"4.14.4", true, {"distributionPoint1CACert.crt"},
+        "ValiddistributionPointTest4EE.crt",
+        {"TrustAnchorRootCRL.crl", "distributionPoint1CACRL.crl"},
+        {}, "good"},
+    {"4.14.5", true, {"distributionPoint2CACert.crt"},
+        "ValiddistributionPointTest5EE.crt",
+        {"TrustAnchorRootCRL.crl", "distributionPoint2CACRL.crl"},
+        {}, "good"},
+    {"4.14.6", false, {"distributionPoint2CACert.crt"},
+        "InvaliddistributionPointTest6EE.crt",
+        {"TrustAnchorRootCRL.crl", "distributionPoint2CACRL.crl"},
+        {}, "revoked 2"},
+    {"4.14.7", true, {"distributionPoint2CACert.crt"},
+        "ValiddistributionPointTest7EE.crt",
+        {"TrustAnchorRootCRL.crl", "distributionPoint2CACRL.crl"},
+        {}, "good"},
+    {"4.14.8", false, {"distributionPoint2CACert.crt"},
+        "InvaliddistributionPointTest8EE.crt",
+        {"TrustAnchorRootCRL.crl", "distributionPoint2CACRL.crl"},
+        {}, "unusable scope 2"},
+    {"4.14.9", false, {"distributionPoint2CACert.crt"},
+        "InvaliddistributionPointTest9EE.crt",
+        {"TrustAnchorRootCRL.crl", "distributionPoint2CACRL.crl"},
+        {}, "unusable scope 2"},
+    {"4.14.10", true, {"NoissuingDistributionPointCACert.crt"},
+        "ValidNoissuingDistributionPointTest10EE.crt",
+        {"NoissuingDistributionPointCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {}, "good"},
+    {"4.14.11", false, {"onlyContainsUserCertsCACert.crt"},
+        "InvalidonlyContainsUserCertsTest11EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlyContainsUserCertsCACRL.crl"},
+        {}, "unusable scope 2"},
+    {"4.14.12", false, {"onlyContainsCACertsCACert.crt"},
+        "InvalidonlyContainsCACertsTest12EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlyContainsCACertsCACRL.crl"},
+        {}, "unusable scope 2"},
+    {"4.14.13", true, {"onlyContainsCACertsCACert.crt"},
+        "ValidonlyContainsCACertsTest13EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlyContainsCACertsCACRL.crl"},
+        {}, "good"},
+    {"4.14.14", false, {"onlyContainsAttributeCertsCACert.crt"},
+        "InvalidonlyContainsAttributeCertsTest14EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlyContainsAttributeCertsCACRL.crl"},
+        {}, "unusable scope 2"},
+    {"4.14.15", false, {"onlySomeReasonsCA1Cert.crt"},
+        "InvalidonlySomeReasonsTest15EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlySomeReasonsCA1compromiseCRL.crl", "onlySomeReasonsCA1otherreasonsCRL.crl"},
+        {}, "revoked 2"},
+    {"4.14.16", false, {"onlySomeReasonsCA1Cert.crt"},
+        "InvalidonlySomeReasonsTest16EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlySomeReasonsCA1compromiseCRL.crl", "onlySomeReasonsCA1otherreasonsCRL.crl"},
+        {}, "revoked 2"},
+    {"4.14.17", false, {"onlySomeReasonsCA2Cert.crt"},
+        "InvalidonlySomeReasonsTest17EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlySomeReasonsCA2CRL1.crl", "onlySomeReasonsCA2CRL2.crl"},
+        {}, "unusable reasons 2"},
+    {"4.14.18", true, {"onlySomeReasonsCA3Cert.crt"},
+        "ValidonlySomeReasonsTest18EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlySomeReasonsCA3compromiseCRL.crl", "onlySomeReasonsCA3otherreasonsCRL.crl"},
+        {}, "good"},
+    {"4.14.19", true, {"onlySomeReasonsCA4Cert.crt"},
+        "ValidonlySomeReasonsTest19EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlySomeReasonsCA4compromiseCRL.crl", "onlySomeReasonsCA4otherreasonsCRL.crl"},
+        {}, "good"},
+    {"4.14.20", false, {"onlySomeReasonsCA4Cert.crt"},
+        "InvalidonlySomeReasonsTest20EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlySomeReasonsCA4compromiseCRL.crl", "onlySomeReasonsCA4otherreasonsCRL.crl"},
+        {}, "revoked 2"},
+    {"4.14.21", false, {"onlySomeReasonsCA4Cert.crt"},
+        "InvalidonlySomeReasonsTest21EE.crt",
+        {"TrustAnchorRootCRL.crl", "onlySomeReasonsCA4compromiseCRL.crl", "onlySomeReasonsCA4otherreasonsCRL.crl"},
+        {}, "revoked 2"},
+    {"4.14.22", true, {"indirectCRLCA1Cert.crt"},
+        "ValidIDPwithindirectCRLTest22EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA1CRL.crl"},
+        {}, "good"},
+    {"4.14.23", false, {"indirectCRLCA1Cert.crt"},
+        "InvalidIDPwithindirectCRLTest23EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA1CRL.crl"},
+        {}, "revoked 2"},
+    {"4.14.24", true, {"indirectCRLCA2Cert.crt"},
+        "ValidIDPwithindirectCRLTest24EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA1CRL.crl"},
+        {"indirectCRLCA1Cert.crt"}, "good"},
+    {"4.14.25", true, {"indirectCRLCA2Cert.crt"},
+        "ValidIDPwithindirectCRLTest25EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA1CRL.crl"},
+        {"indirectCRLCA1Cert.crt"}, "good"},
+    {"4.14.26", false, {"indirectCRLCA2Cert.crt"},
+        "InvalidIDPwithindirectCRLTest26EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA1CRL.crl"},
+        {"indirectCRLCA1Cert.crt"}, "unusable wrong-issuer 2"},
+    {"4.14.27", false, {"indirectCRLCA2Cert.crt"},
+        "InvalidcRLIssuerTest27EE.crt",
+        {"GoodCACRL.crl", "TrustAnchorRootCRL.crl"},
+        {"GoodCACert.crt"}, "unusable scope 2"},
+    {"4.14.28", true, {"indirectCRLCA3Cert.crt"},
+        "ValidcRLIssuerTest28EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA3CRL.crl", "indirectCRLCA3cRLIssuerCRL.crl"},
+        {"indirectCRLCA3cRLIssuerCert.crt"}, "good"},
+    {"4.14.29", true, {"indirectCRLCA3Cert.crt"},
+        "ValidcRLIssuerTest29EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA3CRL.crl", "indirectCRLCA3cRLIssuerCRL.crl"},
+        {"indirectCRLCA3cRLIssuerCert.crt"}, "good"},
+    {"4.14.30", true, {"indirectCRLCA4Cert.crt"},
+        "ValidcRLIssuerTest30EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA4cRLIssuerCRL.crl"},
+        {"indirectCRLCA4cRLIssuerCert.crt"}, "good"},
+    {"4.14.31", false, {"indirectCRLCA6Cert.crt"},
+        "InvalidcRLIssuerTest31EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA5CRL.crl"},
+        {"indirectCRLCA5Cert.crt"}, "revoked 2"},
+    {"4.14.32", false, {"indirectCRLCA6Cert.crt"},
+        "InvalidcRLIssuerTest32EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA5CRL.crl"},
+        {"indirectCRLCA5Cert.crt"}, "revoked 2"},
+    {"4.14.33", true, {"indirectCRLCA6Cert.crt"},
+        "ValidcRLIssuerTest33EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA5CRL.crl"},
+        {"indirectCRLCA5Cert.crt"}, "good"},
+    {"4.14.34", false, {"indirectCRLCA5Cert.crt"},
+        "InvalidcRLIssuerTest34EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA5CRL.crl"},
+        {}, "revoked 2"},
+    {"4.14.35", false, {"indirectCRLCA5Cert.crt"},
+        "InvalidcRLIssuerTest35EE.crt",
+        {"TrustAnchorRootCRL.crl", "indirectCRLCA5CRL.crl"},
+        {}, "unusable wrong-issuer 2"},
+    {"4.15.1", false, {"deltaCRLIndicatorNoBaseCACert.crt"},
+        "InvaliddeltaCRLIndicatorNoBaseTest1EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLIndicatorNoBaseCACRL.crl"},
+        {}, "unusable scope 2"},
+    {"4.15.2", true, {"deltaCRLCA1Cert.crt"},
+        "ValiddeltaCRLTest2EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLCA1CRL.crl", "deltaCRLCA1deltaCRL.crl"},
+        {}, "good"},
+    {"4.15.3", false, {"deltaCRLCA1Cert.crt"},
+        "InvaliddeltaCRLTest3EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLCA1CRL.crl", "deltaCRLCA1deltaCRL.crl"},
+        {}, "revoked 2"},
+    {"4.15.4", false, {"deltaCRLCA1Cert.crt"},
+        "InvaliddeltaCRLTest4EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLCA1CRL.crl", "deltaCRLCA1deltaCRL.crl"},
+        {}, "revoked 2"},
+    {"4.15.5", true, {"deltaCRLCA1Cert.crt"},
+        "ValiddeltaCRLTest5EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLCA1CRL.crl", "deltaCRLCA1deltaCRL.crl"},
+        {}, "good"},
+    {"4.15.6", false, {"deltaCRLCA1Cert.crt"},
+        "InvaliddeltaCRLTest6EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLCA1CRL.crl", "deltaCRLCA1deltaCRL.crl"},
+        {}, "revoked 2"},
+    {"4.15.7", true, {"deltaCRLCA1Cert.crt"},
+        "ValiddeltaCRLTest7EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLCA1CRL.crl", "deltaCRLCA1deltaCRL.crl"},
+        {}, "good"},
+    {"4.15.8", true, {"deltaCRLCA2Cert.crt"},
+        "ValiddeltaCRLTest8EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLCA2CRL.crl", "deltaCRLCA2deltaCRL.crl"},
+        {}, "good"},
+    {"4.15.9", false, {"deltaCRLCA2Cert.crt"},
+        "InvaliddeltaCRLTest9EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLCA2CRL.crl", "deltaCRLCA2deltaCRL.crl"},
+        {}, "revoked 2"},
+    {"4.15.10", false, {"deltaCRLCA3Cert.crt"},
+        "InvaliddeltaCRLTest10EE.crt",
+        {"TrustAnchorRootCRL.crl", "deltaCRLCA3CRL.crl", "deltaCRLCA3deltaCRL.crl"},
+        {}, "unusable stale 2"},
   };
-  for (const Link & l : links) {
-    Bytes anchor_der = cert(kAnchor);
-    Bytes issuer_der = cert(l.issuer);
-    Bytes subject_der = cert(l.subject);
-    Bytes anchor_list = crl("TrustAnchorRootCRL.crl");
-    Bytes issuer_list = crl(l.list);
-    GCERT_X509 anchor;
-    GCERT_X509 issuer;
-    GCERT_X509 subject;
-    GCERT_Crl alist;
-    GCERT_Crl ilist;
-    ASSERT_EQ(gcert_x509_parse(anchor_der.data(), anchor_der.size(), &anchor), GCERT_OK) << l.id;
-    ASSERT_EQ(gcert_x509_parse(issuer_der.data(), issuer_der.size(), &issuer), GCERT_OK) << l.id;
-    ASSERT_EQ(gcert_x509_parse(subject_der.data(), subject_der.size(), &subject), GCERT_OK) << l.id;
-    ASSERT_EQ(gcert_crl_parse(anchor_list.data(), anchor_list.size(), &alist), GCERT_OK) << l.id;
-    ASSERT_EQ(gcert_crl_parse(issuer_list.data(), issuer_list.size(), &ilist), GCERT_OK) << l.id;
-    GCERT_Revocation out;
-    ASSERT_EQ(gcert_crl_check(&alist, &anchor, &issuer, kWhen, nullptr, &out), GCERT_OK) << l.id;
-    EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD) << l.id << " anchor list, reason " << out.reason;
-    ASSERT_EQ(gcert_crl_check(&ilist, &issuer, &subject, kWhen, nullptr, &out), GCERT_OK) << l.id;
-    EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD) << l.id << " " << l.list << ", reason " << out.reason;
+  return r;
+}
+
+const char * reason_name(GCERT_RevocationReason r) {
+  switch (r) {
+    case GCERT_REVOCATION_NONE: return "none";
+    case GCERT_REVOCATION_WRONG_ISSUER: return "wrong-issuer";
+    case GCERT_REVOCATION_CANNOT_SIGN: return "cannot-sign";
+    case GCERT_REVOCATION_BAD_SIGNATURE: return "bad-signature";
+    case GCERT_REVOCATION_NOT_YET_VALID: return "not-yet-valid";
+    case GCERT_REVOCATION_STALE: return "stale";
+    case GCERT_REVOCATION_UNKNOWN_CERT: return "unknown-cert";
+    case GCERT_REVOCATION_RESPONDER: return "responder";
+    case GCERT_REVOCATION_MALFORMED: return "malformed";
+    case GCERT_REVOCATION_RESPONDER_UNCHECKED: return "responder-unchecked";
+    case GCERT_REVOCATION_CONFLICT: return "conflict";
+    case GCERT_REVOCATION_NONCE: return "nonce";
+    case GCERT_REVOCATION_REASONS: return "reasons";
+    case GCERT_REVOCATION_SCOPE: return "scope";
+    case GCERT_REVOCATION_SIGNER: return "signer";
+    case GCERT_REVOCATION_SIGNER_UNCHECKED: return "signer-unchecked";
   }
+  return "?";
+}
+
+/* How @p row ends, in the table's words. */
+std::string run_crl_row(const CrlRow & row) {
+  Bytes anchor = cert(kAnchor);
+  std::vector<Bytes> path;
+  for (const char * m : row.mids) {
+    path.push_back(cert(m));
+  }
+  path.push_back(cert(row.leaf));
+  std::vector<const void *> mid_p;
+  std::vector<size_t> mid_l;
+  for (size_t i = 0; i + 1 < path.size(); i++) {
+    mid_p.push_back(path[i].data());
+    mid_l.push_back(path[i].size());
+  }
+  GCERT_Result pr = gcert_x509_path(path.back().data(), path.back().size(), mid_p.data(),
+      mid_l.data(), mid_p.size(), anchor.data(), anchor.size(), kWhen, 0);
+  if (pr != GCERT_OK) {
+    return std::string("path ") + gcert_result_string(pr);
+  }
+  std::vector<Bytes> list_der;
+  for (const char * c : row.crls) {
+    list_der.push_back(crl(c));
+  }
+  std::vector<GCERT_Crl> lists(list_der.size());
+  std::vector<GCERT_CrlCandidate> cands(list_der.size());
+  for (size_t i = 0; i < list_der.size(); i++) {
+    GCERT_Result r = gcert_crl_parse(list_der[i].data(), list_der[i].size(), nullptr, &lists[i]);
+    if (r != GCERT_OK) {
+      return std::string("parse ") + row.crls[i] + " " + gcert_result_string(r);
+    }
+    cands[i].crl = &lists[i];
+    cands[i].index = nullptr;
+  }
+  std::vector<Bytes> extra;
+  for (const char * e : row.extra) {
+    extra.push_back(cert(e));
+  }
+  std::vector<const void *> pool_p;
+  std::vector<size_t> pool_l;
+  for (const std::vector<Bytes> * set : {&path, &extra}) {
+    for (const Bytes & b : *set) {
+      pool_p.push_back(b.data());
+      pool_l.push_back(b.size());
+    }
+  }
+  GCERT_CrlOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.anchor = anchor.data();
+  opt.anchor_len = anchor.size();
+  opt.pool = pool_p.data();
+  opt.pool_lens = pool_l.data();
+  opt.pool_count = pool_p.size();
+  GCERT_X509 issuer;
+  if (gcert_x509_parse(anchor.data(), anchor.size(), &issuer) != GCERT_OK) {
+    return "anchor does not parse";
+  }
+  for (size_t i = 0; i < path.size(); i++) {
+    GCERT_X509 subject;
+    if (gcert_x509_parse(path[i].data(), path[i].size(), &subject) != GCERT_OK) {
+      return "certificate does not parse";
+    }
+    GCERT_Revocation out;
+    GCERT_Result r = gcert_crl_check(&subject, &issuer, cands.data(), cands.size(), &opt, kWhen,
+        &out);
+    if (r != GCERT_OK) {
+      return std::string("check ") + gcert_result_string(r);
+    }
+    std::string n = " " + std::to_string(i + 1);
+    if (out.status == GCERT_REVOCATION_REVOKED) {
+      return "revoked" + n;
+    }
+    if (out.status != GCERT_REVOCATION_GOOD) {
+      return std::string("unusable ") + reason_name(out.reason) + n;
+    }
+    issuer = subject;
+  }
+  return "good";
+}
+
+}  // namespace
+
+TEST(Pkits, CrlsSectionsFourFourFourteenAndFifteen) {
+  size_t counted = 0;
+  for (const CrlRow & row : crl_rows()) {
+    std::string got = run_crl_row(row);
+    EXPECT_EQ(got, row.ends) << row.id << " " << row.leaf;
+    EXPECT_EQ(got == "good", row.valid) << row.id << " " << row.leaf << ": " << got;
+    if (std::string(row.id).rfind("4.3.", 0) != 0) {
+      counted++;
+    }
+  }
+  EXPECT_EQ(counted, 21u + 35u + 10u);
 }
 
 /* --- 4.8 to 4.12: certificate policies ----------------------------------- */

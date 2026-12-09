@@ -75,4 +75,6 @@ void gcert_limits_default(GCERT_Limits * limits) {
   limits->max_policy_nodes = GCERT_POLICY_NODES_DEFAULT;
   limits->max_ocsp_singles = GCERT_OCSP_SINGLES_DEFAULT;
   limits->max_ocsp_certs = GCERT_OCSP_CERTS_DEFAULT;
+  limits->max_crl_bytes = GCERT_CRL_BYTES_DEFAULT;
+  limits->max_crl_entries = GCERT_CRL_ENTRIES_DEFAULT;
 }

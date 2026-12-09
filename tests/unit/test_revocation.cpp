@@ -59,7 +59,7 @@ struct Fx {
     EXPECT_EQ(gcert_x509_parse(plain_der.data(), plain_der.size(), &plain), GCERT_OK);
     EXPECT_EQ(gcert_x509_parse(foreign_der.data(), foreign_der.size(), &foreign), GCERT_OK);
     EXPECT_EQ(gcert_x509_parse(unknown_der.data(), unknown_der.size(), &unknown), GCERT_OK);
-    EXPECT_EQ(gcert_crl_parse(crl_der.data(), crl_der.size(), &crl), GCERT_OK);
+    EXPECT_EQ(gcert_crl_parse(crl_der.data(), crl_der.size(), nullptr, &crl), GCERT_OK);
   }
 };
 
@@ -74,7 +74,11 @@ struct Resp {
 GCERT_Revocation crl_check(const Fx & f, const GCERT_Crl & crl, const GCERT_X509 & issuer,
     const GCERT_X509 & cert, int64_t now, const GCERT_RevocationPolicy * p = nullptr) {
   GCERT_Revocation r;
-  EXPECT_EQ(gcert_crl_check(&crl, &issuer, &cert, now, p, &r), GCERT_OK);
+  GCERT_CrlCandidate one = {&crl, nullptr};
+  GCERT_CrlOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.policy = p;
+  EXPECT_EQ(gcert_crl_check(&cert, &issuer, &one, 1, &opt, now, &r), GCERT_OK);
   (void)f;
   return r;
 }
@@ -148,7 +152,7 @@ TEST(RevocationCrl, ATamperedListIsNotEvidence) {
   Bytes bad = f.crl_der;
   bad[bad.size() - 2] ^= 0x01;  /* inside the RSA signature */
   GCERT_Crl crl;
-  ASSERT_EQ(gcert_crl_parse(bad.data(), bad.size(), &crl), GCERT_OK);
+  ASSERT_EQ(gcert_crl_parse(bad.data(), bad.size(), nullptr, &crl), GCERT_OK);
   GCERT_Revocation r = crl_check(f, crl, f.ca, f.revoked, crl.this_update + 3600);
   EXPECT_EQ(r.status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(r.reason, GCERT_REVOCATION_BAD_SIGNATURE);
@@ -233,11 +237,24 @@ TEST(RevocationCrl, NoNextUpdateUsesTheAgeLimit) {
 TEST(RevocationCrl, Arguments) {
   Fx f;
   GCERT_Revocation r;
-  EXPECT_EQ(gcert_crl_check(&f.crl, &f.ca, &f.revoked, 0, nullptr, nullptr), GCERT_ERR_INVALID);
-  EXPECT_EQ(gcert_crl_check(nullptr, &f.ca, &f.revoked, 0, nullptr, &r), GCERT_ERR_INVALID);
+  GCERT_CrlCandidate one = {&f.crl, nullptr};
+  GCERT_CrlCandidate empty = {nullptr, nullptr};
+  EXPECT_EQ(gcert_crl_check(&f.revoked, &f.ca, &one, 1, nullptr, 0, nullptr), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_check(&f.revoked, &f.ca, nullptr, 1, nullptr, 0, &r), GCERT_ERR_INVALID);
   EXPECT_EQ(r.status, GCERT_REVOCATION_UNUSABLE);  /* never left unset */
-  EXPECT_EQ(gcert_crl_check(&f.crl, nullptr, &f.revoked, 0, nullptr, &r), GCERT_ERR_INVALID);
-  EXPECT_EQ(gcert_crl_check(&f.crl, &f.ca, nullptr, 0, nullptr, &r), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_check(&f.revoked, &f.ca, &empty, 1, nullptr, 0, &r), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_check(&f.revoked, nullptr, &one, 1, nullptr, 0, &r), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_check(nullptr, &f.ca, &one, 1, nullptr, 0, &r), GCERT_ERR_INVALID);
+  GCERT_CrlOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.pool_count = 1;
+  EXPECT_EQ(gcert_crl_check(&f.revoked, &f.ca, &one, 1, &opt, 0, &r), GCERT_ERR_INVALID);
+  std::memset(&opt, 0, sizeof opt);
+  opt.anchor_len = 1;
+  EXPECT_EQ(gcert_crl_check(&f.revoked, &f.ca, &one, 1, &opt, 0, &r), GCERT_ERR_INVALID);
+  /* No candidates is no list in scope, not an error. */
+  EXPECT_EQ(gcert_crl_check(&f.revoked, &f.ca, nullptr, 0, nullptr, 0, &r), GCERT_OK);
+  EXPECT_EQ(r.reason, GCERT_REVOCATION_SCOPE);
 }
 
 /* --- OCSP ------------------------------------------------------------------ */
@@ -671,9 +688,9 @@ TEST(Ocsp6960, TheResponderOwnRevocation) {
   Bytes clean = ocspb::crl(ca_name, w.k.ca, {Bytes{0x7f}});
   Bytes foreign = ocspb::crl(ca_name, w.k.impostor, {});
   GCERT_Crl listing_crl, clean_crl, foreign_crl;
-  ASSERT_EQ(gcert_crl_parse(listing.data(), listing.size(), &listing_crl), GCERT_OK);
-  ASSERT_EQ(gcert_crl_parse(clean.data(), clean.size(), &clean_crl), GCERT_OK);
-  ASSERT_EQ(gcert_crl_parse(foreign.data(), foreign.size(), &foreign_crl), GCERT_OK);
+  ASSERT_EQ(gcert_crl_parse(listing.data(), listing.size(), nullptr, &listing_crl), GCERT_OK);
+  ASSERT_EQ(gcert_crl_parse(clean.data(), clean.size(), nullptr, &clean_crl), GCERT_OK);
+  ASSERT_EQ(gcert_crl_parse(foreign.data(), foreign.size(), nullptr, &foreign_crl), GCERT_OK);
 
   /* No nocheck and no CRL: a fetch away from usable, and which certificate. */
   ocspb::Response r = w.by_responder(w.checked);
@@ -701,7 +718,7 @@ TEST(Ocsp6960, TheResponderOwnRevocation) {
    * a list that expires first brings the result's expiry with it. */
   Bytes short_list = ocspb::crl(ca_name, w.k.ca, {Bytes{0x7f}}, kNow - 3600, kNow + 600);
   GCERT_Crl short_crl;
-  ASSERT_EQ(gcert_crl_parse(short_list.data(), short_list.size(), &short_crl), GCERT_OK);
+  ASSERT_EQ(gcert_crl_parse(short_list.data(), short_list.size(), nullptr, &short_crl), GCERT_OK);
   one[0] = &short_crl;
   out = check(w, r, &opt);
   EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);

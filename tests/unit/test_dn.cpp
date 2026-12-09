@@ -542,6 +542,16 @@ TEST(NameUse, RecodeChangesTheBytesAndNotTheName) {
   EXPECT_EQ(eq(other, subject), GCERT_OK);
 }
 
+namespace {
+
+GCERT_Result check_one(const GCERT_Crl * crl, const GCERT_X509 * ca, const GCERT_X509 * cert,
+    int64_t now, GCERT_Revocation * out) {
+  GCERT_CrlCandidate one = {crl, nullptr};
+  return gcert_crl_check(cert, ca, &one, 1, nullptr, now, out);
+}
+
+}  // namespace
+
 TEST(NameUse, CrlIssuerIsMatchedByName) {
   Bytes ca_der = load("rev-ca.der");
   Bytes good_der = load("rev-good.der");
@@ -551,10 +561,10 @@ TEST(NameUse, CrlIssuerIsMatchedByName) {
   GCERT_Crl crl;
   ASSERT_EQ(gcert_x509_parse(ca_der.data(), ca_der.size(), &ca), GCERT_OK);
   ASSERT_EQ(gcert_x509_parse(good_der.data(), good_der.size(), &good), GCERT_OK);
-  ASSERT_EQ(gcert_crl_parse(crl_der.data(), crl_der.size(), &crl), GCERT_OK);
+  ASSERT_EQ(gcert_crl_parse(crl_der.data(), crl_der.size(), nullptr, &crl), GCERT_OK);
   int64_t now = crl.this_update + 60;
   GCERT_Revocation out;
-  ASSERT_EQ(gcert_crl_check(&crl, &ca, &good, now, nullptr, &out), GCERT_OK);
+  ASSERT_EQ(check_one(&crl, &ca, &good, now, &out), GCERT_OK);
   ASSERT_EQ(out.status, GCERT_REVOCATION_GOOD);
   /* The list's issuer and the certificate's issuer field re-encoded: the
    * signature covers the list's own bytes, so only the matching moves. */
@@ -562,18 +572,18 @@ TEST(NameUse, CrlIssuerIsMatchedByName) {
   GCERT_Crl crl2 = crl;
   crl2.issuer = recoded.data();
   crl2.issuer_len = recoded.size();
-  ASSERT_EQ(gcert_crl_check(&crl2, &ca, &good, now, nullptr, &out), GCERT_OK);
+  ASSERT_EQ(check_one(&crl2, &ca, &good, now, &out), GCERT_OK);
   EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
   GCERT_X509 good2 = good;
   good2.issuer = recoded.data();
   good2.issuer_len = recoded.size();
-  ASSERT_EQ(gcert_crl_check(&crl, &ca, &good2, now, nullptr, &out), GCERT_OK);
+  ASSERT_EQ(check_one(&crl, &ca, &good2, now, &out), GCERT_OK);
   EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
   /* Another name is still another issuer. */
   Bytes other = dn({{utf8(kOidCN, "someone else")}});
   crl2.issuer = other.data();
   crl2.issuer_len = other.size();
-  ASSERT_EQ(gcert_crl_check(&crl2, &ca, &good, now, nullptr, &out), GCERT_OK);
+  ASSERT_EQ(check_one(&crl2, &ca, &good, now, &out), GCERT_OK);
   EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(out.reason, GCERT_REVOCATION_WRONG_ISSUER);
 }

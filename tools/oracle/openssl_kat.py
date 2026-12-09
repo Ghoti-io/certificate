@@ -1683,6 +1683,356 @@ def diff_signature():
     return 0
 
 
+
+# PKITS 4.4 (CRLs), 4.14 (distribution points) and 4.15 (delta CRLs), as
+# tests/unit/test_pkits.cpp runs them: the path (intermediates from the
+# anchor's end, then the leaf), every list PKITS supplies for a CA on the
+# path, for a CRL issuer a distribution point names and for the anchor, and
+# the CRL signers PKITS supplies besides the path.
+PKITS_CRL_ROWS = (
+    ("4.4.1", False, "NoCRLCACert", "InvalidMissingCRLTest1EE",
+     "TrustAnchorRootCRL", ""),
+    ("4.4.2", False, "GoodCACert RevokedsubCACert", "InvalidRevokedCATest2EE",
+     "GoodCACRL RevokedsubCACRL TrustAnchorRootCRL", ""),
+    ("4.4.3", False, "GoodCACert", "InvalidRevokedEETest3EE",
+     "GoodCACRL TrustAnchorRootCRL", ""),
+    ("4.4.4", False, "BadCRLSignatureCACert", "InvalidBadCRLSignatureTest4EE",
+     "BadCRLSignatureCACRL TrustAnchorRootCRL", ""),
+    ("4.4.5", False, "BadCRLIssuerNameCACert", "InvalidBadCRLIssuerNameTest5EE",
+     "BadCRLIssuerNameCACRL TrustAnchorRootCRL", ""),
+    ("4.4.6", False, "WrongCRLCACert", "InvalidWrongCRLTest6EE",
+     "TrustAnchorRootCRL WrongCRLCACRL", ""),
+    ("4.4.7", True, "TwoCRLsCACert", "ValidTwoCRLsTest7EE",
+     "TrustAnchorRootCRL TwoCRLsCABadCRL TwoCRLsCAGoodCRL", ""),
+    ("4.4.8", False, "UnknownCRLEntryExtensionCACert", "InvalidUnknownCRLEntryExtensionTest8EE",
+     "TrustAnchorRootCRL UnknownCRLEntryExtensionCACRL", ""),
+    ("4.4.9", False, "UnknownCRLExtensionCACert", "InvalidUnknownCRLExtensionTest9EE",
+     "TrustAnchorRootCRL UnknownCRLExtensionCACRL", ""),
+    ("4.4.10", False, "UnknownCRLExtensionCACert", "InvalidUnknownCRLExtensionTest10EE",
+     "TrustAnchorRootCRL UnknownCRLExtensionCACRL", ""),
+    ("4.4.11", False, "OldCRLnextUpdateCACert", "InvalidOldCRLnextUpdateTest11EE",
+     "OldCRLnextUpdateCACRL TrustAnchorRootCRL", ""),
+    ("4.4.12", False, "pre2000CRLnextUpdateCACert", "Invalidpre2000CRLnextUpdateTest12EE",
+     "TrustAnchorRootCRL pre2000CRLnextUpdateCACRL", ""),
+    ("4.4.13", True, "GeneralizedTimeCRLnextUpdateCACert", "ValidGeneralizedTimeCRLnextUpdateTest13EE",
+     "GeneralizedTimeCRLnextUpdateCACRL TrustAnchorRootCRL", ""),
+    ("4.4.14", True, "NegativeSerialNumberCACert", "ValidNegativeSerialNumberTest14EE",
+     "NegativeSerialNumberCACRL TrustAnchorRootCRL", ""),
+    ("4.4.15", False, "NegativeSerialNumberCACert", "InvalidNegativeSerialNumberTest15EE",
+     "NegativeSerialNumberCACRL TrustAnchorRootCRL", ""),
+    ("4.4.16", True, "LongSerialNumberCACert", "ValidLongSerialNumberTest16EE",
+     "LongSerialNumberCACRL TrustAnchorRootCRL", ""),
+    ("4.4.17", True, "LongSerialNumberCACert", "ValidLongSerialNumberTest17EE",
+     "LongSerialNumberCACRL TrustAnchorRootCRL", ""),
+    ("4.4.18", False, "LongSerialNumberCACert", "InvalidLongSerialNumberTest18EE",
+     "LongSerialNumberCACRL TrustAnchorRootCRL", ""),
+    ("4.4.19", True, "SeparateCertificateandCRLKeysCertificateSigningCACert", "ValidSeparateCertificateandCRLKeysTest19EE",
+     "SeparateCertificateandCRLKeysCRL TrustAnchorRootCRL", "SeparateCertificateandCRLKeysCRLSigningCert"),
+    ("4.4.20", False, "SeparateCertificateandCRLKeysCertificateSigningCACert", "InvalidSeparateCertificateandCRLKeysTest20EE",
+     "SeparateCertificateandCRLKeysCRL TrustAnchorRootCRL", "SeparateCertificateandCRLKeysCRLSigningCert"),
+    ("4.4.21", False, "SeparateCertificateandCRLKeysCA2CertificateSigningCACert", "InvalidSeparateCertificateandCRLKeysTest21EE",
+     "SeparateCertificateandCRLKeysCA2CRL TrustAnchorRootCRL", "SeparateCertificateandCRLKeysCA2CRLSigningCert"),
+    ("4.14.1", True, "distributionPoint1CACert", "ValiddistributionPointTest1EE",
+     "TrustAnchorRootCRL distributionPoint1CACRL", ""),
+    ("4.14.2", False, "distributionPoint1CACert", "InvaliddistributionPointTest2EE",
+     "TrustAnchorRootCRL distributionPoint1CACRL", ""),
+    ("4.14.3", False, "distributionPoint1CACert", "InvaliddistributionPointTest3EE",
+     "TrustAnchorRootCRL distributionPoint1CACRL", ""),
+    ("4.14.4", True, "distributionPoint1CACert", "ValiddistributionPointTest4EE",
+     "TrustAnchorRootCRL distributionPoint1CACRL", ""),
+    ("4.14.5", True, "distributionPoint2CACert", "ValiddistributionPointTest5EE",
+     "TrustAnchorRootCRL distributionPoint2CACRL", ""),
+    ("4.14.6", False, "distributionPoint2CACert", "InvaliddistributionPointTest6EE",
+     "TrustAnchorRootCRL distributionPoint2CACRL", ""),
+    ("4.14.7", True, "distributionPoint2CACert", "ValiddistributionPointTest7EE",
+     "TrustAnchorRootCRL distributionPoint2CACRL", ""),
+    ("4.14.8", False, "distributionPoint2CACert", "InvaliddistributionPointTest8EE",
+     "TrustAnchorRootCRL distributionPoint2CACRL", ""),
+    ("4.14.9", False, "distributionPoint2CACert", "InvaliddistributionPointTest9EE",
+     "TrustAnchorRootCRL distributionPoint2CACRL", ""),
+    ("4.14.10", True, "NoissuingDistributionPointCACert", "ValidNoissuingDistributionPointTest10EE",
+     "NoissuingDistributionPointCACRL TrustAnchorRootCRL", ""),
+    ("4.14.11", False, "onlyContainsUserCertsCACert", "InvalidonlyContainsUserCertsTest11EE",
+     "TrustAnchorRootCRL onlyContainsUserCertsCACRL", ""),
+    ("4.14.12", False, "onlyContainsCACertsCACert", "InvalidonlyContainsCACertsTest12EE",
+     "TrustAnchorRootCRL onlyContainsCACertsCACRL", ""),
+    ("4.14.13", True, "onlyContainsCACertsCACert", "ValidonlyContainsCACertsTest13EE",
+     "TrustAnchorRootCRL onlyContainsCACertsCACRL", ""),
+    ("4.14.14", False, "onlyContainsAttributeCertsCACert", "InvalidonlyContainsAttributeCertsTest14EE",
+     "TrustAnchorRootCRL onlyContainsAttributeCertsCACRL", ""),
+    ("4.14.15", False, "onlySomeReasonsCA1Cert", "InvalidonlySomeReasonsTest15EE",
+     "TrustAnchorRootCRL onlySomeReasonsCA1compromiseCRL onlySomeReasonsCA1otherreasonsCRL", ""),
+    ("4.14.16", False, "onlySomeReasonsCA1Cert", "InvalidonlySomeReasonsTest16EE",
+     "TrustAnchorRootCRL onlySomeReasonsCA1compromiseCRL onlySomeReasonsCA1otherreasonsCRL", ""),
+    ("4.14.17", False, "onlySomeReasonsCA2Cert", "InvalidonlySomeReasonsTest17EE",
+     "TrustAnchorRootCRL onlySomeReasonsCA2CRL1 onlySomeReasonsCA2CRL2", ""),
+    ("4.14.18", True, "onlySomeReasonsCA3Cert", "ValidonlySomeReasonsTest18EE",
+     "TrustAnchorRootCRL onlySomeReasonsCA3compromiseCRL onlySomeReasonsCA3otherreasonsCRL", ""),
+    ("4.14.19", True, "onlySomeReasonsCA4Cert", "ValidonlySomeReasonsTest19EE",
+     "TrustAnchorRootCRL onlySomeReasonsCA4compromiseCRL onlySomeReasonsCA4otherreasonsCRL", ""),
+    ("4.14.20", False, "onlySomeReasonsCA4Cert", "InvalidonlySomeReasonsTest20EE",
+     "TrustAnchorRootCRL onlySomeReasonsCA4compromiseCRL onlySomeReasonsCA4otherreasonsCRL", ""),
+    ("4.14.21", False, "onlySomeReasonsCA4Cert", "InvalidonlySomeReasonsTest21EE",
+     "TrustAnchorRootCRL onlySomeReasonsCA4compromiseCRL onlySomeReasonsCA4otherreasonsCRL", ""),
+    ("4.14.22", True, "indirectCRLCA1Cert", "ValidIDPwithindirectCRLTest22EE",
+     "TrustAnchorRootCRL indirectCRLCA1CRL", ""),
+    ("4.14.23", False, "indirectCRLCA1Cert", "InvalidIDPwithindirectCRLTest23EE",
+     "TrustAnchorRootCRL indirectCRLCA1CRL", ""),
+    ("4.14.24", True, "indirectCRLCA2Cert", "ValidIDPwithindirectCRLTest24EE",
+     "TrustAnchorRootCRL indirectCRLCA1CRL", "indirectCRLCA1Cert"),
+    ("4.14.25", True, "indirectCRLCA2Cert", "ValidIDPwithindirectCRLTest25EE",
+     "TrustAnchorRootCRL indirectCRLCA1CRL", "indirectCRLCA1Cert"),
+    ("4.14.26", False, "indirectCRLCA2Cert", "InvalidIDPwithindirectCRLTest26EE",
+     "TrustAnchorRootCRL indirectCRLCA1CRL", "indirectCRLCA1Cert"),
+    ("4.14.27", False, "indirectCRLCA2Cert", "InvalidcRLIssuerTest27EE",
+     "GoodCACRL TrustAnchorRootCRL", "GoodCACert"),
+    ("4.14.28", True, "indirectCRLCA3Cert", "ValidcRLIssuerTest28EE",
+     "TrustAnchorRootCRL indirectCRLCA3CRL indirectCRLCA3cRLIssuerCRL", "indirectCRLCA3cRLIssuerCert"),
+    ("4.14.29", True, "indirectCRLCA3Cert", "ValidcRLIssuerTest29EE",
+     "TrustAnchorRootCRL indirectCRLCA3CRL indirectCRLCA3cRLIssuerCRL", "indirectCRLCA3cRLIssuerCert"),
+    ("4.14.30", True, "indirectCRLCA4Cert", "ValidcRLIssuerTest30EE",
+     "TrustAnchorRootCRL indirectCRLCA4cRLIssuerCRL", "indirectCRLCA4cRLIssuerCert"),
+    ("4.14.31", False, "indirectCRLCA6Cert", "InvalidcRLIssuerTest31EE",
+     "TrustAnchorRootCRL indirectCRLCA5CRL", "indirectCRLCA5Cert"),
+    ("4.14.32", False, "indirectCRLCA6Cert", "InvalidcRLIssuerTest32EE",
+     "TrustAnchorRootCRL indirectCRLCA5CRL", "indirectCRLCA5Cert"),
+    ("4.14.33", True, "indirectCRLCA6Cert", "ValidcRLIssuerTest33EE",
+     "TrustAnchorRootCRL indirectCRLCA5CRL", "indirectCRLCA5Cert"),
+    ("4.14.34", False, "indirectCRLCA5Cert", "InvalidcRLIssuerTest34EE",
+     "TrustAnchorRootCRL indirectCRLCA5CRL", ""),
+    ("4.14.35", False, "indirectCRLCA5Cert", "InvalidcRLIssuerTest35EE",
+     "TrustAnchorRootCRL indirectCRLCA5CRL", ""),
+    ("4.15.1", False, "deltaCRLIndicatorNoBaseCACert", "InvaliddeltaCRLIndicatorNoBaseTest1EE",
+     "TrustAnchorRootCRL deltaCRLIndicatorNoBaseCACRL", ""),
+    ("4.15.2", True, "deltaCRLCA1Cert", "ValiddeltaCRLTest2EE",
+     "TrustAnchorRootCRL deltaCRLCA1CRL deltaCRLCA1deltaCRL", ""),
+    ("4.15.3", False, "deltaCRLCA1Cert", "InvaliddeltaCRLTest3EE",
+     "TrustAnchorRootCRL deltaCRLCA1CRL deltaCRLCA1deltaCRL", ""),
+    ("4.15.4", False, "deltaCRLCA1Cert", "InvaliddeltaCRLTest4EE",
+     "TrustAnchorRootCRL deltaCRLCA1CRL deltaCRLCA1deltaCRL", ""),
+    ("4.15.5", True, "deltaCRLCA1Cert", "ValiddeltaCRLTest5EE",
+     "TrustAnchorRootCRL deltaCRLCA1CRL deltaCRLCA1deltaCRL", ""),
+    ("4.15.6", False, "deltaCRLCA1Cert", "InvaliddeltaCRLTest6EE",
+     "TrustAnchorRootCRL deltaCRLCA1CRL deltaCRLCA1deltaCRL", ""),
+    ("4.15.7", True, "deltaCRLCA1Cert", "ValiddeltaCRLTest7EE",
+     "TrustAnchorRootCRL deltaCRLCA1CRL deltaCRLCA1deltaCRL", ""),
+    ("4.15.8", True, "deltaCRLCA2Cert", "ValiddeltaCRLTest8EE",
+     "TrustAnchorRootCRL deltaCRLCA2CRL deltaCRLCA2deltaCRL", ""),
+    ("4.15.9", False, "deltaCRLCA2Cert", "InvaliddeltaCRLTest9EE",
+     "TrustAnchorRootCRL deltaCRLCA2CRL deltaCRLCA2deltaCRL", ""),
+    ("4.15.10", False, "deltaCRLCA3Cert", "InvaliddeltaCRLTest10EE",
+     "TrustAnchorRootCRL deltaCRLCA3CRL deltaCRLCA3deltaCRL", ""),
+)
+
+# CRLReason by the name `openssl crl -text` prints (RFC 5280 5.3.1).
+CRL_REASONS = {
+    "Unspecified": 0, "Key Compromise": 1, "CA Compromise": 2,
+    "Affiliation Changed": 3, "Superseded": 4, "Cessation Of Operation": 5,
+    "Certificate Hold": 6, "Remove From CRL": 8, "Privilege Withdrawn": 9,
+    "AA Compromise": 10,
+}
+
+
+def crl_reasons_theirs(scratch, crl_pem):
+    """Serial (upper-case hex, as printed) to the reason `openssl crl` reads."""
+    done = must(ossl(["crl", "-in", crl_pem, "-noout", "-text"], scratch), "crl -text")
+    out = {}
+    serial = None
+    lines = done.stdout.decode().splitlines()
+    for i, line in enumerate(lines):
+        text = line.strip()
+        if text.startswith("Serial Number:"):
+            serial = text.split(":", 1)[1].strip().upper()
+            out[serial] = -1
+        elif text.startswith("X509v3 CRL Reason Code:") and serial is not None:
+            out[serial] = CRL_REASONS[lines[i + 1].strip()]
+    return out
+
+
+def diff_crls(binary, scratch, pki, declared):
+    """RFC 5280 6.3 against `openssl verify -crl_check_all -use_deltas`: the
+    PKITS CRL sections, then lists `openssl ca` writes with every reason it
+    knows, certificateHold among them, and with issuingDistributionPoint's
+    onlyContainsUserCerts and onlyContainsCACerts."""
+
+    def verdict_theirs(when, anchor_pem, untrusted, lists, leaf_pem):
+        args = ["verify", "-crl_check_all", "-use_deltas", "-extended_crl", "-attime",
+                str(when), "-no-CApath", "-no-CAstore", "-CAfile", anchor_pem]
+        if untrusted:
+            pool = os.path.join(scratch, "crl-untrusted.pem")
+            with open(pool, "w", encoding="utf-8") as out:
+                for pem in untrusted:
+                    with open(pem, "r", encoding="utf-8") as one:
+                        out.write(one.read())
+            args += ["-untrusted", pool]
+        for pem in lists:
+            args += ["-CRLfile", pem]
+        done = ossl(args + [leaf_pem], scratch)
+        text = (done.stdout + done.stderr).decode()
+        if done.returncode == 0:
+            return "good", text
+        if "certificate revoked" in text:
+            return "revoked", text
+        return "unusable", text
+
+    def verdict_ours(when, anchor_der, path_der, lists_der, pool_der):
+        argv = [binary, "path", str(when), anchor_der] + list(path_der)
+        for der in lists_der:
+            argv += ["--crl", der]
+        for der in pool_der:
+            argv += ["--pool", der]
+        done = subprocess.run(argv, capture_output=True, text=True)
+        if done.returncode == 3:
+            sys.stderr.write("revoke path: %s\n" % done.stderr)
+            raise SystemExit(1)
+        words = done.stdout.split()
+        status = "unusable" if words[0] == "invalid-path" else words[0]
+        return status, done.stdout.strip()
+
+    # PKITS: this library must give each row PKITS's answer; OpenSSL's
+    # answer is compared with it.
+    pkits = os.path.join(os.path.dirname(os.path.dirname(HERE)), "tools", "pkits", "data")
+    if not os.path.isfile(os.path.join(pkits, "certs", "TrustAnchorRootCertificate.crt")):
+        sys.stderr.write("revocation: PKITS is not in %s: run tools/pkits/fetch.sh\n" % pkits)
+        raise SystemExit(1)
+
+    def pkits_pem(kind, name):
+        out = os.path.join(scratch, "pkits-%s.pem" % name)
+        if not os.path.exists(out):
+            if kind == "certs":
+                der_to_pem(os.path.join(pkits, "certs", name + ".crt"), out)
+            else:
+                must(ossl(["crl", "-inform", "DER", "-in",
+                           os.path.join(pkits, "crls", name + ".crl"), "-out", out], scratch),
+                     "crl pem")
+        return out
+
+    def pkits_der(kind, name):
+        return os.path.join(pkits, kind, name + (".crt" if kind == "certs" else ".crl"))
+
+    anchor = "TrustAnchorRootCertificate"
+    for row_id, valid, mids, leaf, lists, extra in PKITS_CRL_ROWS:
+        mids = mids.split()
+        lists = lists.split()
+        extra = extra.split()
+        ours, ours_text = verdict_ours(
+            PKITS_WHEN, pkits_der("certs", anchor),
+            [pkits_der("certs", m) for m in mids + [leaf]],
+            [pkits_der("crls", c) for c in lists], [pkits_der("certs", e) for e in extra])
+        theirs, theirs_text = verdict_theirs(
+            PKITS_WHEN, pkits_pem("certs", anchor),
+            [pkits_pem("certs", m) for m in mids + extra],
+            [pkits_pem("crls", c) for c in lists], pkits_pem("certs", leaf))
+        if (ours == "good") != valid:
+            sys.stderr.write("crl PKITS %s: this library %s, PKITS says %s\n"
+                             % (row_id, ours_text, "valid" if valid else "invalid"))
+            raise SystemExit(1)
+        if ours == theirs:
+            declared.agree()
+        elif ours == "unusable" and theirs == "revoked" and "[CRL path]" in theirs_text:
+            declared.differ("crl-signer-revoked", row_id)
+        elif ours == "good" and theirs == "unusable" and "[CRL path]" in theirs_text:
+            declared.differ("crl-issuer-path", row_id)
+        elif ours_text.startswith("invalid-path") and theirs == "revoked" and not valid:
+            declared.differ("negative-serial", row_id)
+        else:
+            sys.stderr.write("crl PKITS %s: this library %s, OpenSSL %s\n%s\n"
+                             % (row_id, ours_text, theirs, theirs_text))
+            raise SystemExit(1)
+
+    # `openssl ca` populations: root -> sub -> leaves, a list from each CA.
+    now = int(time.time())
+    pki.cert("crlroot", "/CN=crl-root", ca=True)
+    pki.cert("crlsub", "/CN=crl-sub", "crlroot", ca=True)
+    reasons = ("unspecified", "keyCompromise", "CACompromise", "affiliationChanged",
+               "superseded", "cessationOfOperation", "certificateHold")
+    leaves = ["crlgood"] + ["crl-%s" % r for r in reasons]
+    for name in leaves:
+        pki.cert(name, "/CN=%s" % name, "crlsub")
+
+    def serial(name):
+        done = must(ossl(["x509", "-in", pki.path(name, "pem"), "-noout", "-serial"],
+                         scratch), "serial")
+        return done.stdout.decode().strip().split("=")[1].upper()
+
+    def gencrl(ca, rows, out, exts=None):
+        db = os.path.join(scratch, out + ".index")
+        number = os.path.join(scratch, out + ".number")
+        write(db, "".join(rows))
+        write(number, "01\n")
+        cnf = os.path.join(scratch, out + ".cnf")
+        body = ("[ca]\ndefault_ca = c\n[c]\ndatabase = %s\ncrlnumber = %s\n"
+                "default_md = sha256\ndefault_crl_days = 30\n" % (db, number))
+        if exts:
+            body += "[crlexts]\nissuingDistributionPoint = critical, @idp\n[idp]\n%s\n" % exts
+        write(cnf, body)
+        args = ["ca", "-config", cnf, "-keyfile", pki.path(ca, "key"), "-cert",
+                pki.path(ca, "pem"), "-gencrl", "-out", pki.path(out, "pem")]
+        if exts:
+            args += ["-crlexts", "crlexts"]
+        must(ossl(args, scratch), "ca -gencrl " + out)
+        must(ossl(["crl", "-in", pki.path(out, "pem"), "-outform", "DER", "-out",
+                   pki.path(out, "der")], scratch), "crl der " + out)
+
+    stamp = "300101120000Z"
+    when = "%s" % time.strftime("%y%m%d%H%M%SZ", time.gmtime(now - 86400))
+    sub_rows = ["V\t%s\t\t%s\tunknown\t/CN=crlgood\n" % (stamp, serial("crlgood"))]
+    for r in reasons:
+        field = when + "," + r + (",holdInstructionReject" if r == "certificateHold" else "")
+        sub_rows.append("R\t%s\t%s\t%s\tunknown\t/CN=crl-%s\n" % (stamp, field, serial("crl-" + r), r))
+    gencrl("crlsub", sub_rows, "crlsublist")
+    gencrl("crlroot", [], "crlrootlist")
+    gencrl("crlsub", sub_rows, "crlsubuser", "onlyuser = TRUE")
+    gencrl("crlsub", sub_rows, "crlsubca", "onlyCA = TRUE")
+    gencrl("crlroot", [], "crlrootca", "onlyCA = TRUE")
+    gencrl("crlroot", [], "crlrootuser", "onlyuser = TRUE")
+    listed = crl_reasons_theirs(scratch, pki.path("crlsublist", "pem"))
+    # Checked a minute after the lists were written: `now` was read before,
+    # and a list whose thisUpdate is a second after the instant it is checked
+    # at is not yet valid to OpenSSL, which has no skew.
+    now = int(time.time()) + 60
+
+    def population(label, leaf, lists, want_reason):
+        ours, ours_text = verdict_ours(now, pki.path("crlroot", "der"),
+                                       [pki.path("crlsub", "der"), pki.path(leaf, "der")],
+                                       [pki.path(c, "der") for c in lists], [])
+        theirs, theirs_text = verdict_theirs(now, pki.path("crlroot", "pem"),
+                                             [pki.path("crlsub", "pem")],
+                                             [pki.path(c, "pem") for c in lists],
+                                             pki.path(leaf, "pem"))
+        if ours != theirs:
+            sys.stderr.write("crl %s: this library %s, OpenSSL %s\n%s\n"
+                             % (label, ours_text, theirs, theirs_text))
+            raise SystemExit(1)
+        if ours == "revoked" and int(ours_text.split()[1]) != want_reason:
+            sys.stderr.write("crl %s: this library reads reason %s, OpenSSL %d\n"
+                             % (label, ours_text.split()[1], want_reason))
+            raise SystemExit(1)
+        declared.agree()
+        return ours
+
+    for name in leaves:
+        want = listed.get(serial(name))
+        got = population("reasons " + name, name, ["crlrootlist", "crlsublist"],
+                         -2 if want is None else want)
+        if (got == "good") != (name == "crlgood"):
+            sys.stderr.write("crl reasons %s: %s\n" % (name, got))
+            raise SystemExit(1)
+    # issuingDistributionPoint: in scope, or not, for the leaf and for sub.
+    idp_cases = (
+        ("user list, leaf", "crlgood", ["crlrootlist", "crlsubuser"], "good"),
+        ("user list, revoked leaf", "crl-keyCompromise", ["crlrootlist", "crlsubuser"],
+         "revoked"),
+        ("CA list, leaf", "crlgood", ["crlrootlist", "crlsubca"], "unusable"),
+        ("CA list, sub", "crlgood", ["crlrootca", "crlsublist"], "good"),
+        ("user list, sub", "crlgood", ["crlrootuser", "crlsublist"], "unusable"),
+    )
+    for label, leaf, lists, want in idp_cases:
+        if population(label, leaf, lists, listed.get(serial(leaf), -2)) != want:
+            sys.stderr.write("crl %s: expected %s\n" % (label, want))
+            raise SystemExit(1)
+
+
 def diff_revocation():
     saw("revocation")
     binary = os.environ["GCERT_REVOKE_BIN"]
@@ -1730,6 +2080,19 @@ def diff_revocation():
             # leaves the responder's own revocation to the client, and this
             # library will not call it good until that has been checked.
             "responder-unchecked": "a delegated responder whose own status is unknown",
+            # PKITS 4.4.21: the CRL issuer's own certificate is revoked. Both
+            # refuse the path; OpenSSL reports it as the certificate being
+            # revoked, this library as the list being unusable (its signer is
+            # revoked), which says nothing about the certificate itself.
+            "crl-signer-revoked": "a list whose signer is revoked: revoked, or unusable",
+            # PKITS 4.14.30, which PKITS says is valid: OpenSSL does not
+            # validate the path of the indirect CRL issuer and refuses it.
+            "crl-issuer-path": "an indirect CRL issuer's path OpenSSL does not build",
+            # PKITS 4.4.15: the end entity's serial is negative. This library
+            # refuses the certificate (RFC 5280 4.1.2.2: the serial MUST be
+            # positive) before any list is read; OpenSSL reads it, and finds
+            # it on the list.
+            "negative-serial": "a negative serial: refused, or found revoked",
         })
 
         def crl_theirs(leaf, crl_pem):
@@ -1969,6 +2332,7 @@ def diff_revocation():
         b = ocsp_theirs(trip_resp, "revoked", digest="-sha1") if nonce_theirs(trip_req, trip_resp) \
             else "unusable"
         same("round trip", a, b, "revoked")
+        diff_crls(binary, scratch, pki, declared)
         declared.finish()
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
