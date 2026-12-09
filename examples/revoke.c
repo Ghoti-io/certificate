@@ -38,7 +38,9 @@
  * <cert.der>]... [--no-deltas]` validates the path (the certificates from the
  * one the anchor issued down to the end entity) and then checks every
  * certificate on it but the anchor against all the CRLs, with the path and
- * the pool as the certificates a CRL issuer may be found among. It prints
+ * the pool as the certificates a CRL issuer may be found among. A list that
+ * does not parse is reported on stderr and left out; one larger than
+ * GCERT_Limits::max_crl_bytes is refused as it is read. It prints
  * `good`, `revoked <reason code>` (for the first certificate from the
  * anchor's end that is not good; -1 for no reason given), `unusable
  * <reason>` (likewise), or `invalid-path <result>`, and exits 0 for good, 1
@@ -256,9 +258,11 @@ static int url(int argc, char ** argv) {
   return 0;
 }
 
-/* A whole file, allocated: a CRL is bounded by GCERT_Limits::max_crl_bytes,
- * not by the static buffers above. */
-static unsigned char * read_all(const char * path, size_t * n) {
+/* A whole file, allocated, of at most @p max bytes: a CRL is bounded by
+ * GCERT_Limits::max_crl_bytes, not by the static buffers above. A larger
+ * file is refused as it is read, and so is one that cannot be read to its
+ * end. */
+static unsigned char * read_all(const char * path, size_t max, size_t * n) {
   FILE * in = fopen(path, "rb");
   unsigned char * buf = NULL;
   size_t cap = 0;
@@ -270,7 +274,14 @@ static unsigned char * read_all(const char * path, size_t * n) {
     size_t got;
     if (len == cap) {
       unsigned char * next;
+      if (cap > max) {
+        /* More than @p max bytes were read: one past it is enough to know. */
+        break;
+      }
       cap = cap == 0 ? 65536 : cap * 2;
+      if (cap > max + 1) {
+        cap = max + 1;
+      }
       next = (unsigned char *)realloc(buf, cap);
       if (next == NULL) {
         free(buf);
@@ -285,6 +296,11 @@ static unsigned char * read_all(const char * path, size_t * n) {
       break;
     }
   }
+  if (ferror(in) || len > max) {
+    free(buf);
+    fclose(in);
+    return NULL;
+  }
   fclose(in);
   *n = len;
   return buf;
@@ -294,28 +310,49 @@ static unsigned char * read_all(const char * path, size_t * n) {
 #define PATH_MAX_CRLS 64
 #define PATH_MAX_POOL 32
 
-/* `revoke path`. */
-static int path(int argc, char ** argv) {
+/* What `revoke path` holds, freed in one place. */
+typedef struct Held {
   unsigned char * certs[PATH_MAX_CERTS + 1];
   size_t cert_lens[PATH_MAX_CERTS + 1];
-  GCERT_X509 parsed[PATH_MAX_CERTS + 1];
   unsigned char * lists[PATH_MAX_CRLS];
   size_t list_lens[PATH_MAX_CRLS];
+  const char * list_names[PATH_MAX_CRLS];
+  unsigned char * extra[PATH_MAX_POOL];
+  size_t ncert;
+  size_t nlist;
+  size_t nextra;
+} Held;
+
+static void release(Held * h) {
+  size_t k;
+  for (k = 0; k < h->ncert; k++) {
+    free(h->certs[k]);
+  }
+  for (k = 0; k < h->nlist; k++) {
+    free(h->lists[k]);
+  }
+  for (k = 0; k < h->nextra; k++) {
+    free(h->extra[k]);
+  }
+}
+
+/* `revoke path`. */
+static int path(int argc, char ** argv) {
+  static Held h;
+  GCERT_X509 parsed[PATH_MAX_CERTS + 1];
   GCERT_Crl crl_views[PATH_MAX_CRLS];
   GCERT_CrlCandidate cands[PATH_MAX_CRLS];
   const void * pool[PATH_MAX_POOL];
   size_t pool_lens[PATH_MAX_POOL];
-  unsigned char * extra[PATH_MAX_POOL];
   const void * mids[PATH_MAX_CERTS];
   size_t mid_lens[PATH_MAX_CERTS];
-  size_t ncert = 0;
-  size_t nlist = 0;
+  size_t ncand = 0;
   size_t npool = 0;
-  size_t nextra = 0;
   size_t k;
   int i;
   int code = 0;
   int64_t now;
+  GCERT_Limits limits;
   GCERT_RevocationPolicy policy;
   GCERT_CrlOptions copt;
   GCERT_Result r;
@@ -323,7 +360,9 @@ static int path(int argc, char ** argv) {
   if (argc < 5) {
     return usage();
   }
+  memset(&h, 0, sizeof h);
   now = atoll(argv[2]);
+  gcert_limits_default(&limits);
   gcert_revocation_policy_default(&policy);
   for (i = 3; i < argc; i++) {
     size_t len = 0;
@@ -337,88 +376,111 @@ static int path(int argc, char ** argv) {
     if ((strcmp(argv[i], "--crl") == 0 || strcmp(argv[i], "--pool") == 0) && i + 1 < argc) {
       /* check-secret: allow strcmp -- command-line words, never a secret */
       int is_list = strcmp(argv[i], "--crl") == 0;
-      b = read_all(argv[++i], &len);
-      if (b == NULL || (is_list ? nlist == PATH_MAX_CRLS : nextra == PATH_MAX_POOL)) {
+      i++;
+      if (is_list ? h.nlist == PATH_MAX_CRLS : (h.nextra == PATH_MAX_POOL || npool == PATH_MAX_POOL)) {
         /* check-secret: allow printf -- a usage message, never a secret */
-        fprintf(stderr, "revoke: cannot read %s, or too many\n", argv[i]);
-        free(b);
-        return 3;
+        fprintf(stderr, "revoke: too many, at %s\n", argv[i]);
+        code = 3;
+        goto done;
+      }
+      b = read_all(argv[i], is_list ? limits.max_crl_bytes : GCERT_X509_DER_MAX, &len);
+      if (b == NULL) {
+        /* check-secret: allow printf -- a usage message, never a secret */
+        fprintf(stderr, "revoke: cannot read %s, or it is too large\n", argv[i]);
+        code = 3;
+        goto done;
       }
       if (is_list) {
-        lists[nlist] = b;
-        list_lens[nlist] = len;
-        nlist++;
+        h.lists[h.nlist] = b;
+        h.list_lens[h.nlist] = len;
+        h.list_names[h.nlist] = argv[i];
+        h.nlist++;
       } else {
-        extra[nextra++] = b;
+        h.extra[h.nextra++] = b;
         pool_lens[npool] = len;
         pool[npool++] = b;
       }
       continue;
     }
-    b = read_all(argv[i], &len);
-    if (b == NULL || ncert == PATH_MAX_CERTS + 1 || npool == PATH_MAX_POOL) {
+    if (h.ncert == PATH_MAX_CERTS + 1 || npool == PATH_MAX_POOL) {
       /* check-secret: allow printf -- a usage message, never a secret */
-      fprintf(stderr, "revoke: cannot read the certificate %s, or too many\n", argv[i]);
-      free(b);
-      return 3;
+      fprintf(stderr, "revoke: too many certificates, at %s\n", argv[i]);
+      code = 3;
+      goto done;
     }
-    certs[ncert] = b;
-    cert_lens[ncert] = len;
+    b = read_all(argv[i], GCERT_X509_DER_MAX, &len);
+    if (b == NULL) {
+      /* check-secret: allow printf -- a usage message, never a secret */
+      fprintf(stderr, "revoke: cannot read the certificate %s, or it is too large\n", argv[i]);
+      code = 3;
+      goto done;
+    }
+    h.certs[h.ncert] = b;
+    h.cert_lens[h.ncert] = len;
     pool[npool] = b;
     pool_lens[npool++] = len;
-    ncert++;
+    h.ncert++;
   }
-  if (ncert < 2) {
-    return usage();
+  if (h.ncert < 2) {
+    code = usage();
+    goto done;
   }
-  for (k = 1; k + 1 < ncert; k++) {
-    mids[k - 1] = certs[k];
-    mid_lens[k - 1] = cert_lens[k];
+  for (k = 1; k + 1 < h.ncert; k++) {
+    mids[k - 1] = h.certs[k];
+    mid_lens[k - 1] = h.cert_lens[k];
   }
-  r = gcert_x509_path(certs[ncert - 1], cert_lens[ncert - 1], mids, mid_lens, ncert - 2,
-      certs[0], cert_lens[0], now, 0);
+  r = gcert_x509_path(h.certs[h.ncert - 1], h.cert_lens[h.ncert - 1], mids, mid_lens,
+      h.ncert - 2, h.certs[0], h.cert_lens[0], now, 0);
   if (r != GCERT_OK) {
     /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
     printf("invalid-path %s\n", gcert_result_string(r));
     code = 2;
   }
   /* Validated, so every certificate parses; parsed for the checks below. */
-  for (k = 0; code == 0 && k < ncert; k++) {
-    r = gcert_x509_parse(certs[k], cert_lens[k], &parsed[k]);
+  for (k = 0; code == 0 && k < h.ncert; k++) {
+    r = gcert_x509_parse(h.certs[k], h.cert_lens[k], &parsed[k]);
     if (r != GCERT_OK) {
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
       printf("invalid-path %s\n", gcert_result_string(r));
       code = 2;
     }
   }
-  for (k = 0; code == 0 && k < nlist; k++) {
-    r = gcert_crl_parse(lists[k], list_lens[k], NULL, &crl_views[k]);
+  /* A list that does not parse is no candidate: it is reported and the
+   * others are checked, as gcert_crl_check would treat a list it cannot
+   * use. */
+  for (k = 0; code == 0 && k < h.nlist; k++) {
+    r = gcert_crl_parse(h.lists[k], h.list_lens[k], &limits, &crl_views[ncand]);
     if (r != GCERT_OK) {
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
-      printf("unusable malformed\n");
-      code = 2;
+      fprintf(stderr, "revoke: skipping %s: %s\n", h.list_names[k], gcert_result_string(r));
+      continue;
     }
-    cands[k].crl = &crl_views[k];
-    cands[k].index = NULL;
+    cands[ncand].crl = &crl_views[ncand];
+    cands[ncand].index = NULL;
+    ncand++;
   }
   memset(&copt, 0, sizeof copt);
   copt.policy = &policy;
-  copt.anchor = certs[0];
-  copt.anchor_len = cert_lens[0];
+  copt.limits = &limits;
+  copt.anchor = h.certs[0];
+  copt.anchor_len = h.cert_lens[0];
   copt.pool = pool;
   copt.pool_lens = pool_lens;
   copt.pool_count = npool;
-  for (k = 1; code == 0 && k < ncert; k++) {
+  for (k = 1; code == 0 && k < h.ncert; k++) {
     GCERT_Revocation out;
-    r = gcert_crl_check(&parsed[k], &parsed[k - 1], cands, nlist, &copt, now, &out);
+    r = gcert_crl_check(&parsed[k], &parsed[k - 1], cands, ncand, &copt, now, &out);
     if (r != GCERT_OK) {
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
       fprintf(stderr, "revoke: %s\n", gcert_result_string(r));
-      code = 3;
-    } else if (out.status == GCERT_REVOCATION_REVOKED) {
+    }
+    if (out.status == GCERT_REVOCATION_REVOKED) {
+      /* A revocation found before an error still stands. */
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
       printf("revoked %d\n", out.reason_code);
       code = 1;
+    } else if (r != GCERT_OK) {
+      code = 3;
     } else if (out.status != GCERT_REVOCATION_GOOD) {
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
       printf("unusable %s\n", why(out.reason));
@@ -429,15 +491,8 @@ static int path(int argc, char ** argv) {
     /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
     printf("good\n");
   }
-  for (k = 0; k < ncert; k++) {
-    free(certs[k]);
-  }
-  for (k = 0; k < nlist; k++) {
-    free(lists[k]);
-  }
-  for (k = 0; k < nextra; k++) {
-    free(extra[k]);
-  }
+done:
+  release(&h);
   return code;
 }
 

@@ -302,11 +302,14 @@ struct Crl {
   std::vector<Entry> entries;
   /** Whole Extension TLVs, in order. */
   std::vector<Bytes> extensions;
+  /** Leave the version out, making a v1 list. */
+  bool v1 = false;
 };
 
 inline Bytes build(const Crl & c) {
   const Bytes alg = tlv(0x30, tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
-  Bytes body = cat({Bytes{0x02, 0x01, 0x01}, alg, c.issuer, pki::utc_time(c.this_update)});
+  Bytes body = cat({c.v1 ? Bytes{} : Bytes{0x02, 0x01, 0x01}, alg, c.issuer,
+      pki::utc_time(c.this_update)});
   if (c.next_update != 0) {
     Bytes n = pki::utc_time(c.next_update);
     body.insert(body.end(), n.begin(), n.end());

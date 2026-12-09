@@ -69,7 +69,8 @@ extern "C" {
  * The most extensions one CRL entry may carry. RFC 5280 5.3 defines three,
  * and the repeat check compares each extnID with those before it in every
  * entry of a list that may hold millions, so the count is bounded before
- * any comparison: more is ::GCERT_ERR_CORRUPT.
+ * any comparison: more is ::GCERT_ERR_LIMIT, as more than
+ * ::GCERT_X509_EXTENSIONS_MAX CRL extensions is.
  */
 #define GCERT_CRL_ENTRY_EXTENSIONS_MAX 32u
 
@@ -154,8 +155,14 @@ typedef struct GCERT_Crl {
  * - An extnID present twice is ::GCERT_ERR_CORRUPT; so is more than
  *   ::GCERT_X509_EXTENSIONS_MAX extensions, which is ::GCERT_ERR_LIMIT,
  *   decided before any two are compared.
- * - authorityKeyIdentifier is a SEQUENCE of its three optional fields;
- *   only a non-empty keyIdentifier is kept.
+ * - authorityKeyIdentifier is a SEQUENCE of its three optional fields:
+ *   keyIdentifier [0] primitive, authorityCertIssuer [1] a constructed
+ *   GeneralNames, authorityCertSerialNumber [2] a primitive, non-empty
+ *   INTEGER. Only a non-empty keyIdentifier is kept.
+ * - An extension's critical flag may be an explicit BOOLEAN FALSE, read as
+ *   not critical, as the certificate parser reads it.
+ * - crlExtensions in a v1 list (one without a version) are
+ *   ::GCERT_ERR_CORRUPT (RFC 5280 5.1.2.1).
  * - cRLNumber and deltaCRLIndicator's BaseCRLNumber are non-negative
  *   INTEGERs of at most ::GCERT_CRL_NUMBER_MAX octets (RFC 5280 5.2.3,
  *   5.2.4).
@@ -201,13 +208,17 @@ GCERT_API GCERT_Result gcert_crl_signed_by(const GCERT_Crl * crl,
  * issuer is not a hit: on an indirect list it is about another CA's
  * certificate. @p serial is the unsigned magnitude; an entry for a negative
  * serial never matches it. This answers what the list says, not whether it
- * may be used; ::gcert_crl_check decides that.
+ * may be used; ::gcert_crl_check decides that. The signature is not
+ * checked, so call ::gcert_crl_signed_by first: the walk is linear in the
+ * list's size whoever made it.
  *
  * @return ::GCERT_OK for a hit, ::GCERT_ERR_MISMATCH for none,
  *   ::GCERT_ERR_UNSUPPORTED when an entry carries a critical extension this
  *   library does not understand (RFC 5280 5.3: the list must not be used),
  *   ::GCERT_ERR_CORRUPT for a malformed entry or two entries for this
- *   serial, or ::GCERT_ERR_INVALID.
+ *   serial, ::GCERT_ERR_LIMIT for an entry with too many extensions, or
+ *   ::GCERT_ERR_INVALID (including a @p serial_len of 0: serial 0 is the
+ *   single octet 00).
  */
 GCERT_API GCERT_Result gcert_crl_contains(const GCERT_Crl * crl, const void * serial,
     size_t serial_len);
@@ -252,17 +263,31 @@ typedef struct GCERT_CrlIndex GCERT_CrlIndex;
  * ENUMERATED, 0 to 10 except 7), invalidityDate (a GeneralizedTime) and
  * certificateIssuer (a GeneralNames, by the rules above
  * ::gcert_x509_aia_next). More than ::GCERT_CRL_ENTRY_EXTENSIONS_MAX
- * extensions in one entry is ::GCERT_ERR_CORRUPT. A certificateIssuer applies to its entry and to
+ * extensions in one entry is ::GCERT_ERR_LIMIT; any entry extension in a v1
+ * list (one without a version) is ::GCERT_ERR_CORRUPT (RFC 5280 5.1.2.1). A
+ * critical flag that is an explicit BOOLEAN FALSE is read as not critical,
+ * as the certificate parser reads it. A certificateIssuer applies to its entry and to
  * every later one until the next (5.3.3); before the first, entries are about
  * the list's own issuer. An extnID present twice in one entry is
  * ::GCERT_ERR_CORRUPT. Any other extension marked critical is recorded,
  * and makes ::gcert_crl_check refuse the list; so does a certificateIssuer
  * on a list whose issuingDistributionPoint does not say indirectCRL.
  *
- * Two entries for one issuer and serial are ::GCERT_ERR_CORRUPT: the list
- * would be answering twice, and might disagree with itself. Issuers are told
- * apart by their encoded certificateIssuer, so two encodings of one name are
- * two issuers here; the check still finds an entry under either.
+ * Two entries for one certificate are ::GCERT_ERR_CORRUPT when that
+ * certificate is looked up, from the index as from the walk: the list would
+ * be answering twice, and might disagree with itself. They do not fail the
+ * build, since a duplicate for another certificate says nothing about the
+ * one asked about. Issuers are grouped by their encoded certificateIssuer,
+ * so two encodings of one name are two groups here; a lookup finds an entry
+ * under either, and two entries under both are a duplicate.
+ *
+ * **What a lookup costs.** Within one issuer group a lookup is a binary
+ * search, log n. The groups are compared with the certificate's issuer one
+ * after another, each by RFC 5280 7.1's name comparison, because names have
+ * no canonical form to sort by: a lookup is linear in the number of
+ * groups, which is one on a list that is not indirect. Only the list's
+ * signer can add groups, so ::gcert_crl_check looks entries up only after
+ * the list's signature has verified.
  *
  * @param limits NULL for the defaults; GCERT_Limits::max_crl_entries is
  *   read.

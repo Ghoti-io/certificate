@@ -2032,6 +2032,87 @@ def diff_crls(binary, scratch, pki, declared):
             sys.stderr.write("crl %s: expected %s\n" % (label, want))
             raise SystemExit(1)
 
+    # The unit tests' builder writes what `openssl ca` cannot: deltas (with
+    # removeFromCRL), indirect lists, partitions by reason and a large list,
+    # each with the answer RFC 5280 6.3 gives.
+    built = os.path.join(scratch, "built")
+    os.mkdir(built)
+    done = subprocess.run([os.environ["GCERT_CRL_POPULATION_BIN"],
+                           "--gtest_filter=CrlOracle.WriteThePopulations"],
+                          env=dict(os.environ, GCERT_CRL_ORACLE_DIR=built),
+                          capture_output=True, text=True)
+    if done.returncode != 0 or not os.path.isfile(os.path.join(built, "cases.txt")):
+        sys.stderr.write("the populations were not written:\n%s%s\n" % (done.stdout, done.stderr))
+        raise SystemExit(1)
+
+    def built_pem(name):
+        out = os.path.join(built, name + ".pem")
+        if not os.path.exists(out):
+            if name not in ("root.der", "ca.der", "leaf.der", "ica.der", "indirect-leaf.der"):
+                must(ossl(["crl", "-inform", "DER", "-in", os.path.join(built, name), "-out",
+                           out], scratch), "crl pem " + name)
+            else:
+                der_to_pem(os.path.join(built, name), out)
+        return out
+
+    def split(field):
+        return [f for f in field.split(",") if f]
+
+    with open(os.path.join(built, "cases.txt"), "r", encoding="utf-8") as handle:
+        cases = [line.rstrip("\n").split("\t") for line in handle if line.strip()]
+    if len(cases) < 10:
+        sys.stderr.write("only %d built populations\n" % len(cases))
+        raise SystemExit(1)
+    built_when = 1700000000
+    for label, path_f, lists_f, pool_f, want in cases:
+        path_f, lists_f, pool_f = split(path_f), split(lists_f), split(pool_f)
+        ours, ours_text = verdict_ours(
+            built_when, os.path.join(built, "root.der"), [os.path.join(built, f) for f in path_f],
+            [os.path.join(built, f) for f in lists_f], [os.path.join(built, f) for f in pool_f])
+        got = ours_text if ours == "revoked" else ours
+        if got != want:
+            sys.stderr.write("crl built %s: this library %s, RFC 5280 6.3 says %s\n"
+                             % (label, ours_text, want))
+            raise SystemExit(1)
+        theirs, theirs_text = verdict_theirs(
+            built_when, built_pem("root.der"), [built_pem(f) for f in path_f[:-1] + pool_f],
+            [built_pem(f) for f in lists_f], built_pem(path_f[-1]))
+        if ours == theirs:
+            declared.agree()
+        elif label == "delta, no freshestCRL" and theirs == "good":
+            declared.differ("delta-without-freshest", label)
+        else:
+            sys.stderr.write("crl built %s: this library %s, OpenSSL %s\n%s\n"
+                             % (label, ours_text, theirs, theirs_text))
+            raise SystemExit(1)
+
+    # `revoke path` itself: a list that does not parse is left out and
+    # named; one it cannot read, one past GCERT_Limits::max_crl_bytes and
+    # too many pool certificates are refused.
+    path_args = [binary, "path", str(built_when), os.path.join(built, "root.der"),
+                 os.path.join(built, "ca.der"), os.path.join(built, "leaf.der"),
+                 "--crl", os.path.join(built, "root-list.der"),
+                 "--crl", os.path.join(built, "base-hold.der")]
+    junk = os.path.join(scratch, "junk.der")
+    with open(junk, "wb") as handle:
+        handle.write(b"\x30\x03\x02\x01")
+    done = subprocess.run(path_args + ["--crl", junk], capture_output=True, text=True)
+    if done.returncode != 1 or done.stdout.strip() != "revoked 6" or "skipping" not in done.stderr:
+        sys.stderr.write("revoke path with a list that does not parse: %d %r %r\n"
+                         % (done.returncode, done.stdout, done.stderr))
+        raise SystemExit(1)
+    huge = os.path.join(scratch, "huge.der")
+    with open(huge, "wb") as handle:
+        handle.truncate(64 * 1024 * 1024 + 1)
+    for label, extra in (("a directory", ["--crl", scratch]), ("a list too large", ["--crl", huge]),
+                         ("too many pool certificates",
+                          ["--pool", os.path.join(built, "ica.der")] * 33)):
+        done = subprocess.run(path_args + extra, capture_output=True, text=True)
+        if done.returncode != 3:
+            sys.stderr.write("revoke path with %s: exit %d %r %r\n"
+                             % (label, done.returncode, done.stdout, done.stderr))
+            raise SystemExit(1)
+
 
 def diff_revocation():
     saw("revocation")
@@ -2093,6 +2174,12 @@ def diff_revocation():
             # positive) before any list is read; OpenSSL reads it, and finds
             # it on the list.
             "negative-serial": "a negative serial: refused, or found revoked",
+            # A delta the caller offered, with no freshestCRL on the
+            # certificate or the complete list. RFC 5280 6.3.3 (a)(1)(ii)
+            # makes freshestCRL the reason to fetch a delta, and this library
+            # reads one it is handed (GCERT_RevocationPolicy::use_deltas);
+            # OpenSSL reads a delta only when freshestCRL points at deltas.
+            "delta-without-freshest": "a delta offered without freshestCRL: read, or ignored",
         })
 
         def crl_theirs(leaf, crl_pem):

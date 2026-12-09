@@ -20,6 +20,7 @@
 
 #include "test_helpers.h"
 #include "ocsp_build.h"
+#include "crl_build.h"
 
 #include <cstdint>
 #include <cstring>
@@ -772,6 +773,41 @@ TEST(Ocsp6960, TheResponderOwnRevocation) {
   EXPECT_EQ(out.signer, GCERT_OCSP_SIGNER_DELEGATED);
   /* nocheck needs none of it. */
   EXPECT_EQ(check(w, w.by_responder(w.nocheck)).status, GCERT_REVOCATION_GOOD);
+}
+
+TEST(Ocsp6960, TheResponderOnADelta) {
+  /* The complete list says nothing about the responder; a delta to it
+   * revokes it. One check over every list sees both. */
+  World w;
+  Bytes ca_name(w.ca.x.subject, w.ca.x.subject + w.ca.x.subject_len);
+  crlb::Crl base;
+  base.issuer = ca_name;
+  base.signer = w.k.ca;
+  base.extensions = {crlb::number_ext(5)};
+  crlb::Crl delta = base;
+  delta.extensions = {crlb::number_ext(6), crlb::delta_ext(5)};
+  crlb::Entry e;
+  e.serial.assign(w.checked.x.serial, w.checked.x.serial + w.checked.x.serial_len);
+  e.reason = 1;
+  delta.entries = {e};
+  Bytes base_der = crlb::build(base);
+  Bytes delta_der = crlb::build(delta);
+  GCERT_Crl base_crl, delta_crl;
+  ASSERT_EQ(gcert_crl_parse(base_der.data(), base_der.size(), nullptr, &base_crl), GCERT_OK);
+  ASSERT_EQ(gcert_crl_parse(delta_der.data(), delta_der.size(), nullptr, &delta_crl), GCERT_OK);
+  ocspb::Response r = w.by_responder(w.checked);
+  GCERT_OcspOptions opt = options();
+  const GCERT_Crl * one[1] = {&base_crl};
+  opt.responder_crls = one;
+  opt.responder_crl_count = 1;
+  EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD) << "the complete list alone";
+  const GCERT_Crl * both[2] = {&base_crl, &delta_crl};
+  const GCERT_Crl * reversed[2] = {&delta_crl, &base_crl};
+  for (const GCERT_Crl ** lists : {both, reversed}) {
+    opt.responder_crls = lists;
+    opt.responder_crl_count = 2;
+    EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_RESPONDER);
+  }
 }
 
 TEST(Ocsp6960, LocalResponders) {

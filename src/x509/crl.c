@@ -126,11 +126,12 @@ static GCERT_Result extension(const GCERT_Der * ext, GCERT_Der * oid, int * crit
   }
   *critical = 0;
   if (gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 1)) {
-    /* DER leaves the FALSE default out, so a present BOOLEAN is TRUE. */
-    if (field.value_len != 1 || field.value[0] != 0xff) {
+    /* DER leaves the FALSE default out, but an explicit FALSE is accepted
+     * as not critical, as the certificate parser accepts it. */
+    if (field.value_len != 1 || (field.value[0] != 0 && field.value[0] != 0xff)) {
       return GCERT_ERR_CORRUPT;
     }
-    *critical = 1;
+    *critical = field.value[0] == 0xff;
     if (gcert_der_next(&p, &left, &field) != GCERT_OK) {
       return GCERT_ERR_CORRUPT;
     }
@@ -211,6 +212,15 @@ static GCERT_Result aki(const GCERT_Der * value, GCERT_Crl * out) {
         out->aki = field.value;
         out->aki_len = field.value_len;
       }
+    } else if (field.number == 1) {
+      /* authorityCertIssuer: GeneralNames, IMPLICIT, so constructed. */
+      if (field.constructed != 1 ||
+          gcert_ext_general_names_ok(field.value, field.value_len) != GCERT_OK) {
+        return GCERT_ERR_CORRUPT;
+      }
+    } else if (field.constructed != 0 || field.value_len == 0) {
+      /* authorityCertSerialNumber: an INTEGER, IMPLICIT, so primitive. */
+      return GCERT_ERR_CORRUPT;
     }
   }
   return GCERT_OK;
@@ -368,6 +378,7 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, const GCERT_Limits * 
   uint32_t inner_key;
   uint32_t inner_hash;
   uint32_t max_bytes = GCERT_CRL_BYTES_DEFAULT;
+  int v2 = 0;
 
   if (out == NULL || (der == NULL && len != 0)) {
     return GCERT_ERR_INVALID;
@@ -416,6 +427,7 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, const GCERT_Limits * 
         gcert_der_next(&p, &left, &field) != GCERT_OK) {
       return GCERT_ERR_CORRUPT;
     }
+    v2 = 1;
   }
   result = x509_sig_alg(&field, &inner_key, &inner_hash);
   if (result != GCERT_OK) {
@@ -459,7 +471,8 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, const GCERT_Limits * 
       }
     }
     if (field.total_len != 0) {
-      if (field.tag_class != GCERT_DER_CONTEXT || field.number != 0 || left != 0) {
+      /* RFC 5280 5.1.2.1: extensions only in a v2 list. */
+      if (field.tag_class != GCERT_DER_CONTEXT || field.number != 0 || left != 0 || !v2) {
         return GCERT_ERR_CORRUPT;
       }
       result = crl_extensions(&field, out);
@@ -556,7 +569,7 @@ static GCERT_Result entry_extensions(const GCERT_Der * seq, GCERT_CrlEntry * out
     /* Counted before any two are compared: the repeat check is quadratic,
      * and it runs for every entry of a list that may hold millions. */
     if (++count > GCERT_CRL_ENTRY_EXTENSIONS_MAX) {
-      return GCERT_ERR_CORRUPT;
+      return GCERT_ERR_LIMIT;  /* as too many CRL extensions is */
     }
   }
   p = seq->value;
@@ -603,6 +616,21 @@ static GCERT_Result entry_extensions(const GCERT_Der * seq, GCERT_CrlEntry * out
   return GCERT_OK;
 }
 
+/* Does the TBSCertList open with a version, which only v2 carries? */
+static int is_v2(const GCERT_Crl * crl) {
+  GCERT_Der tbs;
+  GCERT_Der first;
+  const unsigned char * p;
+  size_t left;
+  if (gcert_der_tlv(crl->tbs, crl->tbs_len, &tbs) != GCERT_OK) {
+    return 0;
+  }
+  p = tbs.value;
+  left = tbs.value_len;
+  return gcert_der_next(&p, &left, &first) == GCERT_OK &&
+      gcert_der_is(&first, GCERT_DER_UNIVERSAL, 0, 2);
+}
+
 GCERT_Result gcert_crl_entry_next(const GCERT_Crl * crl, size_t * cursor,
     const unsigned char ** carry, size_t * carry_len, GCERT_CrlEntry * out) {
   const unsigned char * p;
@@ -637,7 +665,8 @@ GCERT_Result gcert_crl_entry_next(const GCERT_Crl * crl, size_t * cursor,
     return GCERT_ERR_CORRUPT;
   }
   if (eleft != 0) {
-    if (gcert_der_next(&ep, &eleft, &field) != GCERT_OK || eleft != 0) {
+    /* RFC 5280 5.1.2.1: entry extensions only in a v2 list. */
+    if (gcert_der_next(&ep, &eleft, &field) != GCERT_OK || eleft != 0 || !is_v2(crl)) {
       return GCERT_ERR_CORRUPT;
     }
     result = entry_extensions(&field, &got, carry, carry_len);
@@ -897,12 +926,10 @@ GCERT_Result gcert_crl_index_build(const GCERT_Crl * crl, const GCERT_Limits * l
       g->first = i;
     }
     g->count++;
-    /* Two entries for one issuer and serial: the list answers twice. */
-    if (i != 0 && entry_order(&idx->entries[i - 1], &idx->entries[i]) == 0) {
-      result = GCERT_ERR_CORRUPT;
-      goto fail;
-    }
   }
+  /* Two entries for one issuer and serial are found by the lookup that asks
+   * about that certificate, as the walk finds them: a list is not refused
+   * here for a duplicate nobody asked about. */
   *out = idx;
   return GCERT_OK;
 
@@ -959,6 +986,14 @@ GCERT_Result gcert_crl_lookup(const GCERT_Crl * crl, const GCERT_CrlIndex * inde
         int c = serial_cmp(e->serial, e->serial_len, serial, serial_len);
         if (c == 0) {
           GCERT_CrlEntry got;
+          /* Sorted, so a second entry for this serial is a neighbor. */
+          if ((mid > grp->first && serial_cmp(index->entries[mid - 1].serial,
+                   index->entries[mid - 1].serial_len, serial, serial_len) == 0) ||
+              (mid + 1 < grp->first + grp->count &&
+               serial_cmp(index->entries[mid + 1].serial, index->entries[mid + 1].serial_len,
+                   serial, serial_len) == 0)) {
+            return GCERT_ERR_CORRUPT;
+          }
           if (out->found) {
             /* Under two encodings of one issuer: the list answers twice. */
             return GCERT_ERR_CORRUPT;
@@ -1012,7 +1047,7 @@ GCERT_Result gcert_crl_contains(const GCERT_Crl * crl, const void * serial,
   GCERT_CrlLookup found;
   GCERT_Result result;
 
-  if (crl == NULL || crl->issuer == NULL || (serial == NULL && serial_len != 0)) {
+  if (crl == NULL || crl->issuer == NULL || serial == NULL || serial_len == 0) {
     return GCERT_ERR_INVALID;
   }
   result = gcert_crl_lookup(crl, NULL, crl->issuer, crl->issuer_len,

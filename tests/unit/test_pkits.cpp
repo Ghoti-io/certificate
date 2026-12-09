@@ -551,7 +551,7 @@ const char * reason_name(GCERT_RevocationReason r) {
 }
 
 /* How @p row ends, in the table's words. */
-std::string run_crl_row(const CrlRow & row) {
+std::string run_crl_row(const CrlRow & row, bool indexed) {
   Bytes anchor = cert(kAnchor);
   std::vector<Bytes> path;
   for (const char * m : row.mids) {
@@ -582,6 +582,27 @@ std::string run_crl_row(const CrlRow & row) {
     }
     cands[i].crl = &lists[i];
     cands[i].index = nullptr;
+  }
+  /* With an index for every candidate, when asked: the answer must not
+   * change. */
+  struct Indexes {
+    std::vector<GCERT_CrlIndex *> v;
+    ~Indexes() {
+      for (GCERT_CrlIndex * ix : v) {
+        gcert_crl_index_free(ix);
+      }
+    }
+  } indexes;
+  if (indexed) {
+    for (size_t i = 0; i < lists.size(); i++) {
+      GCERT_CrlIndex * ix = nullptr;
+      GCERT_Result r = gcert_crl_index_build(&lists[i], nullptr, nullptr, &ix);
+      if (r != GCERT_OK) {
+        return std::string("index ") + row.crls[i] + " " + gcert_result_string(r);
+      }
+      indexes.v.push_back(ix);
+      cands[i].index = ix;
+    }
   }
   std::vector<Bytes> extra;
   for (const char * e : row.extra) {
@@ -634,8 +655,9 @@ std::string run_crl_row(const CrlRow & row) {
 TEST(Pkits, CrlsSectionsFourFourFourteenAndFifteen) {
   size_t counted = 0;
   for (const CrlRow & row : crl_rows()) {
-    std::string got = run_crl_row(row);
+    std::string got = run_crl_row(row, false);
     EXPECT_EQ(got, row.ends) << row.id << " " << row.leaf;
+    EXPECT_EQ(run_crl_row(row, true), got) << row.id << " " << row.leaf << ", indexed";
     EXPECT_EQ(got == "good", row.valid) << row.id << " " << row.leaf << ": " << got;
     if (std::string(row.id).rfind("4.3.", 0) != 0) {
       counted++;
