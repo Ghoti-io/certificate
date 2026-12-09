@@ -122,10 +122,20 @@ their times only: neither answers a request of this check's. The policy's
 answers a request this caller sent.
 
 **Two defaults, stated side by side.** A zeroed `GCERT_RevocationPolicy`
-is hard fail: no usable evidence refuses. That is the default for this
-library's direct callers, and it stays. `tls` carries its own mode, an enum
-whose zero value is soft fail, and maps it onto this policy. A caller of
-one should not assume the other's default.
+is hard fail here: no usable evidence refuses. That is the default for
+this library's direct callers, and it stays. A zeroed `tls` context is
+soft fail: `tls` carries its own mode, an enum whose zero value is soft
+fail, and maps it onto this policy. A caller of one should not assume the
+other's default.
+
+**Freed memory is wiped.** The store holds copies of the evidence it was
+given and a path check's result copies of certificates, and a server
+certificate can travel encrypted, so every block either frees (the store
+also on eviction, expiry and supersession) is overwritten first. Blocks
+carry their size in a header ahead of the memory handed out, since the
+allocator interface has none on free. A CRL's lookup index holds only
+positions in the list, and the check's working memory only views of the
+caller's buffers; neither is wiped.
 
 **Fetch targets.** Each certificate left without a usable answer, whether
 unchecked or with nothing but a bad staple, gets a depth-0 target. One that

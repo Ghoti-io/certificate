@@ -654,7 +654,10 @@ GCERT_API GCERT_Result gcert_revstore_new(const GCERT_Limits * limits,
 /**
  * @brief Free a store and every entry in it. NULL is ignored. No check
  * may be running on the store, and no other call on it may be running or
- * start.
+ * start. Every block the store frees, here or when an entry is evicted,
+ * expires or is superseded, is wiped before it goes back to the allocator:
+ * the store holds copies of the evidence it was given. (A CRL's lookup
+ * index holds only positions in the list's copy, and is not wiped.)
  */
 GCERT_API void gcert_revstore_free(GCERT_RevocationStore * store);
 
@@ -1044,7 +1047,13 @@ typedef struct GCERT_RevocationResult {
 GCERT_API GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in,
     int64_t now, GCERT_RevocationResult ** out);
 
-/** @brief Free a result. NULL is ignored. */
+/**
+ * @brief Free a result. NULL is ignored. Every block of it is wiped before
+ * it goes back to the allocator, since the result holds copies of the
+ * certificates its targets are about (a server certificate can travel
+ * encrypted). The check's own working memory holds no such copies and is
+ * freed as it is.
+ */
 GCERT_API void gcert_revocation_result_free(GCERT_RevocationResult * result);
 
 #ifdef __cplusplus

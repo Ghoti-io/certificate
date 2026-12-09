@@ -251,7 +251,7 @@ freshestCRL and authorityInfoAccess walks of a list (2026-12-08), and 87
 since the path check and the evidence store. With the CRL check, `make test`
 was 352 tests in 24 binaries under GCC 16.2.0 and `make check-oracle` agreed
 with OpenSSL 3.5.7 except where declared; with the path check it is
-396 tests in 26 binaries, `make test-tsan` is clean, and the signing
+397 tests in 26 binaries, `make test-tsan` is clean, and the signing
 harness `fuzz_revocation_signed` ran 60 seconds in each of its two modes
 without a trap. The other sanitizer, fuzz and coverage figures above were
 not measured again.

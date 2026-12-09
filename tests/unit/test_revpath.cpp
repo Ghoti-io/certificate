@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -1480,6 +1481,109 @@ TEST(RevPath, EveryAllocationMayFail) {
     gcert_revstore_free(store);
   }
   EXPECT_TRUE(finished);
+}
+
+namespace {
+
+/* An allocator that, once armed, checks every block it frees is all zero. */
+struct WipeCheck {
+  std::map<void *, size_t> sizes;
+  bool armed = false;
+  size_t frees = 0, dirty = 0, largest = 0;
+};
+
+GCERT_Allocator wipe_checking(WipeCheck * w) {
+  auto m = [](void * ctx, size_t n) -> void * {
+    void * p = std::malloc(n == 0 ? 1 : n);
+    if (p) static_cast<WipeCheck *>(ctx)->sizes[p] = n == 0 ? 1 : n;
+    return p;
+  };
+  auto ca = [](void * ctx, size_t a, size_t b) -> void * {
+    void * p = std::calloc(a == 0 ? 1 : a, b == 0 ? 1 : b);
+    if (p) static_cast<WipeCheck *>(ctx)->sizes[p] = (a == 0 ? 1 : a) * (b == 0 ? 1 : b);
+    return p;
+  };
+  auto r = [](void * ctx, void * old, size_t n) -> void * {
+    auto * w = static_cast<WipeCheck *>(ctx);
+    void * p = std::realloc(old, n == 0 ? 1 : n);
+    if (p) {
+      w->sizes.erase(old);
+      w->sizes[p] = n == 0 ? 1 : n;
+    }
+    return p;
+  };
+  auto fr = [](void * ctx, void * p) {
+    auto * w = static_cast<WipeCheck *>(ctx);
+    if (p == nullptr) return;
+    size_t n = w->sizes[p];
+    w->sizes.erase(p);
+    if (w->armed) {
+      const unsigned char * b = static_cast<const unsigned char *>(p);
+      w->frees++;
+      w->largest = std::max(w->largest, n);
+      for (size_t i = 0; i < n; i++) {
+        if (b[i] != 0) {
+          w->dirty++;
+          break;
+        }
+      }
+    }
+    std::free(p);
+  };
+  GCERT_Allocator a = {w, m, ca, r, fr};
+  return a;
+}
+
+}  // namespace
+
+TEST(RevPath, FreedResultsAndStoresAreWiped) {
+  /* The result holds copies of certificates and the store copies of
+   * evidence; every block either frees is zero by then. */
+  World w;
+  std::vector<GCERT_X509> xs = {x509(w.leaf), x509(w.ca), x509(w.root)};
+  Bytes sd = good_staple(w);
+  GCERT_RevocationAnswer fe;
+  std::memset(&fe, 0, sizeof fe);
+  fe.position = 0;
+  fe.kind = GCERT_EVIDENCE_OCSP;
+  fe.der = sd.data();
+  fe.len = sd.size();
+  WipeCheck sw;
+  sw.armed = true;
+  GCERT_Allocator sa = wipe_checking(&sw);
+  GCERT_RevocationStore * store = nullptr;
+  ASSERT_EQ(gcert_revstore_new(nullptr, &sa, &store), GCERT_OK);
+  WipeCheck rw;
+  GCERT_Allocator ra = wipe_checking(&rw);
+  GCERT_RevocationCheck in;
+  std::memset(&in, 0, sizeof in);
+  in.path = xs.data();
+  in.path_len = 3;
+  in.fetched = &fe;
+  in.fetched_count = 1;
+  in.store = store;
+  in.alloc = &ra;
+  GCERT_RevocationResult * out = nullptr;
+  ASSERT_EQ(gcert_revocation_check_path(&in, kNow, &out), GCERT_OK);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(out->outcomes[0].status, GCERT_OUTCOME_GOOD);
+  /* ca's status is unknown, so a target carries a copy of its certificate. */
+  ASSERT_GT(out->target_count, 0u);
+  ASSERT_NE(out->targets[0].cert, nullptr);
+  GCERT_RevocationStoreStats st;
+  ASSERT_EQ(gcert_revstore_stats(store, &st), GCERT_OK);
+  EXPECT_EQ(st.entries, 1u);  /* the fetched answer, copied in */
+  rw.armed = true;  /* the check's working memory is gone; the result is left */
+  gcert_revocation_result_free(out);
+  EXPECT_GT(rw.frees, 0u);
+  EXPECT_GE(rw.largest, w.ca.size());
+  EXPECT_EQ(rw.dirty, 0u);
+  EXPECT_TRUE(rw.sizes.empty());
+  gcert_revstore_free(store);
+  EXPECT_GT(sw.frees, 0u);
+  EXPECT_GE(sw.largest, sd.size());
+  EXPECT_EQ(sw.dirty, 0u);
+  EXPECT_TRUE(sw.sizes.empty());
 }
 
 int main(int argc, char ** argv) {

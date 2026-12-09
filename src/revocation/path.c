@@ -38,6 +38,7 @@
 #include <ghoti.io/certificate/revocation.h>
 #include <ghoti.io/security/sha256.h>
 
+#include "../core/allocator_int.h"
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "../x509/crl_int.h"
@@ -154,18 +155,18 @@ static void * own(ResultImpl * r, size_t size) {
   void * p;
   if (r->owned_count == r->owned_cap) {
     size_t cap = r->owned_cap == 0 ? 16 : r->owned_cap * 2;
-    void ** t = (void **)r->alloc->calloc_fn(r->alloc->ctx, cap, sizeof *t);
+    void ** t = (void **)gcert_wiped_calloc(r->alloc, cap, sizeof *t);
     if (t == NULL) {
       return NULL;
     }
     if (r->owned_count != 0) {
       memcpy(t, r->owned, r->owned_count * sizeof *t);
-      r->alloc->free_fn(r->alloc->ctx, r->owned);
+      gcert_wiped_free(r->alloc, r->owned);
     }
     r->owned = t;
     r->owned_cap = cap;
   }
-  p = r->alloc->calloc_fn(r->alloc->ctx, 1, size == 0 ? 1 : size);
+  p = gcert_wiped_calloc(r->alloc, 1, size);
   if (p != NULL) {
     r->owned[r->owned_count++] = p;
   }
@@ -191,19 +192,14 @@ void gcert_revocation_result_free(GCERT_RevocationResult * result) {
   if (r == NULL) {
     return;
   }
+  /* Every block is wiped: the result holds copies of certificates. */
   for (i = 0; i < r->owned_count; i++) {
-    r->alloc->free_fn(r->alloc->ctx, r->owned[i]);
+    gcert_wiped_free(r->alloc, r->owned[i]);
   }
-  if (r->owned != NULL) {
-    r->alloc->free_fn(r->alloc->ctx, r->owned);
-  }
-  if (r->outcomes != NULL) {
-    r->alloc->free_fn(r->alloc->ctx, r->outcomes);
-  }
-  if (r->targets != NULL) {
-    r->alloc->free_fn(r->alloc->ctx, r->targets);
-  }
-  r->alloc->free_fn(r->alloc->ctx, r);
+  gcert_wiped_free(r->alloc, r->owned);
+  gcert_wiped_free(r->alloc, r->outcomes);
+  gcert_wiped_free(r->alloc, r->targets);
+  gcert_wiped_free(r->alloc, r);
 }
 
 /* --- Signatures: remembered and counted ------------------------------------ */
@@ -1282,15 +1278,17 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
   n = in->path_len;
   checked = in->scope == GCERT_SCOPE_LEAF ? (n > 1 ? 1 : 0) : n - 1;
 
-  res = (ResultImpl *)c.alloc->calloc_fn(c.alloc->ctx, 1, sizeof *res);
+  res = (ResultImpl *)gcert_wiped_calloc(c.alloc, 1, sizeof *res);
   if (res == NULL) {
     return GCERT_ERR_OOM;
   }
   res->alloc = c.alloc;
   c.res = res;
-  res->outcomes = (GCERT_RevocationOutcome *)zalloc(&c, n, sizeof *res->outcomes);
+  res->outcomes = (GCERT_RevocationOutcome *)gcert_wiped_calloc(c.alloc, n,
+      sizeof *res->outcomes);
   res->target_cap = 2 * (n - 1);
-  res->targets = (GCERT_RevocationTarget *)zalloc(&c, res->target_cap, sizeof *res->targets);
+  res->targets = (GCERT_RevocationTarget *)gcert_wiped_calloc(c.alloc, res->target_cap,
+      sizeof *res->targets);
   c.staples = (Rec *)zalloc(&c, in->staple_count, sizeof *c.staples);
   c.fetched = (Rec *)zalloc(&c, in->fetched_count, sizeof *c.fetched);
   c.fetched_sorted = (Rec **)zalloc(&c, in->fetched_count, sizeof *c.fetched_sorted);

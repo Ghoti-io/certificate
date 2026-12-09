@@ -56,6 +56,7 @@
 #include <ghoti.io/security/sha512.h>
 #include <ghoti.io/security/hmac.h>
 
+#include "../core/allocator_int.h"
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "../x509/crl_int.h"
@@ -210,7 +211,7 @@ static int grow_digest(GCERT_RevocationStore * s) {
   if (cap < s->digest_cap) {
     return 1;
   }
-  t = (GCERT_RevEntry **)s->alloc->calloc_fn(s->alloc->ctx, cap, sizeof *t);
+  t = (GCERT_RevEntry **)gcert_wiped_calloc(s->alloc, cap, sizeof *t);
   if (t == NULL) {
     return 0;  /* keep the smaller table: only lookups get longer */
   }
@@ -221,7 +222,7 @@ static int grow_digest(GCERT_RevocationStore * s) {
       t[e->h & (cap - 1)] = e;
     }
   }
-  s->alloc->free_fn(s->alloc->ctx, s->by_digest);
+  gcert_wiped_free(s->alloc, s->by_digest);
   s->by_digest = t;
   s->digest_cap = cap;
   return 1;
@@ -235,7 +236,7 @@ static int grow_serial(GCERT_RevocationStore * s) {
   if (cap < s->serial_cap) {
     return 1;
   }
-  t = (OcspKey **)s->alloc->calloc_fn(s->alloc->ctx, cap, sizeof *t);
+  t = (OcspKey **)gcert_wiped_calloc(s->alloc, cap, sizeof *t);
   if (t == NULL) {
     return 0;
   }
@@ -246,7 +247,7 @@ static int grow_serial(GCERT_RevocationStore * s) {
       t[k->h & (cap - 1)] = k;
     }
   }
-  s->alloc->free_fn(s->alloc->ctx, s->by_serial);
+  gcert_wiped_free(s->alloc, s->by_serial);
   s->by_serial = t;
   s->serial_cap = cap;
   return 1;
@@ -260,7 +261,7 @@ static int grow_name(GCERT_RevocationStore * s) {
   if (cap < s->name_cap) {
     return 1;
   }
-  t = (Alias **)s->alloc->calloc_fn(s->alloc->ctx, cap, sizeof *t);
+  t = (Alias **)gcert_wiped_calloc(s->alloc, cap, sizeof *t);
   if (t == NULL) {
     return 0;
   }
@@ -271,7 +272,7 @@ static int grow_name(GCERT_RevocationStore * s) {
       t[a->h & (cap - 1)] = a;
     }
   }
-  s->alloc->free_fn(s->alloc->ctx, s->by_name);
+  gcert_wiped_free(s->alloc, s->by_name);
   s->by_name = t;
   s->name_cap = cap;
   return 1;
@@ -282,9 +283,9 @@ static void alias_free(GCERT_RevocationStore * s, Alias * a) {
     return;
   }
   if (a->name != NULL) {
-    s->alloc->free_fn(s->alloc->ctx, a->name);
+    gcert_wiped_free(s->alloc, a->name);
   }
-  s->alloc->free_fn(s->alloc->ctx, a);
+  gcert_wiped_free(s->alloc, a);
 }
 
 /* The group a name encoded as these bytes was filed under. Under the mutex. */
@@ -338,7 +339,7 @@ static void issuer_drop(GCERT_RevocationStore * s, Issuer * g) {
   if (g->next != NULL) {
     g->next->prev = g->prev;
   }
-  s->alloc->free_fn(s->alloc->ctx, g);
+  gcert_wiped_free(s->alloc, g);
 }
 
 /* --- Entries --------------------------------------------------------------- */
@@ -349,12 +350,12 @@ static void entry_free(GCERT_RevocationStore * s, GCERT_RevEntry * e) {
   }
   gcert_crl_index_free(e->index);
   if (e->keys != NULL) {
-    s->alloc->free_fn(s->alloc->ctx, e->keys);
+    gcert_wiped_free(s->alloc, e->keys);
   }
   if (e->der != NULL) {
-    s->alloc->free_fn(s->alloc->ctx, e->der);
+    gcert_wiped_free(s->alloc, e->der);
   }
-  s->alloc->free_fn(s->alloc->ctx, e);
+  gcert_wiped_free(s->alloc, e);
 }
 
 /* Unlink @p e from every list and table. Under the mutex. Returns 1 when it
@@ -580,7 +581,7 @@ static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64
       }
     }
     if (n != 0) {
-      e->keys = (OcspKey *)s->alloc->calloc_fn(s->alloc->ctx, n, sizeof *e->keys);
+      e->keys = (OcspKey *)gcert_wiped_calloc(s->alloc, n, sizeof *e->keys);
       if (e->keys == NULL) {
         return GCERT_ERR_OOM;
       }
@@ -658,7 +659,7 @@ GCERT_Result gcert_revstore_new(const GCERT_Limits * limits, const GCERT_Allocat
   if (alloc == NULL) {
     alloc = gcert_allocator_default();
   }
-  s = (GCERT_RevocationStore *)alloc->calloc_fn(alloc->ctx, 1, sizeof *s);
+  s = (GCERT_RevocationStore *)gcert_wiped_calloc(alloc, 1, sizeof *s);
   if (s == NULL) {
     return GCERT_ERR_OOM;
   }
@@ -667,23 +668,23 @@ GCERT_Result gcert_revstore_new(const GCERT_Limits * limits, const GCERT_Allocat
   s->digest_cap = TABLE_MIN;
   s->serial_cap = TABLE_MIN;
   s->name_cap = TABLE_MIN;
-  s->by_digest = (GCERT_RevEntry **)alloc->calloc_fn(alloc->ctx, s->digest_cap,
+  s->by_digest = (GCERT_RevEntry **)gcert_wiped_calloc(alloc, s->digest_cap,
       sizeof *s->by_digest);
-  s->by_serial = (OcspKey **)alloc->calloc_fn(alloc->ctx, s->serial_cap, sizeof *s->by_serial);
-  s->by_name = (Alias **)alloc->calloc_fn(alloc->ctx, s->name_cap, sizeof *s->by_name);
+  s->by_serial = (OcspKey **)gcert_wiped_calloc(alloc, s->serial_cap, sizeof *s->by_serial);
+  s->by_name = (Alias **)gcert_wiped_calloc(alloc, s->name_cap, sizeof *s->by_name);
   if (s->by_digest == NULL || s->by_serial == NULL || s->by_name == NULL ||
       GCU_MUTEX_CREATE(s->lock) != 0) {
     int oom = s->by_digest == NULL || s->by_serial == NULL || s->by_name == NULL;
     if (s->by_digest != NULL) {
-      alloc->free_fn(alloc->ctx, s->by_digest);
+      gcert_wiped_free(alloc, s->by_digest);
     }
     if (s->by_serial != NULL) {
-      alloc->free_fn(alloc->ctx, s->by_serial);
+      gcert_wiped_free(alloc, s->by_serial);
     }
     if (s->by_name != NULL) {
-      alloc->free_fn(alloc->ctx, s->by_name);
+      gcert_wiped_free(alloc, s->by_name);
     }
-    alloc->free_fn(alloc->ctx, s);
+    gcert_wiped_free(alloc, s);
     return oom ? GCERT_ERR_OOM : GCERT_ERR_INTERNAL;
   }
   *out = s;
@@ -700,10 +701,10 @@ void gcert_revstore_free(GCERT_RevocationStore * s) {
     entry_free(s, e);
   }
   GCU_MUTEX_DESTROY(s->lock);
-  s->alloc->free_fn(s->alloc->ctx, s->by_digest);
-  s->alloc->free_fn(s->alloc->ctx, s->by_serial);
-  s->alloc->free_fn(s->alloc->ctx, s->by_name);
-  s->alloc->free_fn(s->alloc->ctx, s);
+  gcert_wiped_free(s->alloc, s->by_digest);
+  gcert_wiped_free(s->alloc, s->by_serial);
+  gcert_wiped_free(s->alloc, s->by_name);
+  gcert_wiped_free(s->alloc, s);
 }
 
 GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const void * der,
@@ -730,13 +731,13 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
   if (kind == GCERT_EVIDENCE_CRL ? len > s->lim.max_crl_bytes : len > GCERT_X509_DER_MAX) {
     return GCERT_ERR_LIMIT;
   }
-  e = (GCERT_RevEntry *)s->alloc->calloc_fn(s->alloc->ctx, 1, sizeof *e);
+  e = (GCERT_RevEntry *)gcert_wiped_calloc(s->alloc, 1, sizeof *e);
   if (e == NULL) {
     return GCERT_ERR_OOM;
   }
   e->kind = kind;
   e->origin = origin;
-  e->der = (unsigned char *)s->alloc->malloc_fn(s->alloc->ctx, len);
+  e->der = (unsigned char *)gcert_wiped_calloc(s->alloc, 1, len);
   if (e->der == NULL) {
     entry_free(s, e);
     return GCERT_ERR_OOM;
@@ -749,11 +750,11 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
     return r;
   }
   if (kind == GCERT_EVIDENCE_CRL) {
-    spare_alias = (Alias *)s->alloc->calloc_fn(s->alloc->ctx, 1, sizeof *spare_alias);
-    spare_issuer = (Issuer *)s->alloc->calloc_fn(s->alloc->ctx, 1, sizeof *spare_issuer);
+    spare_alias = (Alias *)gcert_wiped_calloc(s->alloc, 1, sizeof *spare_alias);
+    spare_issuer = (Issuer *)gcert_wiped_calloc(s->alloc, 1, sizeof *spare_issuer);
     if (spare_alias != NULL) {
-      spare_alias->name = (unsigned char *)s->alloc->malloc_fn(s->alloc->ctx,
-          e->crl.issuer_len == 0 ? 1 : e->crl.issuer_len);
+      spare_alias->name = (unsigned char *)gcert_wiped_calloc(s->alloc, 1,
+          e->crl.issuer_len);
     }
     if (spare_alias == NULL || spare_issuer == NULL || spare_alias->name == NULL) {
       r = GCERT_ERR_OOM;
@@ -842,7 +843,7 @@ out:
   entry_free(s, e);
   alias_free(s, spare_alias);
   if (spare_issuer != NULL) {
-    s->alloc->free_fn(s->alloc->ctx, spare_issuer);
+    gcert_wiped_free(s->alloc, spare_issuer);
   }
   while (dead != NULL) {
     GCERT_RevEntry * next = dead->dnext;
@@ -969,13 +970,13 @@ static int collect(GCERT_RevocationStore * s, GCERT_RevEntry *** arr, size_t * n
   }
   if (*n == *cap) {
     size_t c = *cap == 0 ? 8 : *cap * 2;
-    GCERT_RevEntry ** t = (GCERT_RevEntry **)s->alloc->calloc_fn(s->alloc->ctx, c, sizeof *t);
+    GCERT_RevEntry ** t = (GCERT_RevEntry **)gcert_wiped_calloc(s->alloc, c, sizeof *t);
     if (t == NULL) {
       return 0;
     }
     if (*n != 0) {
       memcpy(t, *arr, *n * sizeof *t);
-      s->alloc->free_fn(s->alloc->ctx, *arr);
+      gcert_wiped_free(s->alloc, *arr);
     }
     *arr = t;
     *cap = c;
@@ -1024,7 +1025,7 @@ GCERT_Result gcert_revstore_find_crls(GCERT_RevocationStore * s,
         drop_locked(arr, got, &dead);
         GCU_MUTEX_UNLOCK(s->lock);
         if (arr != NULL) {
-          s->alloc->free_fn(s->alloc->ctx, arr);
+          gcert_wiped_free(s->alloc, arr);
         }
         /* nothing in @p dead: every entry collected is still in the store */
         return GCERT_ERR_OOM;
@@ -1073,7 +1074,7 @@ GCERT_Result gcert_revstore_find_ocsp(GCERT_RevocationStore * s, const GCERT_Rev
       drop_locked(arr, got, &dead);
       GCU_MUTEX_UNLOCK(s->lock);
       if (arr != NULL) {
-        s->alloc->free_fn(s->alloc->ctx, arr);
+        gcert_wiped_free(s->alloc, arr);
       }
       return GCERT_ERR_OOM;
     }
@@ -1090,7 +1091,7 @@ void gcert_revstore_release(GCERT_RevocationStore * s, GCERT_RevEntry ** entries
     return;
   }
   gcert_revstore_unref(s, entries, count);
-  s->alloc->free_fn(s->alloc->ctx, entries);
+  gcert_wiped_free(s->alloc, entries);
 }
 
 void gcert_revstore_unref(GCERT_RevocationStore * s, GCERT_RevEntry ** entries,

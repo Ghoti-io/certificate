@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <set>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -533,9 +533,18 @@ namespace {
 
 /* An allocator that knows which blocks are live. */
 struct Live {
-  std::set<void *> blocks;
+  std::map<const void *, size_t> blocks;  /* each live block and its size */
   size_t calls = 0;
   size_t fail_at = 0;
+  /* How many live blocks hold @p p (the library may hand out a pointer
+   * inside a block it allocated). */
+  size_t holds(const void * p) const {
+    auto it = blocks.upper_bound(p);
+    if (it == blocks.begin()) return 0;
+    --it;
+    const unsigned char * b = static_cast<const unsigned char *>(it->first);
+    return static_cast<const unsigned char *>(p) < b + it->second ? 1 : 0;
+  }
 };
 
 GCERT_Allocator live_alloc(Live * l) {
@@ -543,14 +552,14 @@ GCERT_Allocator live_alloc(Live * l) {
     auto * c = static_cast<Live *>(ctx);
     if (++c->calls == c->fail_at) return nullptr;
     void * p = std::malloc(n == 0 ? 1 : n);
-    if (p) c->blocks.insert(p);
+    if (p) c->blocks[p] = n == 0 ? 1 : n;
     return p;
   };
   auto ca = [](void * ctx, size_t a, size_t b) -> void * {
     auto * c = static_cast<Live *>(ctx);
     if (++c->calls == c->fail_at) return nullptr;
     void * p = std::calloc(a == 0 ? 1 : a, b == 0 ? 1 : b);
-    if (p) c->blocks.insert(p);
+    if (p) c->blocks[p] = (a == 0 ? 1 : a) * (b == 0 ? 1 : b);
     return p;
   };
   auto r = [](void * ctx, void * old, size_t n) -> void * {
@@ -559,7 +568,7 @@ GCERT_Allocator live_alloc(Live * l) {
     void * p = std::realloc(old, n == 0 ? 1 : n);
     if (p) {
       c->blocks.erase(old);
-      c->blocks.insert(p);
+      c->blocks[p] = n == 0 ? 1 : n;
     }
     return p;
   };
@@ -605,12 +614,12 @@ TEST(RevStore, AReferenceOutlivesEviction) {
     EXPECT_EQ(st.stats().evicted, 1u);
     EXPECT_EQ(st.crls("ca").size(), 0u);
     /* Still readable: the block is live and the bytes are the list's. */
-    EXPECT_EQ(live.blocks.count(const_cast<unsigned char *>(der)), 1u);
+    EXPECT_EQ(live.holds(der), 1u);
     EXPECT_EQ(Bytes(der, der + len), first);
     EXPECT_EQ(gcert_reventry_crl(held[0])->issuer_len, name.size());
     gcert_revstore_release(st.s, held, n);
     /* Freed with its last reference. */
-    EXPECT_EQ(live.blocks.count(const_cast<unsigned char *>(der)), 0u);
+    EXPECT_EQ(live.holds(der), 0u);
     /* An entry expired while held, the same. */
     ASSERT_EQ(gcert_revstore_find_crls(st.s, nullptr, nullptr, 0, kNow, &held, &n), GCERT_OK);
     EXPECT_EQ(n, 0u);
@@ -621,9 +630,9 @@ TEST(RevStore, AReferenceOutlivesEviction) {
     ASSERT_EQ(n, 1u);
     der = gcert_reventry_der(held[0], &len);
     EXPECT_EQ(gcert_revstore_expire(st.s, kNow + 2 * kDay), 1u);
-    EXPECT_EQ(live.blocks.count(const_cast<unsigned char *>(der)), 1u);
+    EXPECT_EQ(live.holds(der), 1u);
     gcert_revstore_release(st.s, held, n);
-    EXPECT_EQ(live.blocks.count(const_cast<unsigned char *>(der)), 0u);
+    EXPECT_EQ(live.holds(der), 0u);
   }
   EXPECT_TRUE(live.blocks.empty());
 }
