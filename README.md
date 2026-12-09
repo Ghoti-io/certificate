@@ -34,7 +34,7 @@ next to the function.
 | Names | RFC 9525: a DNS name, an IP address, a URI, a mailbox. A wildcard is the whole leftmost label and matches one, and needs two labels after the star. The common name is not read unless asked. |
 | CRL | Parse a list of any size up to a bound (64 MiB by default) as a view, with every CRL and entry extension RFC 5280 defines; index it for lookup (log n within each certificateIssuer group, the groups compared one by one: one group unless the list is indirect); and check a certificate against the lists the caller has, as RFC 5280 6.3 says: distribution-point scope, reasons, indirect lists, delta CRLs, holds and removeFromCRL, a CRL issuer found in a pool with its own path to the same anchor and its own revocation checked, and the reason code, revocation and invalidity dates reported. |
 | OCSP | A basic response, with `producedAt`, `thisUpdate` and `nextUpdate`, its ResponderID, the certificates it carries, its nonce and a revocation reason. Checked for a certificate as RFC 6960 says: the signer chosen by the ResponderID among the caller's local responders, the issuer and a delegated responder (signed by the issuer, OCSP signing, digitalSignature when it has keyUsage, in force), and a delegated responder's own revocation read from id-pkix-ocsp-nocheck or the CRLs the caller supplies, read together; every entry for the certificate read under any of the four CertID hashes, and entries that disagree refused; fresh, and a status that is not unknown; a nonce in the response matched against the caller's request, and its absence refused only when the policy requires a nonce. A request built with the CertID hash and nonce the caller chooses, and the URL for an HTTP GET. |
-| Revocation decision | Several pieces of evidence, or none, reduced to go on or refuse. Hard fail by default; soft fail is the caller's choice. |
+| Revocation of a path | Every certificate of a validated path but the anchor, against every local source at once: the staples, a store of CRLs and OCSP responses, and the answers the caller fetched. A revocation from any source wins over every good answer, and an unsatisfactory staple is reported even when another source decides. The result is one verdict (checked, unchecked under soft or hard fail, revoked, or a bad staple), an outcome for each certificate, and what to fetch for each it could not decide: an OCSP request with a nonce only when asked for, then the OCSP, CRL and delta URLs, `http:` marked fetchable, and the distribution points of a delegated responder or CRL issuer whose own status is unchecked. A budget of signature verifications bounds a hostile path. The store is thread-safe, keeps loaded evidence and evicts fetched evidence least recently used, supersedes a CRL by cRLNumber, never returns an expired entry, and verifies each entry once per issuer key. Hard fail by default; soft fail is the caller's choice. |
 | Keys | A private key from PKCS#8, or PEM (PKCS#8, encrypted, PKCS#1, SEC1), that signs with a named scheme and is wiped when freed; and the check of a signature against a certificate's key. Schemes are read as TLS 1.3 reads them, or, through the `_tls12` functions, as TLS 1.2 does, where an ECDSA scheme names only its hash and the key may be on either curve. |
 | Identity | Every subjectAltName entry, and the attributes of a subject or issuer name. Reports; the policy is the caller's. |
 
@@ -47,7 +47,7 @@ pointers in a parsed result address the caller's buffer.
 - `gcert_x509_path` is where a trust policy lives: MD5 and SHA-1 links, RSA keys below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own validity period are `GCERT_ERR_UNSUPPORTED` or `GCERT_ERR_MISMATCH` there, while `gcert_x509_signed_by` still verifies a weak signature so an old certificate can be identified before it is refused. Pass a `GCERT_X509_EKU_*` purpose, or check it yourself with `gcert_x509_purpose`: without one, a certificate issued for e-mail is a valid TLS certificate as far as the path is concerned.
 - `gcert_x509_path` and `gcert_chain_build` process certificate policies with RFC 5280's default inputs, so a certificate's own requireExplicitPolicy can refuse a path. To ask which policies a path is valid for, or to require some, call `gcert_x509_path_policy` or `gcert_chain_build_policy`. A path whose policy tree passes `GCERT_Limits::max_policy_nodes` is `GCERT_ERR_LIMIT`.
 - `gcert_x509_path` takes exactly one anchor and an ordered path, **anchor's side first**. A verifier has a store and a peer's chain in any order: that is `gcert_chain_build`, and its answer is `gcert_x509_path`'s.
-- A path says the chain is good. It does not say the certificate is for the host you meant: `gcert_x509_verify_host` does, and a client needs both. It does not say the certificate is not revoked: `gcert_crl_check` and `gcert_ocsp_check` look at evidence the caller fetched, and `gcert_revocation_verdict` is where "no usable evidence" becomes a decision, **refuse** unless the policy says otherwise.
+- A path says the chain is good. It does not say the certificate is for the host you meant: `gcert_x509_verify_host` does, and a client needs both. It does not say the certificate is not revoked: `gcert_revocation_check_path` does, from the evidence the caller has and the store, and says what to fetch when that is not enough. "No usable evidence" **refuses** unless the policy says otherwise.
 - Names compare ASCII, and a name that is not ASCII is `GCERT_ERR_INVALID`. Turning an internationalised name into its A-label is the caller's. `*.co.uk` is a wildcard that matches `a.co.uk`: there is no public-suffix list here.
 - Loading the operating system's roots only enumerates them. A bundle is read leniently (the entries this library cannot parse are counted and skipped), and what the platform keeps beside its list is not carried over.
 - A zero in a `GCERT_Limits` field added since the first release means the default, so a struct filled field by field by older code stays valid.
@@ -101,12 +101,18 @@ gcert_x509_parse(leaf, leaf_len, &cert);
 if (gcert_x509_verify_host(&cert, "www.example.com", 15, NULL) != GCERT_OK) {
   /* the certificate is good and is for someone else */
 }
-/* Evidence the caller fetched, if any, and the decision: */
-GCERT_Revocation evidence[2];
-gcert_ocsp_check(&ocsp, &issuer, &cert, now, NULL, &evidence[0]);
-if (gcert_revocation_verdict(evidence, 1, NULL) != GCERT_OK) {
-  /* revoked, or no usable answer and the policy is hard fail (the default) */
+/* The path's revocation status, from a store and what was stapled: */
+GCERT_RevocationCheck in = {0};
+GCERT_RevocationResult * rev = NULL;
+in.path = path;            /* chain's certificates, parsed: leaf first, anchor last */
+in.path_len = path_len;
+in.store = revstore;       /* from gcert_revstore_new, shared across checks */
+gcert_revocation_check_path(&in, now, &rev);
+if (rev->verdict != GCERT_PATH_CHECKED) {
+  /* revoked, a bad staple, or no usable answer and the policy is hard fail
+   * (the default); rev->targets says what to fetch and ask again with */
 }
+gcert_revocation_result_free(rev);
 ```
 
 ## Compile and link
@@ -176,7 +182,7 @@ umbrella.
 - **`x509.h`**, **`crl.h`**, **`ocsp.h`** — a certificate and its path (name constraints, certificate policies, the comparison of names, extendedKeyUsage by purpose or by OID), a revocation list, and a response.
 - **`trust.h`**, **`chain.h`** — a set of anchors, and a path from a peer's certificates to one.
 - **`names.h`**, **`identity.h`** — whether a certificate names what you were given, and who it names.
-- **`revocation.h`** — the checks that make a CRL or an OCSP response count, and the decision.
+- **`revocation.h`** — a path's revocation status and the evidence store, and under them the checks that make a CRL or an OCSP response count.
 - **`key.h`** — a private key that signs by scheme, and the matching check for a certificate, under the TLS 1.3 or the TLS 1.2 reading of the scheme.
 - **`selftest.h`** — `gcert_selftest`.
 - **`allocator.h`** — `GCERT_Allocator`, which is cutil's `GCU_Allocator`.
@@ -237,10 +243,14 @@ name comparison, the name constraints and the policy processing; the library
 exported 65 functions then, 69 after the four walks of the revocation
 extensions, 75 after the OCSP request and the response's ResponderID,
 certificates and nonce, and exports 79 since the CRL index and the
-freshestCRL and authorityInfoAccess walks of a list (2026-12-08). With the
-CRL check, `make test` is 352 tests in 24 binaries under GCC 16.2.0 and
-`make check-oracle` agrees with OpenSSL 3.5.7 except where declared; the
-sanitizer, fuzz and coverage figures above were not measured again.
+freshestCRL and authorityInfoAccess walks of a list (2026-12-08), and 87
+since the path check and the evidence store. With the CRL check, `make test`
+was 352 tests in 24 binaries under GCC 16.2.0 and `make check-oracle` agreed
+with OpenSSL 3.5.7 except where declared; with the path check it is
+391 tests in 26 binaries, `make test-tsan` is clean, and the signing
+harness `fuzz_revocation_signed` ran 60 seconds in each of its two modes
+without a trap. The other sanitizer, fuzz and coverage figures above were
+not measured again.
 
 Across architectures, on the same day: the library and its dependencies
 compile under `-Werror` with GCC 16.2.0 for x86-64, i686, aarch64, s390x,

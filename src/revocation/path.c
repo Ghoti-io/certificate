@@ -1,0 +1,1347 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io Certificate.
+ *
+ * Ghoti.io Certificate is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io Certificate is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+ * or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * gcert_revocation_check_path: every local source for every certificate of
+ * a validated path, one outcome each, one verdict, and what to fetch. The
+ * rules are in revocation.h.
+ *
+ * Every piece of evidence is held in a Rec while the check runs, and every
+ * view handed to gcert_crl_check_hook or gcert_ocsp_check_hook is a Rec's own
+ * GCERT_Crl or GCERT_Ocsp, so that the signature hook can find the Rec from
+ * the view and remember its verification there (in the store entry, for
+ * evidence from the store) and count it against the budget.
+ */
+
+#include <ghoti.io/certificate/macros.h>
+
+#include <ghoti.io/certificate/identity.h>
+#include <ghoti.io/certificate/revocation.h>
+#include <ghoti.io/security/sha256.h>
+
+#include "../der/der_int.h"
+#include "../names/dn_int.h"
+#include "../x509/crl_int.h"
+#include "revocation_int.h"
+#include "store_int.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LOCAL_MEMO 8u
+
+typedef struct LocalMemo {
+  unsigned char key[32];
+  int ok;
+} LocalMemo;
+
+/* One piece of evidence. */
+typedef struct Rec {
+  unsigned kind;                  /* GCERT_EVIDENCE_* */
+  int parsed;                     /* 1 when the view below is good */
+  GCERT_Crl crl;
+  GCERT_Ocsp ocsp;
+  const GCERT_CrlIndex * index;   /* the store's, or own_index */
+  GCERT_CrlIndex * own_index;
+  GCERT_RevEntry * entry;         /* from the store, or NULL */
+  const unsigned char * der;
+  size_t len;
+  size_t position;                /* a staple's or a fetched answer's */
+  const unsigned char * nonce;
+  size_t nonce_len;
+  LocalMemo memo[LOCAL_MEMO];     /* when entry is NULL */
+  size_t memo_count;
+  int verified;                   /* some signature on it verified */
+} Rec;
+
+/* One answer for one certificate. */
+typedef struct Item {
+  GCERT_Revocation r;
+  GCERT_EvidenceSource source;
+  int staple;
+  int limited;                    /* its evaluation needed a verification past the budget */
+} Item;
+
+typedef struct ResultImpl {
+  GCERT_RevocationResult pub;     /* first, so the public pointer is this one */
+  const GCERT_Allocator * alloc;
+  void ** owned;
+  size_t owned_count;
+  size_t owned_cap;
+  GCERT_RevocationOutcome * outcomes;
+  GCERT_RevocationTarget * targets;
+  size_t target_cap;
+} ResultImpl;
+
+typedef struct Ctx {
+  const GCERT_RevocationCheck * in;
+  const GCERT_Allocator * alloc;
+  GCERT_RevocationPolicy policy;
+  GCERT_Limits lim;
+  int64_t now;
+  uint32_t budget;
+  uint32_t spent;
+  int limit_hit;                  /* a verification was refused: stop after this certificate */
+  int item_limited;               /* ... during the item being evaluated */
+  GCERT_RevHook hook;
+  Rec * staples;                  /* one per GCERT_RevocationCheck::staples */
+  Rec * fetched;                  /* one per GCERT_RevocationCheck::fetched */
+  Rec ** fetched_sorted;          /* the fetched, in canonical order */
+  Rec ** srecs;                   /* store entries made into Recs, kept to the end */
+  size_t srec_count;
+  size_t srec_cap;
+  GCERT_RevEntry ** held;         /* one reference to each, held to the end, so that */
+  size_t held_count;              /* no Rec outlives its entry */
+  GCERT_X509 * pool_x;            /* the caller's pool, parsed */
+  int * pool_ok;
+  const void ** pool;             /* the caller's pool and the path's non-anchor certificates */
+  size_t * pool_lens;
+  size_t pool_count;
+  ResultImpl * res;
+} Ctx;
+
+/* --- Memory ---------------------------------------------------------------- */
+
+static void * zalloc(Ctx * c, size_t n, size_t size) {
+  return c->alloc->calloc_fn(c->alloc->ctx, n == 0 ? 1 : n, size == 0 ? 1 : size);
+}
+
+static void zfree(Ctx * c, void * p) {
+  if (p != NULL) {
+    c->alloc->free_fn(c->alloc->ctx, p);
+  }
+}
+
+/* Memory the result owns. */
+static void * own(ResultImpl * r, size_t size) {
+  void * p;
+  if (r->owned_count == r->owned_cap) {
+    size_t cap = r->owned_cap == 0 ? 16 : r->owned_cap * 2;
+    void ** t = (void **)r->alloc->calloc_fn(r->alloc->ctx, cap, sizeof *t);
+    if (t == NULL) {
+      return NULL;
+    }
+    if (r->owned_count != 0) {
+      memcpy(t, r->owned, r->owned_count * sizeof *t);
+      r->alloc->free_fn(r->alloc->ctx, r->owned);
+    }
+    r->owned = t;
+    r->owned_cap = cap;
+  }
+  p = r->alloc->calloc_fn(r->alloc->ctx, 1, size == 0 ? 1 : size);
+  if (p != NULL) {
+    r->owned[r->owned_count++] = p;
+  }
+  return p;
+}
+
+static const unsigned char * own_copy(ResultImpl * r, const unsigned char * src, size_t n) {
+  unsigned char * p;
+  if (src == NULL) {
+    return NULL;
+  }
+  p = (unsigned char *)own(r, n);
+  if (p != NULL) {
+    memcpy(p, src, n);
+  }
+  return p;
+}
+
+void gcert_revocation_result_free(GCERT_RevocationResult * result) {
+  void * v = result;  /* pub is ResultImpl's first member */
+  ResultImpl * r = v;
+  size_t i;
+  if (r == NULL) {
+    return;
+  }
+  for (i = 0; i < r->owned_count; i++) {
+    r->alloc->free_fn(r->alloc->ctx, r->owned[i]);
+  }
+  if (r->owned != NULL) {
+    r->alloc->free_fn(r->alloc->ctx, r->owned);
+  }
+  if (r->outcomes != NULL) {
+    r->alloc->free_fn(r->alloc->ctx, r->outcomes);
+  }
+  if (r->targets != NULL) {
+    r->alloc->free_fn(r->alloc->ctx, r->targets);
+  }
+  r->alloc->free_fn(r->alloc->ctx, r);
+}
+
+/* --- Signatures: remembered and counted ------------------------------------ */
+
+/* The Rec whose member at @p offset is at @p p: every view the checks are
+ * handed is a Rec's own. */
+static Rec * rec_of(const void * p, size_t offset) {
+  void * v = (unsigned char *)(uintptr_t)p - offset;
+  return v;
+}
+
+/* May one more verification be spent? Refused, it is remembered for the
+ * item and the certificate. */
+static int spend(Ctx * c) {
+  if (c->limit_hit || c->spent >= c->budget) {
+    c->limit_hit = 1;
+    c->item_limited = 1;
+    return 0;
+  }
+  c->spent++;
+  return 1;
+}
+
+static int memo_key(const GCERT_X509 * signer, unsigned char key[32]) {
+  if (signer->spki == NULL) {
+    return 0;
+  }
+  return gsec_sha256(signer->spki, signer->spki_len, key) == GSEC_OK;
+}
+
+/* @p verify is the verification itself, run only when nothing is remembered
+ * and the budget allows. */
+static int rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer, int (*verify)(Rec *,
+    const GCERT_X509 *)) {
+  unsigned char key[32];
+  int have_key = memo_key(signer, key);
+  int ok = 0;
+  size_t i;
+  if (have_key) {
+    if (rec->entry != NULL) {
+      if (gcert_revstore_memo_get(c->in->store, rec->entry, key, &ok)) {
+        rec->verified |= ok;
+        return ok;
+      }
+    } else {
+      for (i = 0; i < rec->memo_count; i++) {
+        if (gcert_der_eq(rec->memo[i].key, 32, key, 32)) {
+          rec->verified |= rec->memo[i].ok;
+          return rec->memo[i].ok;
+        }
+      }
+    }
+  }
+  if (!spend(c)) {
+    return 0;
+  }
+  ok = verify(rec, signer);
+  rec->verified |= ok;
+  if (have_key) {
+    if (rec->entry != NULL) {
+      gcert_revstore_memo_put(c->in->store, rec->entry, key, ok);
+    } else if (rec->memo_count < LOCAL_MEMO) {
+      memcpy(rec->memo[rec->memo_count].key, key, 32);
+      rec->memo[rec->memo_count].ok = ok;
+      rec->memo_count++;
+    }
+  }
+  return ok;
+}
+
+static int verify_crl(Rec * rec, const GCERT_X509 * signer) {
+  return gcert_crl_signed_by(&rec->crl, signer) == GCERT_OK;
+}
+
+static int verify_ocsp(Rec * rec, const GCERT_X509 * signer) {
+  return gcert_ocsp_signed_by(&rec->ocsp, signer) == GCERT_OK;
+}
+
+static int hook_crl(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer) {
+  return rec_sig((Ctx *)ctx, rec_of(crl, offsetof(Rec, crl)), signer, verify_crl);
+}
+
+static int hook_ocsp(void * ctx, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer) {
+  return rec_sig((Ctx *)ctx, rec_of(ocsp, offsetof(Rec, ocsp)), signer, verify_ocsp);
+}
+
+static int hook_cert(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer) {
+  if (!spend((Ctx *)ctx)) {
+    return 0;
+  }
+  return gcert_x509_signed_by(cert, signer) == GCERT_OK;
+}
+
+/* --- Evidence -------------------------------------------------------------- */
+
+/* Parse @p rec. Evidence that does not parse is unusable, not an error;
+ * only running out of memory is. */
+static GCERT_Result rec_parse(Ctx * c, Rec * rec) {
+  GCERT_Result r;
+  if (rec->kind == GCERT_EVIDENCE_OCSP) {
+    rec->parsed = rec->len != 0 && gcert_ocsp_parse(rec->der, rec->len, &rec->ocsp) == GCERT_OK;
+    return GCERT_OK;
+  }
+  if (rec->len == 0 || gcert_crl_parse(rec->der, rec->len, &c->lim, &rec->crl) != GCERT_OK) {
+    return GCERT_OK;
+  }
+  r = gcert_crl_index_build(&rec->crl, &c->lim, c->alloc, &rec->own_index);
+  if (r == GCERT_ERR_OOM) {
+    return r;
+  }
+  rec->parsed = r == GCERT_OK;
+  rec->index = rec->own_index;
+  return GCERT_OK;
+}
+
+static void rec_clear(Rec * rec) {
+  gcert_crl_index_free(rec->own_index);
+  rec->own_index = NULL;
+}
+
+/* Canonical order: by kind, then by bytes. */
+static int rec_cmp(const void * a, const void * b) {
+  const Rec * x = *(const Rec * const *)a;
+  const Rec * y = *(const Rec * const *)b;
+  if (x->kind != y->kind) {
+    return x->kind < y->kind ? -1 : 1;
+  }
+  return gcert_crl_bytes_cmp(x->der, x->len, y->der, y->len);
+}
+
+/* The Rec for store entry @p e, made once per check. */
+static Rec * store_rec(Ctx * c, GCERT_RevEntry * e, int * taken) {
+  size_t i;
+  Rec * rec;
+  for (i = 0; i < c->srec_count; i++) {
+    if (c->srecs[i]->entry == e) {
+      return c->srecs[i];
+    }
+  }
+  if (c->srec_count == c->srec_cap) {
+    size_t cap = c->srec_cap == 0 ? 16 : c->srec_cap * 2;
+    Rec ** t = (Rec **)zalloc(c, cap, sizeof *t);
+    GCERT_RevEntry ** h = (GCERT_RevEntry **)zalloc(c, cap, sizeof *h);
+    if (t == NULL || h == NULL) {
+      zfree(c, t);
+      zfree(c, h);
+      return NULL;
+    }
+    if (c->srec_count != 0) {
+      memcpy(t, c->srecs, c->srec_count * sizeof *t);
+      memcpy(h, c->held, c->held_count * sizeof *h);
+    }
+    zfree(c, c->srecs);
+    zfree(c, c->held);
+    c->srecs = t;
+    c->held = h;
+    c->srec_cap = cap;
+  }
+  rec = (Rec *)zalloc(c, 1, sizeof *rec);
+  if (rec == NULL) {
+    return NULL;
+  }
+  /* The lookup's reference to @p e becomes the check's. */
+  *taken = 1;
+  c->held[c->held_count++] = e;
+  rec->entry = e;
+  rec->kind = gcert_reventry_kind(e);
+  rec->der = gcert_reventry_der(e, &rec->len);
+  rec->parsed = 1;
+  if (rec->kind == GCERT_EVIDENCE_CRL) {
+    rec->crl = *gcert_reventry_crl(e);
+    rec->index = gcert_reventry_index(e);
+  } else {
+    rec->ocsp = *gcert_reventry_ocsp(e);
+  }
+  c->srecs[c->srec_count++] = rec;
+  return rec;
+}
+
+/* --- Ranking ---------------------------------------------------------------- */
+
+static int cmp_i64(int64_t a, int64_t b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+static int cmp_bytes(const unsigned char * a, size_t a_len, const unsigned char * b,
+    size_t b_len) {
+  return gcert_crl_bytes_cmp(a, a_len, b, b_len);
+}
+
+/* Which unusable reason to report: what a fetch can repair first. */
+static int report_rank(GCERT_RevocationReason r) {
+  switch (r) {
+    case GCERT_REVOCATION_RESPONDER_UNCHECKED:
+      return 15;
+    case GCERT_REVOCATION_SIGNER_UNCHECKED:
+      return 14;
+    case GCERT_REVOCATION_RESPONDER:
+      return 13;
+    case GCERT_REVOCATION_SIGNER:
+      return 12;
+    case GCERT_REVOCATION_CONFLICT:
+      return 11;
+    case GCERT_REVOCATION_NONCE:
+      return 10;
+    case GCERT_REVOCATION_BAD_SIGNATURE:
+      return 9;
+    case GCERT_REVOCATION_CANNOT_SIGN:
+      return 8;
+    case GCERT_REVOCATION_STALE:
+      return 7;
+    case GCERT_REVOCATION_NOT_YET_VALID:
+      return 6;
+    case GCERT_REVOCATION_UNKNOWN_CERT:
+      return 5;
+    case GCERT_REVOCATION_REASONS:
+      return 4;
+    case GCERT_REVOCATION_MALFORMED:
+      return 3;
+    case GCERT_REVOCATION_SCOPE:
+      return 2;
+    case GCERT_REVOCATION_WRONG_ISSUER:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* <0 when @p a should be reported over @p b. */
+static int rev_cmp(const Item * a, const Item * b) {
+  int c = cmp_i64(a->r.revoked_at, b->r.revoked_at);
+  if (c == 0) {
+    c = a->r.reason_code < b->r.reason_code ? -1 : a->r.reason_code > b->r.reason_code ? 1 : 0;
+  }
+  if (c == 0) {
+    c = cmp_i64(a->r.invalidity_date, b->r.invalidity_date);
+  }
+  if (c == 0) {
+    c = (int)a->source - (int)b->source;
+  }
+  if (c == 0) {
+    c = cmp_i64(a->r.expires, b->r.expires);
+  }
+  return c;
+}
+
+static int good_cmp(const Item * a, const Item * b) {
+  int c = cmp_i64(b->r.expires, a->r.expires);
+  if (c == 0) {
+    c = (int)a->source - (int)b->source;
+  }
+  if (c == 0) {
+    c = cmp_i64(b->r.this_update, a->r.this_update);
+  }
+  return c;
+}
+
+static int bad_cmp(const Item * a, const Item * b) {
+  int c = report_rank(b->r.reason) - report_rank(a->r.reason);
+  if (c == 0) {
+    c = (int)a->source - (int)b->source;
+  }
+  if (c == 0) {
+    c = cmp_bytes(a->r.responder, a->r.responder_len, b->r.responder, b->r.responder_len);
+  }
+  if (c == 0) {
+    c = cmp_i64(a->r.expires, b->r.expires);
+  }
+  return c;
+}
+
+/* --- One certificate --------------------------------------------------------- */
+
+typedef struct Items {
+  Item * v;
+  size_t n;
+  size_t cap;
+} Items;
+
+static Item * item_add(Ctx * c, Items * items) {
+  if (items->n == items->cap) {
+    size_t cap = items->cap == 0 ? 8 : items->cap * 2;
+    Item * t = (Item *)zalloc(c, cap, sizeof *t);
+    if (t == NULL) {
+      return NULL;
+    }
+    if (items->n != 0) {
+      memcpy(t, items->v, items->n * sizeof *t);
+    }
+    zfree(c, items->v);
+    items->v = t;
+    items->cap = cap;
+  }
+  memset(&items->v[items->n], 0, sizeof items->v[items->n]);
+  return &items->v[items->n++];
+}
+
+static void malformed(Item * it) {
+  memset(&it->r, 0, sizeof it->r);
+  it->r.status = GCERT_REVOCATION_UNUSABLE;
+  it->r.reason = GCERT_REVOCATION_MALFORMED;
+  it->r.reason_code = GCERT_REVOCATION_NO_REASON;
+}
+
+static GCERT_EvidenceSource source_of(const GCERT_Revocation * r, GCERT_EvidenceSource channel) {
+  return r->signer == GCERT_OCSP_SIGNER_LOCAL ? GCERT_SOURCE_LOCAL_RESPONDER : channel;
+}
+
+/* Grow a list of names. */
+typedef struct Names {
+  const unsigned char ** v;
+  size_t * lens;
+  size_t n;
+  size_t cap;
+} Names;
+
+static int name_add(Ctx * c, Names * names, const unsigned char * v, size_t len) {
+  if (names->n == names->cap) {
+    size_t cap = names->cap == 0 ? 8 : names->cap * 2;
+    const unsigned char ** t = (const unsigned char **)zalloc(c, cap, sizeof *t);
+    size_t * l = (size_t *)zalloc(c, cap, sizeof *l);
+    if (t == NULL || l == NULL) {
+      zfree(c, (void *)t);
+      zfree(c, l);
+      return 0;
+    }
+    if (names->n != 0) {
+      memcpy((void *)t, (const void *)names->v, names->n * sizeof *t);
+      memcpy(l, names->lens, names->n * sizeof *l);
+    }
+    zfree(c, (void *)names->v);
+    zfree(c, names->lens);
+    names->v = t;
+    names->lens = l;
+    names->cap = cap;
+  }
+  names->v[names->n] = v;
+  names->lens[names->n] = len;
+  names->n++;
+  return 1;
+}
+
+/* The issuers whose CRLs may bear on @p cert: its issuer, the cRLIssuer
+ * names of its distribution points, and the issuers of the pool's
+ * certificates named there (for a CRL issuer's own revocation). */
+static int crl_names(Ctx * c, const GCERT_X509 * cert, Names * names) {
+  size_t cursor = 0;
+  GCERT_DistPoint dp;
+  if (!name_add(c, names, cert->issuer, cert->issuer_len)) {
+    return 0;
+  }
+  while (gcert_x509_crl_dp_next(cert, GCERT_X509_CDP, &cursor, &dp) == GCERT_OK) {
+    size_t gc = 0;
+    unsigned choice;
+    const unsigned char * v;
+    size_t vlen;
+    if (dp.crl_issuer == NULL) {
+      continue;
+    }
+    while (gcert_general_names_next(dp.crl_issuer, dp.crl_issuer_len, &gc, &choice, &v,
+        &vlen) == GCERT_OK) {
+      size_t k;
+      if (choice != GCERT_SAN_DIRECTORY) {
+        continue;
+      }
+      if (!name_add(c, names, v, vlen)) {
+        return 0;
+      }
+      for (k = 0; k < c->in->pool_count; k++) {
+        const GCERT_X509 * px = &c->pool_x[k];
+        if (c->pool_ok[k] && gcert_dn_same(px->subject, px->subject_len, v, vlen) &&
+            !name_add(c, names, px->issuer, px->issuer_len)) {
+          return 0;
+        }
+      }
+    }
+  }
+  return 1;
+}
+
+static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X509 * cert,
+    const GCERT_X509 * issuer, const GCERT_CrlCandidate * cands, size_t ncands,
+    GCERT_EvidenceSource channel, int staple, int with_nonce) {
+  GCERT_OcspOptions opt;
+  GCERT_Result r;
+  Item * it = item_add(c, items);
+  if (it == NULL) {
+    return GCERT_ERR_OOM;
+  }
+  it->staple = staple;
+  it->source = channel;
+  if (!rec->parsed) {
+    malformed(it);
+    return GCERT_OK;
+  }
+  memset(&opt, 0, sizeof opt);
+  opt.policy = &c->policy;
+  opt.limits = &c->lim;
+  opt.local_responders = c->in->local_responders;
+  opt.local_count = c->in->local_count;
+  if (with_nonce && rec->nonce != NULL) {
+    opt.nonce = rec->nonce;
+    opt.nonce_len = rec->nonce_len;
+  }
+  c->item_limited = 0;
+  r = gcert_ocsp_check_hook(&rec->ocsp, issuer, cert, c->now, &opt, cands, ncands, &c->hook,
+      &it->r);
+  it->limited = c->item_limited;
+  it->source = source_of(&it->r, channel);
+  if (r == GCERT_ERR_LIMIT) {
+    return GCERT_OK;  /* the response is unusable: it->r says MALFORMED */
+  }
+  if (r == GCERT_ERR_OOM || r == GCERT_ERR_INTERNAL) {
+    return r;
+  }
+  return r == GCERT_OK ? GCERT_OK : GCERT_ERR_INTERNAL;
+}
+
+static GCERT_Result crl_item(Ctx * c, Items * items, const GCERT_X509 * cert,
+    const GCERT_X509 * issuer, const GCERT_CrlCandidate * cands, size_t ncands,
+    GCERT_EvidenceSource channel) {
+  GCERT_CrlOptions opt;
+  GCERT_Result r;
+  Item * it = item_add(c, items);
+  if (it == NULL) {
+    return GCERT_ERR_OOM;
+  }
+  it->source = channel;
+  memset(&opt, 0, sizeof opt);
+  opt.policy = &c->policy;
+  opt.limits = &c->lim;
+  opt.alloc = c->alloc;
+  opt.anchor = c->in->path[c->in->path_len - 1].der;
+  opt.anchor_len = c->in->path[c->in->path_len - 1].der_len;
+  opt.pool = c->pool;
+  opt.pool_lens = c->pool_lens;
+  opt.pool_count = c->pool_count;
+  c->item_limited = 0;
+  r = gcert_crl_check_hook(cert, issuer, cands, ncands, &opt, c->now, &c->hook, &it->r);
+  it->limited = c->item_limited;
+  if (r == GCERT_OK) {
+    return GCERT_OK;
+  }
+  return r == GCERT_ERR_OOM ? r : GCERT_ERR_INTERNAL;
+}
+
+/* Fold the items into the outcome. */
+static GCERT_Result decide(Ctx * c, const Items * items, int limited,
+    GCERT_RevocationOutcome * out) {
+  const Item * rev = NULL;
+  const Item * good = NULL;
+  const Item * bad = NULL;
+  const Item * staple = NULL;
+  const Item * pick;
+  size_t i;
+
+  for (i = 0; i < items->n; i++) {
+    const Item * it = &items->v[i];
+    if (it->staple) {
+      staple = it;
+    }
+    if (it->r.status == GCERT_REVOCATION_REVOKED) {
+      /* A revocation found stands, even from an evaluation the budget cut
+       * short: its signature verified. */
+      if (rev == NULL || rev_cmp(it, rev) < 0) {
+        rev = it;
+      }
+    } else if (it->limited) {
+      continue;  /* incomplete: neither its good nor its failure counts */
+    } else if (it->r.status == GCERT_REVOCATION_GOOD) {
+      if (good == NULL || good_cmp(it, good) < 0) {
+        good = it;
+      }
+    } else if (bad == NULL || bad_cmp(it, bad) < 0) {
+      bad = it;
+    }
+  }
+  memset(out, 0, sizeof *out);
+  out->reason_code = GCERT_REVOCATION_NO_REASON;
+  if (rev != NULL) {
+    out->status = GCERT_OUTCOME_REVOKED;
+    pick = rev;
+    out->revoked_at = rev->r.revoked_at;
+    out->reason_code = rev->r.reason_code;
+    out->invalidity_date = rev->r.invalidity_date;
+  } else if (limited) {
+    out->status = GCERT_OUTCOME_UNCHECKED;
+    out->reason = GCERT_REVOCATION_LIMIT;
+    pick = NULL;
+  } else if (good != NULL) {
+    out->status = GCERT_OUTCOME_GOOD;
+    pick = good;
+  } else {
+    out->status = GCERT_OUTCOME_UNCHECKED;
+    pick = bad;
+    if (bad != NULL) {
+      out->reason = bad->r.reason;
+    }
+  }
+  if (pick != NULL) {
+    out->source = pick->source;
+    out->expires = pick->r.expires;
+    if (pick->r.responder != NULL) {
+      out->responder = own_copy(c->res, pick->r.responder, pick->r.responder_len);
+      if (out->responder == NULL) {
+        return GCERT_ERR_OOM;
+      }
+      out->responder_len = pick->r.responder_len;
+    }
+  }
+  /* A staple a fetch can still make usable (its responder's status, or a
+   * CRL issuer's, unchecked) is not unsatisfactory yet: the targets say what
+   * to fetch, and the check run again with it decides. */
+  if (staple != NULL && !staple->limited && staple->r.status == GCERT_REVOCATION_UNUSABLE &&
+      staple->r.reason != GCERT_REVOCATION_RESPONDER_UNCHECKED &&
+      staple->r.reason != GCERT_REVOCATION_SIGNER_UNCHECKED) {
+    out->bad_staple = 1;
+    out->staple_reason = staple->r.reason;
+    if (out->status == GCERT_OUTCOME_UNCHECKED && out->reason != GCERT_REVOCATION_LIMIT) {
+      out->status = GCERT_OUTCOME_BAD_STAPLE;
+    }
+  }
+  return GCERT_OK;
+}
+
+/* --- Fetch targets ------------------------------------------------------------ */
+
+typedef struct Urls {
+  GCERT_RevocationUrl * v;
+  size_t n;
+  size_t cap;
+} Urls;
+
+static int http_scheme(const unsigned char * u, size_t n) {
+  static const char want[] = "http:";
+  size_t i;
+  if (n < 5) {
+    return 0;
+  }
+  for (i = 0; i < 5; i++) {
+    unsigned char ch = u[i];
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = (unsigned char)(ch - 'A' + 'a');
+    }
+    if (ch != (unsigned char)want[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int url_add(Ctx * c, Urls * urls, unsigned kind, const unsigned char * v, size_t len) {
+  GCERT_RevocationUrl * u;
+  if (urls->n == urls->cap) {
+    size_t cap = urls->cap == 0 ? 8 : urls->cap * 2;
+    GCERT_RevocationUrl * t = (GCERT_RevocationUrl *)zalloc(c, cap, sizeof *t);
+    if (t == NULL) {
+      return 0;
+    }
+    if (urls->n != 0) {
+      memcpy(t, urls->v, urls->n * sizeof *t);
+    }
+    zfree(c, urls->v);
+    urls->v = t;
+    urls->cap = cap;
+  }
+  u = &urls->v[urls->n];
+  u->kind = kind;
+  u->url = (const char *)own_copy(c->res, v, len);
+  if (u->url == NULL) {
+    return 0;
+  }
+  u->len = len;
+  u->fetchable = http_scheme(v, len);
+  urls->n++;
+  return 1;
+}
+
+/* The URIs of one distribution-point extension. */
+static int dp_urls(Ctx * c, Urls * urls, const GCERT_X509 * x, unsigned which, unsigned kind) {
+  size_t cursor = 0;
+  GCERT_DistPoint dp;
+  while (gcert_x509_crl_dp_next(x, which, &cursor, &dp) == GCERT_OK) {
+    size_t gc = 0;
+    unsigned choice;
+    const unsigned char * v;
+    size_t vlen;
+    if (dp.name_kind != GCERT_DP_NAME_FULL) {
+      continue;
+    }
+    while (gcert_general_names_next(dp.name, dp.name_len, &gc, &choice, &v, &vlen) == GCERT_OK) {
+      if (choice == GCERT_SAN_URI && !url_add(c, urls, kind, v, vlen)) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int wants_nonce(Ctx * c, const GCERT_X509 * issuer) {
+  size_t i;
+  if (c->in->nonce || c->policy.require_nonce) {
+    return 1;
+  }
+  for (i = 0; i < c->in->local_count; i++) {
+    const GCERT_X509 * ca = c->in->local_responders[i].for_ca;
+    if (ca == NULL || (ca->tbs != NULL && issuer->tbs != NULL &&
+            gcert_der_eq(ca->tbs, ca->tbs_len, issuer->tbs, issuer->tbs_len))) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static GCERT_Result add_target(Ctx * c, size_t position, int depth, const GCERT_X509 * about,
+    const GCERT_X509 * issuer) {
+  ResultImpl * res = c->res;
+  GCERT_RevocationTarget * t;
+  Urls urls;
+  GCERT_Result r = GCERT_OK;
+
+  if (res->pub.target_count == res->target_cap) {
+    return GCERT_ERR_INTERNAL;  /* the bound in revocation.h was miscounted */
+  }
+  t = &res->targets[res->pub.target_count];
+  memset(t, 0, sizeof *t);
+  memset(&urls, 0, sizeof urls);
+  t->position = position;
+  t->depth = depth;
+  t->cert = own_copy(res, about->der, about->der_len);
+  t->cert_len = about->der_len;
+  if (t->cert == NULL) {
+    return GCERT_ERR_OOM;
+  }
+  if (depth == 0) {
+    unsigned char nonce[GCERT_OCSP_NONCE_LEN] = {0};
+    unsigned char req[GCERT_OCSP_REQUEST_MAX];
+    size_t req_len = 0;
+    int with = wants_nonce(c, issuer);
+    if (with) {
+      r = gcert_ocsp_nonce_generate(nonce);
+      if (r != GCERT_OK) {
+        return r;
+      }
+    }
+    if (gcert_ocsp_request_build(about, issuer, 0, with ? nonce : NULL,
+            with ? sizeof nonce : 0, req, sizeof req, &req_len) == GCERT_OK) {
+      t->request = own_copy(res, req, req_len);
+      t->request_len = req_len;
+      if (t->request == NULL) {
+        return GCERT_ERR_OOM;
+      }
+      if (with) {
+        t->nonce = own_copy(res, nonce, sizeof nonce);
+        t->nonce_len = sizeof nonce;
+        if (t->nonce == NULL) {
+          return GCERT_ERR_OOM;
+        }
+      }
+    }
+    {
+      size_t cursor = 0;
+      GCERT_AccessDescription ad;
+      while (gcert_x509_aia_next(about, &cursor, &ad) == GCERT_OK) {
+        if (ad.method == GCERT_AIA_OCSP && ad.location_choice == GCERT_SAN_URI &&
+            !url_add(c, &urls, GCERT_URL_OCSP, ad.location, ad.location_len)) {
+          r = GCERT_ERR_OOM;
+          goto done;
+        }
+      }
+    }
+  }
+  if (!dp_urls(c, &urls, about, GCERT_X509_CDP, GCERT_URL_CRL) ||
+      (depth == 0 && !dp_urls(c, &urls, about, GCERT_X509_FRESHEST_CRL, GCERT_URL_DELTA_CRL))) {
+    r = GCERT_ERR_OOM;
+    goto done;
+  }
+  if (urls.n != 0) {
+    GCERT_RevocationUrl * v = (GCERT_RevocationUrl *)own(res, urls.n * sizeof *v);
+    if (v == NULL) {
+      r = GCERT_ERR_OOM;
+      goto done;
+    }
+    memcpy(v, urls.v, urls.n * sizeof *v);
+    t->urls = v;
+    t->url_count = urls.n;
+  }
+  res->pub.target_count++;
+done:
+  zfree(c, urls.v);
+  return r;
+}
+
+static GCERT_Result targets_for(Ctx * c, size_t i, const GCERT_RevocationOutcome * out) {
+  const GCERT_X509 * cert = &c->in->path[i];
+  const GCERT_X509 * issuer = &c->in->path[i + 1];
+  GCERT_Result r = add_target(c, i, 0, cert, issuer);
+  if (r != GCERT_OK) {
+    return r;
+  }
+  if ((out->reason == GCERT_REVOCATION_RESPONDER_UNCHECKED ||
+          out->reason == GCERT_REVOCATION_SIGNER_UNCHECKED) && out->responder != NULL) {
+    GCERT_X509 x;
+    if (gcert_x509_parse(out->responder, out->responder_len, &x) == GCERT_OK) {
+      return add_target(c, i, 1, &x, issuer);
+    }
+  }
+  return GCERT_OK;
+}
+
+/* --- The check -------------------------------------------------------------- */
+
+static GCERT_Result check_one(Ctx * c, size_t i, GCERT_RevocationOutcome * out) {
+  const GCERT_RevocationCheck * in = c->in;
+  const GCERT_X509 * cert = &in->path[i];
+  const GCERT_X509 * issuer = &in->path[i + 1];
+  Names names;
+  Items items;
+  GCERT_RevEntry ** crl_entries = NULL;
+  size_t crl_entry_count = 0;
+  GCERT_RevEntry ** ocsp_entries = NULL;
+  size_t ocsp_entry_count = 0;
+  Rec ** srecs = NULL;            /* the store's CRLs, then the fetched CRLs */
+  size_t ns = 0;
+  size_t nf = 0;
+  GCERT_CrlCandidate * cands = NULL;
+  Rec ** orecs = NULL;
+  size_t k;
+  GCERT_Result r = GCERT_OK;
+
+  memset(&names, 0, sizeof names);
+  memset(&items, 0, sizeof items);
+  c->limit_hit = 0;
+
+  /* The store's CRLs for the issuers that matter, and its responses. */
+  if (in->store != NULL) {
+    GCERT_RevCertId id;
+    if (!crl_names(c, cert, &names)) {
+      r = GCERT_ERR_OOM;
+      goto done;
+    }
+    r = gcert_revstore_find_crls(in->store, names.v, names.lens, names.n, c->now, &crl_entries,
+        &crl_entry_count);
+    if (r != GCERT_OK) {
+      goto done;
+    }
+    if (!gcert_revstore_cert_id(cert, issuer, &id)) {
+      r = GCERT_ERR_INTERNAL;
+      goto done;
+    }
+    r = gcert_revstore_find_ocsp(in->store, &id, c->now, &ocsp_entries, &ocsp_entry_count);
+    if (r != GCERT_OK) {
+      goto done;
+    }
+  }
+  for (k = 0; k < in->fetched_count; k++) {
+    if (c->fetched[k].kind == GCERT_EVIDENCE_CRL && c->fetched[k].parsed) {
+      nf++;
+    }
+  }
+  srecs = (Rec **)zalloc(c, crl_entry_count + nf, sizeof *srecs);
+  cands = (GCERT_CrlCandidate *)zalloc(c, crl_entry_count + nf, sizeof *cands);
+  orecs = (Rec **)zalloc(c, ocsp_entry_count, sizeof *orecs);
+  if (srecs == NULL || cands == NULL || orecs == NULL) {
+    r = GCERT_ERR_OOM;
+    goto done;
+  }
+  for (k = 0; k < crl_entry_count; k++) {
+    int taken = 0;
+    srecs[ns] = store_rec(c, crl_entries[k], &taken);
+    if (srecs[ns] == NULL) {
+      r = GCERT_ERR_OOM;
+      goto done;
+    }
+    if (taken) {
+      crl_entries[k] = NULL;
+    }
+    ns++;
+  }
+  qsort(srecs, ns, sizeof *srecs, rec_cmp);
+  {
+    size_t m = ns;
+    for (k = 0; k < in->fetched_count; k++) {
+      Rec * f = c->fetched_sorted[k];
+      if (f->kind == GCERT_EVIDENCE_CRL && f->parsed) {
+        srecs[m++] = f;
+      }
+    }
+  }
+  for (k = 0; k < ns + nf; k++) {
+    cands[k].crl = &srecs[k]->crl;
+    cands[k].index = srecs[k]->index;
+  }
+  for (k = 0; k < ocsp_entry_count; k++) {
+    int taken = 0;
+    orecs[k] = store_rec(c, ocsp_entries[k], &taken);
+    if (orecs[k] == NULL) {
+      r = GCERT_ERR_OOM;
+      goto done;
+    }
+    if (taken) {
+      ocsp_entries[k] = NULL;
+    }
+  }
+  qsort(orecs, ocsp_entry_count, sizeof *orecs, rec_cmp);
+
+  /* 1. The staple. */
+  for (k = 0; k < in->staple_count; k++) {
+    if (c->staples[k].position == i) {
+      r = ocsp_item(c, &items, &c->staples[k], cert, issuer, cands, ns + nf,
+          GCERT_SOURCE_STAPLE, 1, 0);
+      if (r != GCERT_OK) {
+        goto done;
+      }
+    }
+  }
+  /* 2. The store's responses. */
+  for (k = 0; k < ocsp_entry_count; k++) {
+    r = ocsp_item(c, &items, orecs[k], cert, issuer, cands, ns + nf, GCERT_SOURCE_STORE, 0, 0);
+    if (r != GCERT_OK) {
+      goto done;
+    }
+  }
+  /* 3. The responses fetched for this position, and anything fetched for it
+   * that did not parse. */
+  for (k = 0; k < in->fetched_count; k++) {
+    Rec * f = c->fetched_sorted[k];
+    if (f->position != i) {
+      continue;
+    }
+    if (f->kind == GCERT_EVIDENCE_OCSP) {
+      r = ocsp_item(c, &items, f, cert, issuer, cands, ns + nf, GCERT_SOURCE_FETCHED, 0, 1);
+      if (r != GCERT_OK) {
+        goto done;
+      }
+    } else if (!f->parsed) {
+      Item * it = item_add(c, &items);
+      if (it == NULL) {
+        r = GCERT_ERR_OOM;
+        goto done;
+      }
+      malformed(it);
+      it->source = GCERT_SOURCE_FETCHED;
+    }
+  }
+  /* The CRLs: the store's alone, then with the fetched. */
+  if (ns != 0) {
+    r = crl_item(c, &items, cert, issuer, cands, ns, GCERT_SOURCE_STORE);
+    if (r != GCERT_OK) {
+      goto done;
+    }
+  }
+  if (nf != 0) {
+    r = crl_item(c, &items, cert, issuer, cands, ns + nf, GCERT_SOURCE_FETCHED);
+    if (r != GCERT_OK) {
+      goto done;
+    }
+  }
+  r = decide(c, &items, c->limit_hit, out);
+
+done:
+  zfree(c, (void *)names.v);
+  zfree(c, names.lens);
+  zfree(c, items.v);
+  zfree(c, srecs);
+  zfree(c, cands);
+  zfree(c, orecs);
+  if (in->store != NULL) {
+    gcert_revstore_release(in->store, crl_entries, crl_entry_count);
+    gcert_revstore_release(in->store, ocsp_entries, ocsp_entry_count);
+  }
+  return r;
+}
+
+static GCERT_Result validate(const GCERT_RevocationCheck * in, const GCERT_Limits * lim) {
+  size_t i;
+  size_t j;
+  if (in->path == NULL || in->path_len == 0 ||
+      (in->staples == NULL && in->staple_count != 0) ||
+      (in->fetched == NULL && in->fetched_count != 0) ||
+      (in->local_responders == NULL && in->local_count != 0) ||
+      (in->pool == NULL && in->pool_count != 0) ||
+      (in->pool_lens == NULL && in->pool_count != 0) ||
+      (in->scope != GCERT_SCOPE_PATH && in->scope != GCERT_SCOPE_LEAF)) {
+    return GCERT_ERR_INVALID;
+  }
+  for (i = 0; i < in->path_len; i++) {
+    const GCERT_X509 * x = &in->path[i];
+    if (x->der == NULL || x->tbs == NULL || x->subject == NULL || x->issuer == NULL ||
+        x->serial == NULL || x->key_bits == NULL) {
+      return GCERT_ERR_INVALID;
+    }
+  }
+  for (i = 0; i < in->local_count; i++) {
+    if (in->local_responders[i].responder == NULL) {
+      return GCERT_ERR_INVALID;
+    }
+  }
+  for (i = 0; i < in->staple_count; i++) {
+    const GCERT_RevocationAnswer * a = &in->staples[i];
+    if (a->position >= in->path_len || a->kind != GCERT_EVIDENCE_OCSP ||
+        (a->der == NULL && a->len != 0)) {
+      return GCERT_ERR_INVALID;
+    }
+    for (j = 0; j < i; j++) {
+      if (in->staples[j].position == a->position) {
+        return GCERT_ERR_INVALID;
+      }
+    }
+  }
+  for (i = 0; i < in->fetched_count; i++) {
+    const GCERT_RevocationAnswer * a = &in->fetched[i];
+    if (a->position >= in->path_len ||
+        (a->kind != GCERT_EVIDENCE_OCSP && a->kind != GCERT_EVIDENCE_CRL) ||
+        (a->der == NULL && a->len != 0) ||
+        (a->nonce == NULL ? a->nonce_len != 0
+                          : a->nonce_len == 0 || a->nonce_len > GCERT_OCSP_NONCE_MAX)) {
+      return GCERT_ERR_INVALID;
+    }
+  }
+  for (i = 0; i < in->pool_count; i++) {
+    if (in->pool[i] == NULL) {
+      return GCERT_ERR_INVALID;
+    }
+  }
+  if (in->path_len > GCERT_X509_CHAIN_MAX + 2 || in->staple_count > GCERT_REVOCATION_ANSWERS_MAX ||
+      in->fetched_count > GCERT_REVOCATION_ANSWERS_MAX ||
+      in->pool_count + in->path_len - 1 > lim->max_chain_pool) {
+    return GCERT_ERR_LIMIT;
+  }
+  return GCERT_OK;
+}
+
+static void ctx_free(Ctx * c) {
+  size_t i;
+  if (c->staples != NULL) {
+    for (i = 0; i < c->in->staple_count; i++) {
+      rec_clear(&c->staples[i]);
+    }
+  }
+  if (c->fetched != NULL) {
+    for (i = 0; i < c->in->fetched_count; i++) {
+      rec_clear(&c->fetched[i]);
+    }
+  }
+  zfree(c, c->staples);
+  zfree(c, c->fetched);
+  zfree(c, c->fetched_sorted);
+  for (i = 0; i < c->srec_count; i++) {
+    zfree(c, c->srecs[i]);
+  }
+  zfree(c, c->srecs);
+  if (c->held_count != 0) {
+    gcert_revstore_unref(c->in->store, c->held, c->held_count);
+  }
+  zfree(c, c->held);
+  zfree(c, c->pool_x);
+  zfree(c, c->pool_ok);
+  zfree(c, (void *)c->pool);
+  zfree(c, c->pool_lens);
+}
+
+/* Add what was fetched and authenticated to the store, with what was learned
+ * of its signature. A refusal is not an error. */
+static void store_fetched(Ctx * c) {
+  size_t i;
+  for (i = 0; i < c->in->fetched_count; i++) {
+    Rec * f = &c->fetched[i];
+    GCERT_RevEntry * e = NULL;
+    size_t m;
+    if (!f->parsed || !f->verified) {
+      continue;
+    }
+    if (gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,
+            NULL, &e) != GCERT_OK || e == NULL) {
+      continue;
+    }
+    for (m = 0; m < f->memo_count; m++) {
+      gcert_revstore_memo_put(c->in->store, e, f->memo[m].key, f->memo[m].ok);
+    }
+    gcert_revstore_unref(c->in->store, &e, 1);
+  }
+}
+
+GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64_t now,
+    GCERT_RevocationResult ** out) {
+  Ctx c;
+  ResultImpl * res = NULL;
+  GCERT_Result r;
+  size_t n;
+  size_t checked;
+  size_t i;
+  int any_revoked = 0;
+  int any_bad = 0;
+  int any_unchecked = 0;
+
+  if (out == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  *out = NULL;
+  if (in == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  memset(&c, 0, sizeof c);
+  c.in = in;
+  c.alloc = in->alloc != NULL ? in->alloc : gcert_allocator_default();
+  c.now = now;
+  gcert_limits_default(&c.lim);
+  if (in->limits != NULL) {
+    GCERT_Limits def = c.lim;
+    c.lim = *in->limits;
+    if (c.lim.max_chain_pool == 0) {
+      c.lim.max_chain_pool = def.max_chain_pool;
+    }
+    if (c.lim.max_crl_bytes == 0) {
+      c.lim.max_crl_bytes = def.max_crl_bytes;
+    }
+    if (c.lim.max_crl_entries == 0) {
+      c.lim.max_crl_entries = def.max_crl_entries;
+    }
+  }
+  r = validate(in, &c.lim);
+  if (r != GCERT_OK) {
+    return r;
+  }
+  gcert_revocation_policy_default(&c.policy);
+  if (in->policy != NULL) {
+    c.policy = *in->policy;
+  }
+  c.budget = in->max_revocation_checks != 0 ? in->max_revocation_checks
+                                            : GCERT_REVOCATION_CHECKS_DEFAULT;
+  c.hook.ctx = &c;
+  c.hook.crl_sig = hook_crl;
+  c.hook.ocsp_sig = hook_ocsp;
+  c.hook.cert_sig = hook_cert;
+  n = in->path_len;
+  checked = in->scope == GCERT_SCOPE_LEAF ? (n > 1 ? 1 : 0) : n - 1;
+
+  res = (ResultImpl *)c.alloc->calloc_fn(c.alloc->ctx, 1, sizeof *res);
+  if (res == NULL) {
+    return GCERT_ERR_OOM;
+  }
+  res->alloc = c.alloc;
+  c.res = res;
+  res->outcomes = (GCERT_RevocationOutcome *)zalloc(&c, n, sizeof *res->outcomes);
+  res->target_cap = 2 * (n - 1);
+  res->targets = (GCERT_RevocationTarget *)zalloc(&c, res->target_cap, sizeof *res->targets);
+  c.staples = (Rec *)zalloc(&c, in->staple_count, sizeof *c.staples);
+  c.fetched = (Rec *)zalloc(&c, in->fetched_count, sizeof *c.fetched);
+  c.fetched_sorted = (Rec **)zalloc(&c, in->fetched_count, sizeof *c.fetched_sorted);
+  c.pool_x = (GCERT_X509 *)zalloc(&c, in->pool_count, sizeof *c.pool_x);
+  c.pool_ok = (int *)zalloc(&c, in->pool_count, sizeof *c.pool_ok);
+  c.pool = (const void **)zalloc(&c, in->pool_count + n, sizeof *c.pool);
+  c.pool_lens = (size_t *)zalloc(&c, in->pool_count + n, sizeof *c.pool_lens);
+  if (res->outcomes == NULL || res->targets == NULL || c.staples == NULL || c.fetched == NULL ||
+      c.fetched_sorted == NULL || c.pool_x == NULL || c.pool_ok == NULL || c.pool == NULL ||
+      c.pool_lens == NULL) {
+    r = GCERT_ERR_OOM;
+    goto fail;
+  }
+  res->pub.outcomes = res->outcomes;
+  res->pub.outcome_count = n;
+  res->pub.targets = res->targets;
+
+  for (i = 0; i < in->pool_count; i++) {
+    c.pool[c.pool_count] = in->pool[i];
+    c.pool_lens[c.pool_count] = in->pool_lens[i];
+    c.pool_count++;
+    c.pool_ok[i] = gcert_x509_parse(in->pool[i], in->pool_lens[i], &c.pool_x[i]) == GCERT_OK &&
+        c.pool_x[i].subject != NULL && c.pool_x[i].issuer != NULL;
+  }
+  for (i = 0; i + 1 < n; i++) {
+    c.pool[c.pool_count] = in->path[i].der;
+    c.pool_lens[c.pool_count] = in->path[i].der_len;
+    c.pool_count++;
+  }
+  for (i = 0; i < in->staple_count; i++) {
+    Rec * s = &c.staples[i];
+    s->kind = GCERT_EVIDENCE_OCSP;
+    s->der = in->staples[i].der;
+    s->len = in->staples[i].len;
+    s->position = in->staples[i].position;
+    r = rec_parse(&c, s);
+    if (r != GCERT_OK) {
+      goto fail;
+    }
+  }
+  for (i = 0; i < in->fetched_count; i++) {
+    Rec * f = &c.fetched[i];
+    f->kind = in->fetched[i].kind;
+    f->der = in->fetched[i].der;
+    f->len = in->fetched[i].len;
+    f->position = in->fetched[i].position;
+    f->nonce = in->fetched[i].nonce;
+    f->nonce_len = in->fetched[i].nonce_len;
+    r = rec_parse(&c, f);
+    if (r != GCERT_OK) {
+      goto fail;
+    }
+    c.fetched_sorted[i] = f;
+  }
+  qsort(c.fetched_sorted, in->fetched_count, sizeof *c.fetched_sorted, rec_cmp);
+
+  {
+    int stopped = 0;
+    for (i = 0; i < n; i++) {
+      GCERT_RevocationOutcome * o = &res->outcomes[i];
+      memset(o, 0, sizeof *o);
+      o->reason_code = GCERT_REVOCATION_NO_REASON;
+      if (i >= checked) {
+        o->status = GCERT_OUTCOME_NOT_CHECKED;
+        continue;
+      }
+      if (stopped) {
+        o->status = GCERT_OUTCOME_UNCHECKED;
+        o->reason = GCERT_REVOCATION_LIMIT;
+      } else {
+        r = check_one(&c, i, o);
+        if (r != GCERT_OK) {
+          goto fail;
+        }
+        stopped = c.limit_hit;
+      }
+      if (o->status == GCERT_OUTCOME_REVOKED) {
+        any_revoked = 1;
+      } else if (o->status != GCERT_OUTCOME_GOOD) {
+        any_unchecked = 1;
+        r = targets_for(&c, i, o);
+        if (r != GCERT_OK) {
+          goto fail;
+        }
+      }
+      if (o->bad_staple) {
+        any_bad = 1;
+      }
+    }
+  }
+  res->pub.verdict = any_revoked ? GCERT_PATH_REVOKED
+                   : any_bad ? GCERT_PATH_BAD_STAPLE
+                   : !any_unchecked ? GCERT_PATH_CHECKED
+                   : c.policy.soft_fail ? GCERT_PATH_UNCHECKED_SOFT : GCERT_PATH_UNCHECKED_HARD;
+  res->pub.checks = c.spent;
+  if (res->pub.target_count == 0) {
+    res->pub.targets = NULL;
+  }
+  if (in->store != NULL) {
+    store_fetched(&c);
+  }
+  ctx_free(&c);
+  *out = &res->pub;
+  return GCERT_OK;
+
+fail:
+  ctx_free(&c);
+  gcert_revocation_result_free(&res->pub);
+  return r;
+}

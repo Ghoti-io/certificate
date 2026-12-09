@@ -137,6 +137,7 @@ SELFTEST_EXCLUDED = {
     "chain": "a search whose verdict is gcert_x509_path's; its tests build hierarchies",
     "policy": "a tree over a path's own certificates; its known answers are PKITS 4.8 to 4.12 and the hierarchies test_certificate_policies.cpp builds",
     "trust": "a container of caller-supplied certificates; nothing here has a known answer of its own",
+    "revstore": "a container of caller-supplied evidence whose answers are the path check's; its known answers are test_revstore.cpp and test_revpath.cpp",
     "general_names": "takes the caller's bytes and validates them itself, so it needs no parser before it; but it decodes and writes nothing a self test could compare, and its known answers are an OpenSSL-made fixture and the encodings test_extensions.cpp builds",
 }
 
@@ -225,6 +226,9 @@ def main():
         "gcert_trust_add_system", "gcert_trust_get", "gcert_trust_find_issuers", "gcert_chain_build",
         "gcert_crl_check", "gcert_ocsp_check", "gcert_revocation_policy_default",
         "gcert_revocation_verdict", "gcert_x509_verify_signature",
+        "gcert_revocation_check_path", "gcert_revocation_result_free",
+        "gcert_revstore_new", "gcert_revstore_free", "gcert_revstore_add_crl",
+        "gcert_revstore_add_ocsp", "gcert_revstore_expire", "gcert_revstore_stats",
         "gcert_x509_san_next", "gcert_x509_name_attr", "gcert_x509_eku_next",
         "gcert_x509_name_equal", "gcert_x509_path_policy", "gcert_chain_build_policy",
         "gcert_policy_set_next",

@@ -52,7 +52,9 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_trust_*` | A store of anchors, each a copy of the caller's bytes. `add_der` is strict and de-duplicates; `add_pem` and `add_file` read a bundle and **count** what they could not use (`skipped`) without failing, because an operating system's bundle always has a few; `add_system` reads the first of `SSL_CERT_FILE` (not when setuid), the Debian, Fedora, openSUSE and BSD/macOS bundle paths, or the Windows ROOT store. `find_issuers` returns candidates by subject, key-identifier matches first, then unknown, then mismatches, which are ordered last and not excluded because a mismatch is a sign of a wrong key and not proof. |
 | `gcert_chain_build` | A path from a leaf through a pool to a trust anchor. Search depth first, anchors before pool entries; every candidate that reaches an anchor is handed to `gcert_x509_path` and **that answer is the verdict**, so the builder cannot accept what the path check would refuse. Bounded by `GCERT_Limits::max_chain_pool` and `max_chain_attempts`; each name comparison is made once per build. A refusal carries the most informative reason found. A root the peer sent is never trusted for being sent. An intermediate may be an anchor. A candidate refused with `GCERT_ERR_LIMIT` does not end the search; if no other path is accepted the build is `GCERT_ERR_LIMIT`, so a caller can tell a bound from a bad chain. `gcert_chain_build_policy` takes the policy inputs and returns the set, and searches on past a path whose policies the inputs refuse. |
 | `gcert_x509_verify_dns`, `_ip`, `_uri`, `_email`, `_host`, `gcert_ip_parse` | RFC 9525. A reference of one type is matched against entries of that type only, so `192.0.2.1` never matches a dNSName that spells it. A wildcard is the whole leftmost label, matches exactly one label, and needs `wildcard_min_labels` (default 2) after the star; there is no public-suffix list. The common name is read only if the caller asks. |
-| `gcert_crl_check`, `gcert_ocsp_check`, `gcert_revocation_verdict` | The checks around crl.h and ocsp.h. Each returns good, revoked or unusable-with-a-reason and never an error for evidence it cannot use; the verdict is one function: any revoked refuses, otherwise any good accepts, otherwise the policy (hard fail by default). OCSP is checked as RFC 6960 says: the signer is the one the ResponderID names, looked for among the caller's local responders, then the issuer, then a delegated responder (the caller's, or one in the response's `certs`); a delegated responder must be signed by the issuer, name it, carry id-kp-OCSPSigning itself, allow digitalSignature when it carries keyUsage (RFC 5280 4.2.1.3; the issuer's own key is not held to this, because CA keys commonly lack the bit), and be in force within the clock skew, and its own revocation is read from id-pkix-ocsp-nocheck or from a CRL the caller passes (revoked there is `GCERT_REVOCATION_RESPONDER` with the responder's certificate; good there caps the result's expiry at that CRL's), and otherwise a good answer is reported as `GCERT_REVOCATION_RESPONDER_UNCHECKED` with the responder's certificate, so the caller can fetch and ask again. A revoked answer from such a responder stays revoked: believing it can only refuse, so a soft-fail caller cannot be led to accept a certificate an authorized responder called revoked. Every entry for the certificate is read, under any of the four CertID hashes, and two that disagree are `GCERT_REVOCATION_CONFLICT`, as are agreeing ones whose merged nextUpdate falls before their merged thisUpdate. The policy can require a nextUpdate and a nonce; when the caller sent a nonce, a nonce in the response must match it, and a response without one is refused only under `require_nonce`. The result carries thisUpdate, nextUpdate, when it stops being fresh, the reason a revocation gives, and which signer answered. A delegated responder's own CRLs are judged by one `gcert_crl_check` over all of them. CRLs are checked as RFC 5280 6.3 says, over a set of candidate lists for one certificate: see "CRLs". |
+| `gcert_revocation_check_path`, `gcert_revocation_result_free` | A validated path's revocation status: every local source for every certificate but the anchor, one outcome each, one verdict, and what to fetch. See "Revocation: the path check and the store". |
+| `gcert_revstore_new`, `gcert_revstore_free`, `gcert_revstore_add_crl`, `gcert_revstore_add_ocsp`, `gcert_revstore_expire`, `gcert_revstore_stats` | A thread-safe store of CRLs and OCSP responses that the path check reads and adds fetched answers to. See "Revocation: the path check and the store". |
+| `gcert_crl_check`, `gcert_ocsp_check`, `gcert_revocation_verdict` | The checks around crl.h and ocsp.h, which the path check is built from. Each returns good, revoked or unusable-with-a-reason and never an error for evidence it cannot use; the verdict is one function: any revoked refuses, otherwise any good accepts, otherwise the policy (hard fail by default). OCSP is checked as RFC 6960 says: the signer is the one the ResponderID names, looked for among the caller's local responders, then the issuer, then a delegated responder (the caller's, or one in the response's `certs`); a delegated responder must be signed by the issuer, name it, carry id-kp-OCSPSigning itself, allow digitalSignature when it carries keyUsage (RFC 5280 4.2.1.3; the issuer's own key is not held to this, because CA keys commonly lack the bit), and be in force within the clock skew, and its own revocation is read from id-pkix-ocsp-nocheck or from a CRL the caller passes (revoked there is `GCERT_REVOCATION_RESPONDER` with the responder's certificate; good there caps the result's expiry at that CRL's), and otherwise a good answer is reported as `GCERT_REVOCATION_RESPONDER_UNCHECKED` with the responder's certificate, so the caller can fetch and ask again. A revoked answer from such a responder stays revoked: believing it can only refuse, so a soft-fail caller cannot be led to accept a certificate an authorized responder called revoked. Every entry for the certificate is read, under any of the four CertID hashes, and two that disagree are `GCERT_REVOCATION_CONFLICT`, as are agreeing ones whose merged nextUpdate falls before their merged thisUpdate. The policy can require a nextUpdate and a nonce; when the caller sent a nonce, a nonce in the response must match it, and a response without one is refused only under `require_nonce`. The result carries thisUpdate, nextUpdate, when it stops being fresh, the reason a revocation gives, and which signer answered. A delegated responder's own CRLs are judged by one `gcert_crl_check` over all of them. CRLs are checked as RFC 5280 6.3 says, over a set of candidate lists for one certificate: see "CRLs". |
 | `gcert_key_from_pkcs8`, `gcert_key_from_pem`, `gcert_key_sign`, `gcert_key_matches`, `gcert_key_public`, `gcert_x509_verify_signature` | A private key and signing by TLS 1.3 scheme (RSA PKCS#1 and PSS, ECDSA P-256/P-384, Ed25519) with DER ECDSA signatures; the matching verify against a certificate; the key's public half, in the form `gcert_x509_issue` takes. The key is wiped on free and on a failed load; an RSA key is round-tripped at load. |
 | `gcert_key_scheme_fits_tls12`, `gcert_key_sign_tls12`, `gcert_x509_verify_signature_tls12` | The same, by TLS 1.2 scheme: see "TLS 1.2 signature schemes" below. |
 | `gcert_x509_san_next`, `gcert_x509_name_attr` | Every subjectAltName entry, strictly, including kinds this library does not interpret; and a name's attributes by kind and index, returned only when the string encoding is one it can vouch for. |
@@ -62,6 +64,159 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_allocator_default`, `gcert_limits_default`, `gcert_result_string`, `gcert_version_string`, `gcert_version_number` | As in every library of the suite. |
 
 The public umbrella is `certificate.h`.
+
+### Revocation: the path check and the store
+
+`gcert_revocation_check_path` is where a caller asks whether a validated
+path is revoked. It takes the path (leaf first, the anchor last), the OCSP
+responses stapled to it, a store, the answers the caller fetched for this
+check, its locally trusted OCSP responders, the policy, a scope and a
+budget, and the caller's clock. It returns a verdict, an outcome for every
+certificate, and the fetch targets for the certificates it could not
+decide. It never fetches, opens a socket or reads a clock.
+
+**Every certificate but the anchor is checked**, each against the next as
+its issuer. That is what NIST SP 800-52r2 sections 3.5.1 and 4.5.1 require
+of a TLS client and server. `GCERT_SCOPE_LEAF` checks the leaf alone, for a
+caller whose CAs publish no status for intermediates, and is documented as
+not meeting those sections. The anchor is trusted input (RFC 5280 6.1) and
+is never checked, even when a list revokes it.
+
+**Every local source is evaluated, and none stops the others.** The staple,
+each response the store holds for the certificate, and each fetched
+response are checked by `gcert_ocsp_check`. The store's CRLs are read
+together by one `gcert_crl_check`, and then again with the fetched lists.
+A fresh good staple therefore cannot hide a revocation the caller already
+loaded. Signature results are remembered, so the extra cost is at most one
+verification per piece of evidence. **Any usable revoked answer wins**
+over every good one. Among several revoked answers the earliest revocation
+wins, then the lesser reason code, then the earlier invalidity date. Among
+good ones the answer that expires last wins. Among unusable ones the most
+actionable reason wins: a responder or CRL issuer whose own status is
+unchecked first, since a fetch repairs it. Ties go to the source
+(staple, store, fetched, local responder) and then to the content, and
+the evidence is evaluated in an order sorted by its bytes. The result
+never depends on the order the caller passed it in.
+
+**The verdict**, from the most severe:
+
+- `GCERT_PATH_REVOKED` when any certificate is shown revoked;
+- `GCERT_PATH_BAD_STAPLE` when any staple is unsatisfactory, even beside
+  a good answer from elsewhere (RFC 6066 section 8 says a client "MUST"
+  abort on one);
+- `GCERT_PATH_UNCHECKED_HARD`, or `GCERT_PATH_UNCHECKED_SOFT` under soft
+  fail, when any certificate in scope has no usable answer;
+- `GCERT_PATH_CHECKED` otherwise.
+
+Each outcome carries its status, the reason when it is unusable, the source
+of the deciding answer, the revocation time, reason code and invalidity
+date, when the answer stops being fresh, and whether a staple was bad and
+why. For `GCERT_REVOCATION_RESPONDER_UNCHECKED` and
+`GCERT_REVOCATION_SIGNER_UNCHECKED` it also carries the certificate in
+question. A staple in one of those two states is not unsatisfactory yet: a
+fetch can still make it usable.
+
+**Two defaults, stated side by side.** A zeroed `GCERT_RevocationPolicy`
+is hard fail: no usable evidence refuses. That is the default for this
+library's direct callers, and it stays. `tls` carries its own mode, an enum
+whose zero value is soft fail, and maps it onto this policy. A caller of
+one should not assume the other's default.
+
+**Fetch targets.** Each certificate left unchecked or with a bad staple
+gets a depth-0 target. The target holds an OCSP request about it (SHA-1
+CertID, as RFC 5019 profiles), then its authorityInfoAccess OCSP URLs, then
+its cRLDistributionPoints URLs, then its freshestCRL URLs: NIST's order,
+OCSP first. A request carries a nonce only when the caller asks for one,
+when the policy requires one, or when a local responder may answer for that
+issuer. RFC 5019 2.1 says a client "SHOULD NOT" send one, and a nonce
+defeats HTTP caching. A delegated responder whose own revocation is
+unchecked (RFC 6960 4.2.2.2.1), or an indirect CRL issuer whose own
+revocation is unchecked (RFC 5280 6.3.3 (f)), adds a depth-1 target: that
+certificate's distribution-point URLs and nothing else. There is no OCSP
+request about a responder, and nothing deeper. An answer for a depth-1
+certificate is judged only as far as the path rules require. A responder
+listed revoked on its CA's list makes the response unusable
+(`GCERT_REVOCATION_RESPONDER`), and a CRL issuer listed revoked makes its
+list unusable, its revocations included (`GCERT_REVOCATION_SIGNER`). Every
+URL is reported as written; only `http:` (the scheme compared without
+regard to case) is marked fetchable, as RFC 5280 4.2.1.13 and RFC 6960
+Appendix A profile. There are at most the non-anchor path length plus one
+depth-1 target per certificate.
+
+**The budget.** `max_revocation_checks` (64 by default) bounds the
+signature verifications one check spends: OCSP responses, CRLs and
+delegated responders' certificates. A verification remembered by the store
+does not count again. When one more would pass the budget, the certificate
+being checked and every one after it are left unchecked with
+`GCERT_REVOCATION_LIMIT`, unless a revocation was already found for it. A
+revocation found within the budget stands, because its signature verified.
+A good answer found within the budget does not, because evidence not yet
+read might revoke. A 32-certificate path with a staple and a delegated
+responder for each is about 96 verifications, so the bound applies to a
+hostile path, not to an ordinary one.
+
+**The store** (`GCERT_RevocationStore`) holds copies of the CRLs and
+responses it is given. Each is parsed and bounds-checked on the way in, so
+input that is malformed or over a limit is refused with nothing stored.
+Insertion does not authenticate. An entry is checked against an issuer the
+first time a check uses it, and the result is remembered for that entry and
+that issuer key (the SHA-256 of its SubjectPublicKeyInfo), at most eight
+keys an entry, so a list used by many checks is verified once. It is not
+stored, with no error:
+
+- evidence already expired;
+- the same bytes a second time (a loaded add of a fetched entry makes it
+  loaded);
+- a CRL whose cRLNumber is not greater than the one held for the same
+  issuer and scope.
+
+The scope is the issuer, the issuingDistributionPoint's bytes, the
+authorityKeyIdentifier, and for a delta its BaseCRLNumber. A greater one
+replaces the one held. Lists without a cRLNumber never supersede one
+another, and responses never do: two responses for one certificate are both
+kept and both read.
+
+Because insertion does not authenticate, a forged list with a greater
+cRLNumber, added directly, would replace a genuine one and then fail its
+signature when used. That is why the path check adds a fetched answer only
+after its signature has verified against the path, and why a caller should
+add what it fetched through the path check rather than directly.
+
+Responses are found by (issuer name hash, issuer key hash, serial) for each
+SingleResponse, under the CertID hash the entry names. CRLs are found by
+issuer, compared as RFC 5280 7.1 compares names, against:
+
+- the certificate's issuer;
+- the cRLIssuer names of its distribution points;
+- the issuers of the pool certificates named there.
+
+An entry expires at its nextUpdate plus `GCERT_REVOCATION_SKEW_DEFAULT`,
+or, with no nextUpdate, at its thisUpdate plus
+`GCERT_REVOCATION_MAX_AGE_DEFAULT`; each response key expires at its own
+SingleResponse's time. A lookup never returns an expired entry, and
+`gcert_revstore_expire` drops them. A check still judges freshness by its
+own policy. It never remembers that an answer was unavailable, so there is
+no negative caching: a failed fetch is the caller's to retry.
+
+**Bounds.** The bounds are `GCERT_Limits::max_store_bytes` (256 MiB, the
+DER plus each list's index) and `max_store_entries` (65,536). Fetched
+entries are evicted least recently used to make room; a lookup counts as a
+use. Loaded entries are never evicted. When loaded entries alone fill the
+store, adding anything is `GCERT_ERR_LIMIT`. Eviction runs only when
+evicting every fetched entry would make enough room, so a refused add
+evicts nothing.
+
+**Threads.** One mutex from cutil guards everything that changes: the
+lists and tables, each entry's reference count, its place in the recency
+order, and its remembered verifications. What never changes once an entry
+is made (its bytes, parsed views, index and keys) is written before the
+entry is published under the mutex. A reader holding a reference then reads
+it without the lock. A lookup takes a reference to each entry it returns,
+and the path check holds those references until it returns. An entry that
+another thread replaces, expires or evicts in the meantime leaves the store
+at once. It is freed when the last reference is dropped. `make test-tsan`
+runs threads adding, expiring, evicting and checking against one store
+under ThreadSanitizer.
 
 ### CRLs
 
@@ -524,8 +679,16 @@ taken away, and treats a leaf and an intermediate as section 4.2.1.10 says;
 a loaded key signs with every scheme that fits it, under both the TLS 1.3 and the TLS 1.2 reading, and is
 refused every scheme that does not; each signature verifies, under the
 reading it was made for, against a certificate issued for the key's public
-half (`gcert_key_public`), and does not verify over another message). The
-seeds of the first seven moved with them. `make fuzz-run-<name>` hands that
+half (`gcert_key_public`), and does not verify over another message).
+`fuzz_revocation_signed` takes the TBS bytes of a CRL or an OCSP response
+(a mode byte chooses, or `GCERT_FUZZ_MODE=crl` or `=ocsp` fixes it), wraps
+them, and signs them with a fixed Ed25519 issuer, so every mutation passes
+the signature and reaches the checks after it. For each input, the path
+check's verdict and outcomes are the same in every order of the evidence.
+Adding a revoked answer never turns a refused path into an accepted one,
+under hard or soft fail. Every value in the result is a documented one. A
+check through the store agrees with one through a fetch on whether the leaf
+is revoked. The seeds of the first seven moved with them. `make fuzz-run-<name>` hands that
 directory to libFuzzer as its corpus, so a campaign writes its own units there
 too.
 
@@ -553,9 +716,9 @@ in these ways:
 
 ## 6. What this library does not hold
 
-A handshake, a socket, a fetch of a CRL or an OCSP response (the request
-and its GET URL are built here; sending it is the caller's), and an
-algorithm.
+A handshake, a socket, a clock, a fetch of a CRL or an OCSP response (the
+request, its GET URL and what to fetch for a path are built here; sending it
+is the caller's), and an algorithm.
 The algorithms are `security`'s, and a new one needs a named caller in writing
 there.
 
@@ -604,18 +767,19 @@ did not stop a list from being used; a non-critical issuingDistributionPoint
 or deltaCRLIndicator was skipped, so a shard or a delta read as a complete
 list and a serial missing from it read as good; scope, reasons, indirect
 lists, deltas and a CRL issuer with its own path were not built; and no
-reason or date was reported).
+reason or date was reported), and the path check with its store
+(`gcert_revocation_check_path`: the caller wrote the loop over the path
+and the sources itself, nothing checked the intermediates, a bad staple
+read as an absent one, and nothing named what to fetch for a responder or a
+CRL issuer whose own status was unchecked).
 
 Open:
 
-1. **Revocation fetching.** This library checks evidence and builds an OCSP
-   request, and does not send it or fetch a CRL. Where to fetch from is
-   reported:
-   `gcert_x509_aia_next`, `gcert_x509_crl_dp_next` and
-   `gcert_crl_freshest_next` give the responder, distribution-point and
-   delta URLs, as written, and `GCERT_REVOCATION_SIGNER_UNCHECKED` names the
-   CRL issuer whose own list is missing. A store that fetches, caches and
-   hands the check its candidates is not built yet.
+1. **Revocation fetching.** This library checks evidence, keeps it in a
+   store, and names what to fetch for a path (`GCERT_RevocationTarget`: an
+   OCSP request and the URLs, and a depth-1 target for a responder or a CRL
+   issuer), and does not send a request or fetch a list. The fetching
+   belongs to the caller (`tls`, for a handshake).
 2. **The operating system's list on macOS** reads `/etc/ssl/cert.pem`, which
    is the system roots as a file, and not the keychain; `TODO(macos)`.
 3. **A constant-time gate for `pbes2.c`.** The padding check there has a

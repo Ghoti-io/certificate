@@ -13,6 +13,7 @@
 
 #include "../../src/core/sec_result.h"
 
+#include <cstring>
 #include <set>
 #include <string>
 
@@ -58,6 +59,16 @@ TEST(Limits, CrlBoundsHaveTheirOwnDefaults) {
   gcert_limits_default(&limits);
   EXPECT_EQ(limits.max_crl_bytes, 64u * 1024u * 1024u);
   EXPECT_EQ(limits.max_crl_entries, 4000000u);
+}
+
+TEST(Limits, TheStoreBoundsHaveTheirOwnDefaults) {
+  GCERT_Limits limits;
+  std::memset(&limits, 0xff, sizeof limits);
+  gcert_limits_default(&limits);
+  EXPECT_EQ(limits.max_store_bytes, GCERT_STORE_BYTES_DEFAULT);
+  EXPECT_EQ(limits.max_store_bytes, 256u * 1024u * 1024u);
+  EXPECT_EQ(limits.max_store_entries, GCERT_STORE_ENTRIES_DEFAULT);
+  EXPECT_EQ(limits.max_store_entries, 65536u);
 }
 
 TEST(Limits, NullDefaultIsIgnored) {

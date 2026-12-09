@@ -1,0 +1,76 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io Certificate.
+ *
+ * Ghoti.io Certificate is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io Certificate is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+ * or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * What the path check (path.c) needs from the single-evidence checks
+ * (revocation.c): the same checks, with every signature verification routed
+ * through the caller, so that a verification can be remembered per piece of
+ * evidence and counted against GCERT_RevocationCheck::max_revocation_checks.
+ * Not a public header; revocation.h documents the behavior.
+ */
+
+#ifndef GHOTI_IO_GCERT_REVOCATION_INT_H
+#define GHOTI_IO_GCERT_REVOCATION_INT_H
+
+#include <ghoti.io/certificate/macros.h>
+
+#include <ghoti.io/certificate/revocation.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Every signature a check verifies, asked of the caller instead. Each
+ * function answers 1 when @p signer's key verifies the signature and 0
+ * otherwise, and may answer 0 without verifying (a budget spent), which the
+ * check reads as a signature that does not verify.
+ */
+typedef struct GCERT_RevHook {
+  void * ctx;
+  int (*crl_sig)(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer);
+  int (*ocsp_sig)(void * ctx, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer);
+  int (*cert_sig)(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer);
+} GCERT_RevHook;
+
+/* gcert_crl_check, with @p hook (NULL: verify directly). */
+GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * issuer,
+    const GCERT_CrlCandidate * crls, size_t count, const GCERT_CrlOptions * opt,
+    int64_t now, const GCERT_RevHook * hook, GCERT_Revocation * out);
+
+/* gcert_ocsp_check, with @p hook (NULL: verify directly). When
+ * @p responder_cands is not NULL, a delegated responder's own revocation is
+ * judged over those candidates (indexed where they have an index) instead of
+ * GCERT_OcspOptions::responder_crls. */
+GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
+    const GCERT_X509 * cert, int64_t now, const GCERT_OcspOptions * opt,
+    const GCERT_CrlCandidate * responder_cands, size_t responder_cand_count,
+    const GCERT_RevHook * hook, GCERT_Revocation * out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GHOTI_IO_GCERT_REVOCATION_INT_H */

@@ -80,6 +80,9 @@ GCERT_Result gcert_crl_lookup(const GCERT_Crl * crl, const GCERT_CrlIndex * inde
     const unsigned char * cert_issuer, size_t cert_issuer_len, const unsigned char * serial,
     size_t serial_len, GCERT_CrlLookup * out);
 
+/* The memory @p index holds, in bytes; 0 for NULL. */
+size_t gcert_crl_index_bytes(const GCERT_CrlIndex * index);
+
 /* A GeneralNames' contents holds a directoryName that is @p name by RFC 5280
  * 7.1. */
 int gcert_crl_names_hold_dn(const unsigned char * names, size_t names_len,

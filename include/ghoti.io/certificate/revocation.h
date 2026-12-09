@@ -21,21 +21,38 @@
 /**
  * @file revocation.h
  *
- * What a verifier does with a CRL or an OCSP response once it has one.
+ * Whether a validated certification path is revoked, and the evidence that
+ * says so.
  *
- * crl.h and ocsp.h read and authenticate the bytes. This file adds the
- * checks that make an answer count: that it is about this certificate's
- * issuer, that the issuer was allowed to sign it, that it is fresh, and
- * that the person who has no answer at all gets a decision the caller chose
- * rather than one the library did. **Fetching stays with the caller**,
- * because fetching is I/O; so does the clock, which is an argument.
+ * **The entry point is ::gcert_revocation_check_path.** It takes the path a
+ * validator accepted (leaf first, the anchor last), the OCSP responses
+ * stapled to it, a ::GCERT_RevocationStore of CRLs and responses held from
+ * earlier, and the answers fetched for this check; it evaluates every one of
+ * them for every certificate but the anchor, and returns one outcome per
+ * certificate, one verdict, and for each certificate left without a usable
+ * answer exactly what to fetch: an OCSP request, and the URLs the
+ * certificate names. **Fetching stays with the caller**, because fetching is
+ * I/O; so does the clock, which is an argument. A caller fetches what the
+ * result names and calls again with the answers.
  *
+ * The verdict tells apart the cases a TLS client must not merge: a
+ * certificate shown revoked; a staple that was offered and is unsatisfactory
+ * (RFC 6066 section 8: the client MUST abort), which refuses in every mode;
+ * and no usable evidence at all, which the policy decides (hard fail by
+ * default, soft fail when the caller chooses it).
+ *
+ * The store (::gcert_revstore_new) keeps CRLs and OCSP responses, the
+ * caller's own and those fetched, until each expires; it is bounded, safe to
+ * share between threads, indexes each CRL once, and remembers each
+ * signature it has verified, so that a multi-megabyte list costs one parse
+ * and one verification however many handshakes read it.
+ *
+ * Below the path check are the checks of one piece of evidence for one
+ * certificate, ::gcert_crl_check and ::gcert_ocsp_check, and the old
+ * reduction of several results to go-or-refuse, ::gcert_revocation_verdict.
  * A check never returns an error for evidence it cannot use. It returns
  * ::GCERT_OK with a ::GCERT_Revocation whose status says GOOD, REVOKED or
- * UNUSABLE and, for the last, why. Only a malformed call is an error. That
- * is so that the decision is made in one place, ::gcert_revocation_verdict,
- * and cannot be made differently by every caller who forgot to look at an
- * error code.
+ * UNUSABLE and, for the last, why. Only a malformed call is an error.
  *
  * CRLs are checked as RFC 5280 6.3.3 says, over a set of candidate lists for
  * one certificate (::gcert_crl_check): the scope an issuingDistributionPoint
@@ -169,7 +186,14 @@ typedef enum GCERT_RevocationReason {
    * issuer's certificate, whose cRLDistributionPoints say what to fetch.
    * The CRL counterpart of ::GCERT_REVOCATION_RESPONDER_UNCHECKED.
    */
-  GCERT_REVOCATION_SIGNER_UNCHECKED
+  GCERT_REVOCATION_SIGNER_UNCHECKED,
+  /**
+   * The path check only (::GCERT_RevocationOutcome::reason): the
+   * certificate was not decided because GCERT_RevocationCheck's
+   * signature-verification budget was spent before its evidence could be
+   * read. Never reported by the single-evidence checks.
+   */
+  GCERT_REVOCATION_LIMIT
 } GCERT_RevocationReason;
 
 /** @brief Which key signed an OCSP response that was used. */
@@ -506,13 +530,22 @@ GCERT_API GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp,
     const GCERT_OcspOptions * opt, GCERT_Revocation * out);
 
 /**
- * @brief Decide, from everything the caller found, whether to go on.
+ * @brief Decide, from the results of single-evidence checks for one
+ * certificate, whether to go on.
  *
  * Any revoked answer refuses. Otherwise any good answer accepts. Otherwise,
  * which is no evidence or none usable, the policy decides: refuse unless
  * ::GCERT_RevocationPolicy::soft_fail. An answer that is merely unusable
  * never outvotes a good one (a stale CRL beside a fresh OCSP response is
  * fine), and never outvotes a revoked one the other way either.
+ *
+ * **What it cannot tell apart.** It sees results, not where they came from,
+ * so a stapled response that is unsatisfactory reads here as no evidence:
+ * under soft fail it accepts, where RFC 6066 section 8 says a client MUST
+ * abort. It also judges one certificate, not a path. A caller with a path,
+ * a staple or a store wants ::gcert_revocation_check_path, whose verdict
+ * keeps a bad staple apart (::GCERT_PATH_BAD_STAPLE); this function stays
+ * for a caller holding single pieces of evidence it judged itself.
  *
  * @param evidence @p count results from the check functions; NULL only when
  *   @p count is 0, which is the caller having found nothing.
@@ -522,6 +555,444 @@ GCERT_API GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp,
  */
 GCERT_API GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidence,
     size_t count, const GCERT_RevocationPolicy * policy);
+
+/* --- The evidence store ---------------------------------------------------- */
+
+/**
+ * @brief A store of CRLs and OCSP responses, shared across checks and
+ *   threads. Opaque; made by ::gcert_revstore_new, freed by
+ *   ::gcert_revstore_free, read by ::gcert_revocation_check_path.
+ *
+ * **What it holds.** Copies of the bytes it is given, each parsed and
+ * bounds-checked on the way in (a CRL with ::gcert_crl_parse and indexed with
+ * ::gcert_crl_index_build; a response with ::gcert_ocsp_parse and its
+ * SingleResponses read), so a malformed one is refused with nothing stored.
+ * Insertion does not authenticate: an entry is checked against an issuer the
+ * first time a check uses it, and the outcome is remembered for that entry and
+ * that issuer key, so each signature is verified once per entry and key,
+ * not once per use.
+ *
+ * **Keys.** An OCSP response is found by (issuer name hash, issuer key hash,
+ * serial) for each SingleResponse it carries, under the CertID hash that
+ * entry names; a CRL by its issuer (names compared as RFC 5280 7.1 compares
+ * them), which a lookup matches against the certificate's issuer, the
+ * cRLIssuer names of its distribution points, and the issuers of the CRL
+ * issuers the check may use. CRLs of one issuer and one scope (the issuer,
+ * the issuingDistributionPoint's bytes, the authorityKeyIdentifier, and for a
+ * delta its BaseCRLNumber) supersede each other by cRLNumber: see
+ * ::gcert_revstore_add_crl.
+ *
+ * **Expiry.** An entry expires at its nextUpdate plus
+ * ::GCERT_REVOCATION_SKEW_DEFAULT, or without one at its thisUpdate plus
+ * ::GCERT_REVOCATION_MAX_AGE_DEFAULT (an OCSP response's keys each at their
+ * own SingleResponse's). A lookup never returns an expired entry, and
+ * ::gcert_revstore_expire drops them. A check still judges freshness by its
+ * own policy, so a policy with a longer skew or age than the defaults is
+ * held to the store's shorter keeping.
+ *
+ * **Bounds.** GCERT_Limits::max_store_bytes and ::max_store_entries. Fetched
+ * entries are evicted least recently used to make room; loaded entries are
+ * never evicted, and past the bound adding one is ::GCERT_ERR_LIMIT.
+ *
+ * **What it never holds.** An answer of "unavailable": a failed fetch is the
+ * caller's to remember and retry. A revoked answer is kept until its own
+ * expiry, like a good one, since a certificateHold can be lifted.
+ *
+ * **Threads.** Every function may be called from several threads at once on
+ * one store. A check takes a reference to each entry it reads, so an entry
+ * replaced, expired or evicted by another thread meanwhile is freed only
+ * when the last reader is done with it.
+ */
+typedef struct GCERT_RevocationStore GCERT_RevocationStore;
+
+/** ::gcert_revstore_add_crl, ::gcert_revstore_add_ocsp: evidence the caller
+ *  configured, never evicted. */
+#define GCERT_STORE_LOADED 1u
+
+/** ::gcert_revstore_add_crl, ::gcert_revstore_add_ocsp: evidence fetched, evicted
+ *  least recently used to make room. */
+#define GCERT_STORE_FETCHED 2u
+
+/** @brief What a store holds; see ::gcert_revstore_stats. */
+typedef struct GCERT_RevocationStoreStats {
+  size_t entries;   ///< Entries held, expired ones not yet dropped included.
+  size_t bytes;     ///< Bytes counted against GCERT_Limits::max_store_bytes.
+  size_t loaded;    ///< How many of @p entries are ::GCERT_STORE_LOADED.
+  size_t evicted;   ///< Fetched entries evicted to make room, since the store was made.
+} GCERT_RevocationStoreStats;
+
+/**
+ * @brief Make an empty store.
+ *
+ * @param limits NULL for the defaults; GCERT_Limits::max_store_bytes,
+ *   ::max_store_entries, ::max_crl_bytes, ::max_crl_entries and
+ *   ::max_ocsp_singles are read now and kept.
+ * @param alloc NULL for ::gcert_allocator_default; everything the store holds
+ *   comes from it.
+ * @param out Receives the store; NULL on any result but ::GCERT_OK.
+ * @return ::GCERT_OK, ::GCERT_ERR_OOM, ::GCERT_ERR_INTERNAL (the mutex could
+ *   not be made), or ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_revstore_new(const GCERT_Limits * limits,
+    const GCERT_Allocator * alloc, GCERT_RevocationStore ** out);
+
+/**
+ * @brief Free a store and every entry no check is reading. NULL is ignored.
+ * No other call on the store may be running or start.
+ */
+GCERT_API void gcert_revstore_free(GCERT_RevocationStore * store);
+
+/**
+ * @brief Add a CRL, complete or delta.
+ *
+ * The list is parsed and indexed; ::GCERT_ERR_CORRUPT, ::GCERT_ERR_LIMIT and
+ * ::GCERT_ERR_UNSUPPORTED from either leave nothing stored. A list with a
+ * critical extension this library does not understand is stored (the check
+ * refuses to use it, as it would refuse it from anywhere). Then, with
+ * @p *stored set to 0 and ::GCERT_OK returned, it is not stored when:
+ * - it is already expired at @p now;
+ * - the same bytes are held already (one entry: a ::GCERT_STORE_LOADED add
+ *   of a held fetched entry makes it loaded);
+ * - a list of the same issuer and scope (see ::GCERT_RevocationStore) with an
+ *   equal or greater cRLNumber is held.
+ *
+ * A list of the same issuer and scope with a lesser cRLNumber is replaced by
+ * this one, which is loaded if either was. Lists without a cRLNumber never
+ * supersede or replace one another.
+ *
+ * **Add what was fetched through ::gcert_revocation_check_path.** Insertion
+ * does not authenticate, so a forged list with a greater cRLNumber, added
+ * here directly, replaces a genuine one and then fails its signature check
+ * when used. The path check stores a fetched answer only once its signature
+ * has verified against the path.
+ *
+ * @param origin ::GCERT_STORE_LOADED or ::GCERT_STORE_FETCHED.
+ * @param now The caller's clock, for expiry.
+ * @param stored NULL, or receives 1 when the list was stored and 0 when not.
+ * @return ::GCERT_OK; the parse's or the index's failure; ::GCERT_ERR_LIMIT
+ *   past the store's bounds when nothing can be evicted to make room;
+ *   ::GCERT_ERR_OOM; or ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_revstore_add_crl(GCERT_RevocationStore * store,
+    const void * der, size_t len, unsigned origin, int64_t now, int * stored);
+
+/**
+ * @brief Add an OCSP response.
+ *
+ * The response is parsed and every SingleResponse read (at most
+ * GCERT_Limits::max_ocsp_singles, or ::GCERT_ERR_LIMIT); a failure leaves
+ * nothing stored. It is not stored, with @p *stored 0 and ::GCERT_OK, when
+ * every SingleResponse is already expired at @p now, or the same bytes are
+ * held already. Responses never supersede one another: two for one
+ * certificate are both kept, each until its own expiry, and a check reads
+ * them all.
+ *
+ * @return As ::gcert_revstore_add_crl.
+ */
+GCERT_API GCERT_Result gcert_revstore_add_ocsp(GCERT_RevocationStore * store,
+    const void * der, size_t len, unsigned origin, int64_t now, int * stored);
+
+/**
+ * @brief Drop every entry expired at @p now, loaded or fetched.
+ *
+ * @return How many were dropped; 0 for a NULL store.
+ */
+GCERT_API size_t gcert_revstore_expire(GCERT_RevocationStore * store, int64_t now);
+
+/**
+ * @brief Report what @p store holds, at one instant.
+ *
+ * @return ::GCERT_OK, or ::GCERT_ERR_INVALID for a NULL argument.
+ */
+GCERT_API GCERT_Result gcert_revstore_stats(GCERT_RevocationStore * store,
+    GCERT_RevocationStoreStats * out);
+
+/* --- The path check ---------------------------------------------------------- */
+
+/** Default for GCERT_RevocationCheck::max_revocation_checks. */
+#define GCERT_REVOCATION_CHECKS_DEFAULT 64u
+
+/** Most answers GCERT_RevocationCheck::staples and ::fetched may each hold. */
+#define GCERT_REVOCATION_ANSWERS_MAX 256u
+
+/** @brief Which certificates of a path are checked. */
+typedef enum GCERT_RevocationScope {
+  /**
+   * Every certificate but the anchor (the default), as NIST SP 800-52r2
+   * sections 3.5.1 and 4.5.1 require.
+   */
+  GCERT_SCOPE_PATH = 0,
+  /**
+   * The leaf only. This does **not** meet NIST SP 800-52r2 3.5.1 or 4.5.1;
+   * it is for callers whose CAs publish no status for intermediates. The
+   * intermediates are reported ::GCERT_OUTCOME_NOT_CHECKED.
+   */
+  GCERT_SCOPE_LEAF
+} GCERT_RevocationScope;
+
+/** GCERT_RevocationAnswer::kind: an OCSP response. */
+#define GCERT_EVIDENCE_OCSP 1u
+/** GCERT_RevocationAnswer::kind: a CRL, complete or delta. */
+#define GCERT_EVIDENCE_CRL 2u
+
+/** @brief One piece of evidence handed to the path check: a staple, or an
+ *  answer fetched for this check. */
+typedef struct GCERT_RevocationAnswer {
+  size_t position;             ///< The path position it was obtained for; a staple's certificate. Below GCERT_RevocationCheck::path_len.
+  unsigned kind;               ///< ::GCERT_EVIDENCE_OCSP or ::GCERT_EVIDENCE_CRL (a staple is always OCSP).
+  const unsigned char * der;   ///< The bytes; read only during the call.
+  size_t len;                  ///< Their length.
+  const unsigned char * nonce; ///< A fetched OCSP answer: the nonce of the request it answers (GCERT_RevocationTarget::nonce), which it must echo; NULL for none. Ignored for anything else.
+  size_t nonce_len;            ///< Length of @p nonce, 1 to ::GCERT_OCSP_NONCE_MAX; 0 when @p nonce is NULL.
+} GCERT_RevocationAnswer;
+
+/**
+ * @brief Everything ::gcert_revocation_check_path is told. Zeroed, every
+ *   optional field is its default.
+ */
+typedef struct GCERT_RevocationCheck {
+  /**
+   * The validated path, leaf first and the trust anchor last, each parsed
+   * with ::gcert_x509_parse so that GCERT_X509::der is set. Each certificate
+   * is checked against the next as its issuer; the anchor is never checked.
+   * 1 to ::GCERT_X509_CHAIN_MAX + 2 certificates.
+   */
+  const GCERT_X509 * path;
+  size_t path_len;
+  const GCERT_RevocationAnswer * staples; ///< OCSP responses stapled to the path, at most one per position; NULL only when @p staple_count is 0.
+  size_t staple_count;
+  GCERT_RevocationStore * store;          ///< NULL for none; otherwise read, and fetched answers are added to it.
+  const GCERT_RevocationAnswer * fetched; ///< Answers the caller fetched for this check; NULL only when @p fetched_count is 0.
+  size_t fetched_count;
+  const GCERT_OcspLocalResponder * local_responders; ///< Locally trusted OCSP responders (RFC 6960 4.2.2.2); NULL only when @p local_count is 0.
+  size_t local_count;
+  const GCERT_RevocationPolicy * policy;  ///< NULL for the defaults: hard fail.
+  GCERT_RevocationScope scope;            ///< ::GCERT_SCOPE_PATH (0, the default) or ::GCERT_SCOPE_LEAF.
+  /**
+   * Most signature verifications the check may spend: OCSP responses, CRLs
+   * and delegated responders' certificates, each counted once per entry and
+   * issuer key and not again when the store remembers it. 0 is
+   * ::GCERT_REVOCATION_CHECKS_DEFAULT. When a verification would pass it,
+   * the certificate being checked and every one after it are left
+   * ::GCERT_OUTCOME_UNCHECKED with ::GCERT_REVOCATION_LIMIT, unless a
+   * revocation was already found for it. This is a bound on a hostile path
+   * (32 certificates, each with a staple and a delegated responder, is about
+   * 96 verifications), never a truncation that reads as checked.
+   */
+  uint32_t max_revocation_checks;
+  /**
+   * Nonzero: every OCSP request the result names carries a fresh
+   * ::GCERT_OCSP_NONCE_LEN-octet nonce. Without it a request carries one only
+   * when GCERT_RevocationPolicy::require_nonce is set or a local responder
+   * may answer for the certificate's issuer: RFC 5019 2.1 says a client
+   * "SHOULD NOT" send one, and a nonce defeats HTTP caching.
+   */
+  int nonce;
+  /**
+   * Certificates (DER) a CRL issuer and its path may be found among, beside
+   * the path's own (RFC 5280 6.3.3 (f); see ::gcert_crl_check): an indirect
+   * CRL's issuer, or a CA's other CRL-signing key. NULL only when
+   * @p pool_count is 0. With the path's non-anchor certificates, at most
+   * GCERT_Limits::max_chain_pool.
+   */
+  const void * const * pool;
+  const size_t * pool_lens;
+  size_t pool_count;
+  const GCERT_Limits * limits;            ///< NULL for the defaults.
+  const GCERT_Allocator * alloc;          ///< NULL for ::gcert_allocator_default; the result and the check's working memory come from it.
+} GCERT_RevocationCheck;
+
+/** @brief What was decided about one certificate. */
+typedef enum GCERT_OutcomeStatus {
+  GCERT_OUTCOME_UNCHECKED = 0,  ///< No usable evidence; ::GCERT_RevocationOutcome::reason says why, ::GCERT_REVOCATION_NONE when there was none at all.
+  GCERT_OUTCOME_GOOD,           ///< Usable evidence says not revoked, and none says revoked.
+  GCERT_OUTCOME_REVOKED,        ///< Usable evidence says revoked.
+  GCERT_OUTCOME_BAD_STAPLE,     ///< No usable evidence, and the staple offered for it is unsatisfactory.
+  GCERT_OUTCOME_NOT_CHECKED     ///< Outside the check: the anchor, or an intermediate under ::GCERT_SCOPE_LEAF.
+} GCERT_OutcomeStatus;
+
+/** @brief Where the deciding evidence came from. */
+typedef enum GCERT_EvidenceSource {
+  GCERT_SOURCE_NONE = 0,        ///< No evidence decided.
+  GCERT_SOURCE_STAPLE,          ///< A staple.
+  GCERT_SOURCE_STORE,           ///< The store.
+  GCERT_SOURCE_FETCHED,         ///< An answer fetched for this check (for CRLs, the fetched lists read together with the store's).
+  GCERT_SOURCE_LOCAL_RESPONDER  ///< An OCSP response signed by a locally trusted responder, from whichever of the three.
+} GCERT_EvidenceSource;
+
+/**
+ * @brief The outcome for one certificate of the path.
+ *
+ * Every local source is read: the staple, the store and the fetched answers.
+ * **Any usable revoked answer wins**, whatever else says good; otherwise any
+ * usable good answer makes the certificate good. Among several revoked
+ * answers the earliest revocation, then the lesser reason code, then the
+ * earlier invalidity date decides; among several good ones, the one that
+ * expires last; among unusable ones, the most actionable reason
+ * (::GCERT_REVOCATION_RESPONDER_UNCHECKED and
+ * ::GCERT_REVOCATION_SIGNER_UNCHECKED first, since a fetch makes them usable).
+ * Ties go to the source in the order of ::GCERT_EvidenceSource, then by
+ * content, so the outcome never depends on the order of the evidence.
+ */
+typedef struct GCERT_RevocationOutcome {
+  GCERT_OutcomeStatus status;
+  GCERT_RevocationReason reason;  ///< When no evidence is usable, why; ::GCERT_REVOCATION_NONE otherwise, and when there was no evidence.
+  GCERT_EvidenceSource source;    ///< Where the deciding evidence came from: for GOOD and REVOKED the usable answer, otherwise the answer whose reason is reported.
+  int64_t revoked_at;             ///< REVOKED: the revocation time; 0 otherwise or when unknown.
+  int reason_code;                ///< REVOKED: the CRLReason, or ::GCERT_REVOCATION_NO_REASON.
+  int64_t invalidity_date;        ///< REVOKED by a CRL entry with an invalidityDate: that date; 0 otherwise.
+  int64_t expires;                ///< When the deciding evidence stops being fresh; 0 when none decided.
+  /**
+   * 1 when a staple was offered for this certificate and is unsatisfactory:
+   * unparseable, a bad signature, not about this certificate, stale, not yet
+   * valid, unknown, or unusable for any other reason but two. Reported
+   * whatever the status, a good or revoked answer from elsewhere included.
+   * The two are ::GCERT_REVOCATION_RESPONDER_UNCHECKED and
+   * ::GCERT_REVOCATION_SIGNER_UNCHECKED: a fetch can still make such a
+   * staple usable, so it is reported as the certificate's reason with a
+   * depth-1 target, not as unsatisfactory. A staple left unread because the
+   * check passed GCERT_RevocationCheck::max_revocation_checks is not
+   * unsatisfactory either.
+   */
+  int bad_staple;
+  GCERT_RevocationReason staple_reason; ///< Why the staple is unsatisfactory, when @p bad_staple.
+  /**
+   * With ::GCERT_REVOCATION_RESPONDER_UNCHECKED or
+   * ::GCERT_REVOCATION_SIGNER_UNCHECKED (and ::GCERT_REVOCATION_RESPONDER
+   * when a CRL revoked the responder): the certificate whose own revocation
+   * is in question, as DER owned by the result. Otherwise NULL.
+   */
+  const unsigned char * responder;
+  size_t responder_len;
+} GCERT_RevocationOutcome;
+
+/** GCERT_RevocationUrl::kind: from authorityInfoAccess id-ad-ocsp. */
+#define GCERT_URL_OCSP 1u
+/** GCERT_RevocationUrl::kind: from cRLDistributionPoints. */
+#define GCERT_URL_CRL 2u
+/** GCERT_RevocationUrl::kind: from freshestCRL (a delta CRL). */
+#define GCERT_URL_DELTA_CRL 3u
+
+/** @brief One URL to fetch from, as the certificate wrote it. */
+typedef struct GCERT_RevocationUrl {
+  unsigned kind;      ///< ::GCERT_URL_OCSP, ::GCERT_URL_CRL or ::GCERT_URL_DELTA_CRL.
+  const char * url;   ///< The URL's bytes, owned by the result; not NUL-terminated.
+  size_t len;         ///< Their length.
+  /**
+   * 1 for an `http:` URL (the scheme compared without regard to case), the
+   * only scheme RFC 5280 4.2.1.13 and RFC 6960 Appendix A profile for this.
+   * 0 for any other (`ldap:`, `https:`, ...), reported as written and never
+   * to be fetched by a caller that follows this library's contract.
+   */
+  int fetchable;
+} GCERT_RevocationUrl;
+
+/**
+ * @brief What to fetch for one certificate left without a usable answer.
+ *
+ * **Depth 0** is about the path certificate at @p position: the OCSP request
+ * for it (built by ::gcert_ocsp_request_build with a SHA-1 CertID, and a
+ * nonce as GCERT_RevocationCheck::nonce says), then its authorityInfoAccess
+ * OCSP URLs, then its cRLDistributionPoints URLs, then its freshestCRL URLs:
+ * NIST's order, OCSP first. **Depth 1** is about the certificate an answer for
+ * @p position depends on: a delegated OCSP responder whose own revocation is
+ * unchecked (RFC 6960 4.2.2.2.1), or a CRL issuer's (RFC 5280 6.3.3 (f)).
+ * Its cRLDistributionPoints URLs are the target, never an OCSP request about
+ * it, and never anything deeper. URLs come only from certificates on the
+ * validated path and, at depth 1, from the responder or CRL issuer that
+ * path's issuer certified. Every pointer is owned by the result.
+ */
+typedef struct GCERT_RevocationTarget {
+  size_t position;                 ///< The path position the target serves.
+  int depth;                       ///< 0 or 1, as above.
+  const unsigned char * cert;      ///< The certificate the target is about, DER.
+  size_t cert_len;
+  const unsigned char * request;   ///< Depth 0: the OCSP request, DER, for POST or ::gcert_ocsp_request_url; NULL at depth 1, or when it could not be built.
+  size_t request_len;
+  const unsigned char * nonce;     ///< The request's nonce, to hand back as GCERT_RevocationAnswer::nonce; NULL when it has none.
+  size_t nonce_len;
+  const GCERT_RevocationUrl * urls; ///< In the order above; NULL when @p url_count is 0.
+  size_t url_count;
+} GCERT_RevocationTarget;
+
+/** @brief The path's verdict. */
+typedef enum GCERT_PathVerdict {
+  GCERT_PATH_CHECKED = 0,       ///< Every certificate in scope is good. Go on.
+  GCERT_PATH_UNCHECKED_SOFT,    ///< None revoked and no staple bad, and some certificate has no usable evidence; soft fail goes on, reporting it.
+  GCERT_PATH_REVOKED,           ///< Some certificate is shown revoked. Refuse, in every mode.
+  GCERT_PATH_BAD_STAPLE,        ///< None revoked, and some staple is unsatisfactory (RFC 6066 section 8). Refuse, in every mode.
+  GCERT_PATH_UNCHECKED_HARD     ///< As ::GCERT_PATH_UNCHECKED_SOFT, under hard fail. Refuse.
+} GCERT_PathVerdict;
+
+/**
+ * @brief The result of ::gcert_revocation_check_path, allocated by it and
+ *   freed by ::gcert_revocation_result_free. Read-only to the caller; every
+ *   pointer in it is owned by it.
+ */
+typedef struct GCERT_RevocationResult {
+  GCERT_PathVerdict verdict;
+  const GCERT_RevocationOutcome * outcomes; ///< One per path certificate, in path order, the anchor included.
+  size_t outcome_count;                     ///< GCERT_RevocationCheck::path_len.
+  const GCERT_RevocationTarget * targets;   ///< What to fetch; at most the non-anchor path length plus one depth-1 target per certificate. NULL when @p target_count is 0.
+  size_t target_count;
+  uint32_t checks;                          ///< Signature verifications this check spent.
+} GCERT_RevocationResult;
+
+/**
+ * @brief Check a validated path's revocation status.
+ *
+ * For each certificate in scope (every one but the anchor, or the leaf under
+ * ::GCERT_SCOPE_LEAF), with the next certificate as its issuer, every local
+ * source is evaluated, and none of them stops the others:
+ *
+ * 1. **The staple** for its position, by ::gcert_ocsp_check with the local
+ *    responders and with the CRLs of steps 2 and 3 for a delegated
+ *    responder's own status.
+ * 2. **The store**: each OCSP response it holds for the certificate, checked
+ *    the same way; and the CRLs it holds for the issuers that matter, read
+ *    together by one ::gcert_crl_check (with the path's own certificates and
+ *    GCERT_RevocationCheck::pool as the pool, and the path's anchor).
+ * 3. **The fetched answers**: each OCSP response fetched for this position,
+ *    checked against the nonce its request carried; and every fetched CRL,
+ *    read together with the store's by a second ::gcert_crl_check.
+ *
+ * The answers are combined as ::GCERT_RevocationOutcome says. Then the
+ * verdict, from the most severe: any certificate REVOKED is
+ * ::GCERT_PATH_REVOKED; any bad staple (even beside a good answer) is
+ * ::GCERT_PATH_BAD_STAPLE; any certificate in scope without a usable answer
+ * is ::GCERT_PATH_UNCHECKED_HARD, or ::GCERT_PATH_UNCHECKED_SOFT under
+ * GCERT_RevocationPolicy::soft_fail; otherwise ::GCERT_PATH_CHECKED. A
+ * certificate whose check passed GCERT_RevocationCheck::max_revocation_checks
+ * counts as without a usable answer.
+ *
+ * For each certificate in scope left UNCHECKED or BAD_STAPLE the result
+ * names what to fetch (::GCERT_RevocationTarget), a depth-1 target too when
+ * the reported reason is ::GCERT_REVOCATION_RESPONDER_UNCHECKED or
+ * ::GCERT_REVOCATION_SIGNER_UNCHECKED. A fetched answer whose signature
+ * verified against the path is added to the store as
+ * ::GCERT_STORE_FETCHED; one the store refuses (expired, superseded, past
+ * its bounds) is not an error.
+ *
+ * The library never fetches and has no clock: @p now is the caller's.
+ *
+ * @param in What to check. Not NULL.
+ * @param now The caller's clock, in seconds since 1970-01-01 UTC.
+ * @param out Receives the result; NULL on any result but ::GCERT_OK.
+ * @return ::GCERT_OK, whatever the verdict; ::GCERT_ERR_LIMIT for a path
+ *   longer than ::GCERT_X509_CHAIN_MAX + 2, more than
+ *   ::GCERT_REVOCATION_ANSWERS_MAX staples or fetched answers, or a pool
+ *   past GCERT_Limits::max_chain_pool; ::GCERT_ERR_OOM; ::GCERT_ERR_INTERNAL
+ *   when a hash fails; or ::GCERT_ERR_INVALID for a malformed call (a NULL
+ *   argument, a count without its array, a certificate without
+ *   GCERT_X509::der, a position past the path, two staples for one position,
+ *   a staple that is not OCSP, an unknown kind or scope, or a nonce longer
+ *   than ::GCERT_OCSP_NONCE_MAX).
+ */
+GCERT_API GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in,
+    int64_t now, GCERT_RevocationResult ** out);
+
+/** @brief Free a result. NULL is ignored. */
+GCERT_API void gcert_revocation_result_free(GCERT_RevocationResult * result);
 
 #ifdef __cplusplus
 }

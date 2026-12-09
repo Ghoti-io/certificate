@@ -43,6 +43,7 @@
 #include "../core/sec_result.h"
 #include "../x509/crl_int.h"
 #include "../x509/ocsp_int.h"
+#include "revocation_int.h"
 
 #include <stdint.h>
 
@@ -225,6 +226,7 @@ typedef struct Ctx {
   GCERT_X509 anchor;
   int anchor_parsed;          /* 0 not yet, 1 parsed, -1 does not parse */
   PoolCert * pool;
+  const GCERT_RevHook * hook; /* every signature verification, or NULL */
   GCERT_Result error;         /* GCERT_ERR_OOM or _INVALID: ends the check */
 } Ctx;
 
@@ -592,7 +594,8 @@ static int signed_by(Ctx * c, size_t i, const GCERT_X509 * x) {
   Memo * m = &c->memo[i];
   if (m->sig_by != x) {
     m->sig_by = x;
-    m->sig_ok = gcert_crl_signed_by(c->crls[i].crl, x) == GCERT_OK;
+    m->sig_ok = c->hook != NULL ? c->hook->crl_sig(c->hook->ctx, c->crls[i].crl, x)
+                                : gcert_crl_signed_by(c->crls[i].crl, x) == GCERT_OK;
   }
   return m->sig_ok;
 }
@@ -1073,6 +1076,12 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
 GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509 * issuer,
     const GCERT_CrlCandidate * crls, size_t count, const GCERT_CrlOptions * opt,
     int64_t now, GCERT_Revocation * out) {
+  return gcert_crl_check_hook(cert, issuer, crls, count, opt, now, NULL, out);
+}
+
+GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * issuer,
+    const GCERT_CrlCandidate * crls, size_t count, const GCERT_CrlOptions * opt,
+    int64_t now, const GCERT_RevHook * hook, GCERT_Revocation * out) {
   Ctx c;
   GCERT_CrlOptions none;
   GCERT_Result r;
@@ -1105,6 +1114,7 @@ GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509 * issuer,
   c.count = count;
   c.opt = opt;
   c.now = now;
+  c.hook = hook;
   c.error = GCERT_OK;
   resolve(opt->policy, &c.p);
   gcert_limits_default(&c.lim);
@@ -1205,16 +1215,28 @@ static int in_force(const GCERT_X509 * c, int64_t now, int64_t skew) {
   return !past(c->not_before, now, skew) && !past(now, c->not_after, skew);
 }
 
+/* Did @p signer's key sign @p ocsp, asked of @p hook when there is one. */
+static int ocsp_sig(const GCERT_RevHook * hook, const GCERT_Ocsp * ocsp,
+    const GCERT_X509 * signer) {
+  return hook != NULL ? hook->ocsp_sig(hook->ctx, ocsp, signer)
+                      : gcert_ocsp_signed_by(ocsp, signer) == GCERT_OK;
+}
+
 /* RFC 6960 4.2.2.2, the third criterion: issued directly by the CA that
- * issued the certificate in question, for OCSP signing. */
+ * issued the certificate in question, for OCSP signing. The signature is
+ * checked last, so that a certificate that fails a cheaper test costs no
+ * verification. */
 static int delegated_ok(const GCERT_X509 * r, const GCERT_X509 * issuer, int64_t now,
-    int64_t skew) {
-  return r->tbs != NULL && gcert_x509_signed_by(r, issuer) == GCERT_OK &&
-      r->issuer != NULL &&
-      gcert_dn_same(r->issuer, r->issuer_len, issuer->subject, issuer->subject_len) &&
-      r->eku_set && (r->eku & GCERT_X509_EKU_OCSP_SIGNING) != 0 &&
-      (!r->key_usage_set || (r->key_usage & GCERT_X509_KU_DIGITAL_SIGNATURE) != 0) &&
-      in_force(r, now, skew);
+    int64_t skew, const GCERT_RevHook * hook) {
+  if (r->tbs == NULL || r->issuer == NULL ||
+      !gcert_dn_same(r->issuer, r->issuer_len, issuer->subject, issuer->subject_len) ||
+      !r->eku_set || (r->eku & GCERT_X509_EKU_OCSP_SIGNING) == 0 ||
+      (r->key_usage_set && (r->key_usage & GCERT_X509_KU_DIGITAL_SIGNATURE) == 0) ||
+      !in_force(r, now, skew)) {
+    return 0;
+  }
+  return hook != NULL ? hook->cert_sig(hook->ctx, r, issuer)
+                      : gcert_x509_signed_by(r, issuer) == GCERT_OK;
 }
 
 static int same_tbs(const GCERT_X509 * a, const GCERT_X509 * b) {
@@ -1228,8 +1250,8 @@ static int same_tbs(const GCERT_X509 * a, const GCERT_X509 * b) {
  * `certs` when that is the signer, so @p *signer can point at it. */
 static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
     int64_t now, const GCERT_OcspOptions * opt, const GCERT_RevocationPolicy * p,
-    uint32_t max_certs, GCERT_X509 * held, const GCERT_X509 ** signer,
-    GCERT_OcspSigner * kind, GCERT_RevocationReason * why) {
+    uint32_t max_certs, const GCERT_RevHook * hook, GCERT_X509 * held,
+    const GCERT_X509 ** signer, GCERT_OcspSigner * kind, GCERT_RevocationReason * why) {
   int qualified = 0;
   int cannot_sign = 0;
   int named;
@@ -1251,7 +1273,7 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
       continue;
     }
     qualified = 1;
-    if (gcert_ocsp_signed_by(ocsp, lr->responder) == GCERT_OK) {
+    if (ocsp_sig(hook, ocsp, lr->responder)) {
       *signer = lr->responder;
       *kind = GCERT_OCSP_SIGNER_LOCAL;
       return GCERT_OK;
@@ -1266,7 +1288,7 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
       cannot_sign = 1;
     } else {
       qualified = 1;
-      if (gcert_ocsp_signed_by(ocsp, issuer) == GCERT_OK) {
+      if (ocsp_sig(hook, ocsp, issuer)) {
         *signer = issuer;
         *kind = GCERT_OCSP_SIGNER_ISSUER;
         return GCERT_OK;
@@ -1278,9 +1300,9 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
     if (named < 0) {
       return GCERT_ERR_INTERNAL;
     }
-    if (named && delegated_ok(opt->responder, issuer, now, p->clock_skew)) {
+    if (named && delegated_ok(opt->responder, issuer, now, p->clock_skew, hook)) {
       qualified = 1;
-      if (gcert_ocsp_signed_by(ocsp, opt->responder) == GCERT_OK) {
+      if (ocsp_sig(hook, ocsp, opt->responder)) {
         *signer = opt->responder;
         *kind = GCERT_OCSP_SIGNER_DELEGATED;
         return GCERT_OK;
@@ -1309,9 +1331,9 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
         if (named < 0) {
           return GCERT_ERR_INTERNAL;
         }
-        if (named && delegated_ok(held, issuer, now, p->clock_skew)) {
+        if (named && delegated_ok(held, issuer, now, p->clock_skew, hook)) {
           qualified = 1;
-          if (gcert_ocsp_signed_by(ocsp, held) == GCERT_OK) {
+          if (ocsp_sig(hook, ocsp, held)) {
             *signer = held;
             *kind = GCERT_OCSP_SIGNER_DELEGATED;
             return GCERT_OK;
@@ -1329,6 +1351,13 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
 GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
     const GCERT_X509 * cert, int64_t now, const GCERT_OcspOptions * opt,
     GCERT_Revocation * out) {
+  return gcert_ocsp_check_hook(ocsp, issuer, cert, now, opt, NULL, 0, NULL, out);
+}
+
+GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
+    const GCERT_X509 * cert, int64_t now, const GCERT_OcspOptions * opt,
+    const GCERT_CrlCandidate * responder_cands, size_t responder_cand_count,
+    const GCERT_RevHook * hook, GCERT_Revocation * out) {
   GCERT_RevocationPolicy p;
   GCERT_Limits lim;
   GCERT_RevocationReason why;
@@ -1359,7 +1388,8 @@ GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer
   }
   unusable(out, GCERT_REVOCATION_MALFORMED);
   if (ocsp == NULL || issuer == NULL || cert == NULL || cert->serial == NULL ||
-      issuer->key_bits == NULL || issuer->subject == NULL || cert->issuer == NULL) {
+      issuer->key_bits == NULL || issuer->subject == NULL || cert->issuer == NULL ||
+      (responder_cands == NULL && responder_cand_count != 0)) {
     return GCERT_ERR_INVALID;
   }
   if (opt != NULL) {
@@ -1406,8 +1436,8 @@ GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer
   }
 
   /* 2. Who signed it, and may they. */
-  result = choose_signer(ocsp, issuer, now, opt, &p, lim.max_ocsp_certs, &held, &signer,
-      &kind, &why);
+  result = choose_signer(ocsp, issuer, now, opt, &p, lim.max_ocsp_certs, hook, &held,
+      &signer, &kind, &why);
   if (result != GCERT_OK) {
     unusable(out, GCERT_REVOCATION_MALFORMED);
     return result == GCERT_ERR_LIMIT || result == GCERT_ERR_INTERNAL ? result : GCERT_OK;
@@ -1422,32 +1452,38 @@ GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer
    * the second is the path's business. */
   if (kind == GCERT_OCSP_SIGNER_DELEGATED && !signer->ocsp_nocheck) {
     int good = 0;
-    if (opt != NULL && opt->responder_crl_count != 0) {
+    size_t ncands = responder_cands != NULL ? responder_cand_count
+                  : opt != NULL ? opt->responder_crl_count : 0;
+    if (ncands != 0) {
       const GCERT_Allocator * a = gcert_allocator_default();
-      GCERT_CrlCandidate * cands;
+      GCERT_CrlCandidate * cands = NULL;
       GCERT_Revocation verdict;
       GCERT_CrlOptions copt;
       /* One check over every list, so that a delta, or partitions by
        * reason, are read together as for any certificate. */
-      if (opt->responder_crl_count > ((size_t)-1) / sizeof *cands) {
-        unusable(out, GCERT_REVOCATION_MALFORMED);
-        return GCERT_ERR_LIMIT;
-      }
-      cands = (GCERT_CrlCandidate *)a->calloc_fn(a->ctx, opt->responder_crl_count,
-          sizeof *cands);
-      if (cands == NULL) {
-        unusable(out, GCERT_REVOCATION_MALFORMED);
-        return GCERT_ERR_OOM;
-      }
-      for (i = 0; i < opt->responder_crl_count; i++) {
-        cands[i].crl = opt->responder_crls[i];
-        cands[i].index = NULL;
+      if (responder_cands == NULL) {
+        if (opt->responder_crl_count > ((size_t)-1) / sizeof *cands) {
+          unusable(out, GCERT_REVOCATION_MALFORMED);
+          return GCERT_ERR_LIMIT;
+        }
+        cands = (GCERT_CrlCandidate *)a->calloc_fn(a->ctx, opt->responder_crl_count,
+            sizeof *cands);
+        if (cands == NULL) {
+          unusable(out, GCERT_REVOCATION_MALFORMED);
+          return GCERT_ERR_OOM;
+        }
+        for (i = 0; i < opt->responder_crl_count; i++) {
+          cands[i].crl = opt->responder_crls[i];
+          cands[i].index = NULL;
+        }
       }
       memset(&copt, 0, sizeof copt);
       copt.policy = &p;
-      result = gcert_crl_check(signer, issuer, cands, opt->responder_crl_count, &copt, now,
-          &verdict);
-      a->free_fn(a->ctx, cands);
+      result = gcert_crl_check_hook(signer, issuer, cands != NULL ? cands : responder_cands,
+          ncands, &copt, now, hook, &verdict);
+      if (cands != NULL) {
+        a->free_fn(a->ctx, cands);
+      }
       if (verdict.status == GCERT_REVOCATION_REVOKED) {
         unusable(out, GCERT_REVOCATION_RESPONDER);
         out->responder = signer->der;

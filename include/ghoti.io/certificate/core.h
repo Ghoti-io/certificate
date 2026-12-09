@@ -107,6 +107,12 @@ GCERT_API const char * gcert_result_string(GCERT_Result result);
 /** Default for ::GCERT_Limits::max_crl_entries. */
 #define GCERT_CRL_ENTRIES_DEFAULT 4000000u
 
+/** Default for ::GCERT_Limits::max_store_bytes: 256 MiB. */
+#define GCERT_STORE_BYTES_DEFAULT (256u * 1024u * 1024u)
+
+/** Default for ::GCERT_Limits::max_store_entries. */
+#define GCERT_STORE_ENTRIES_DEFAULT 65536u
+
 /**
  * @brief Caps on quantities a file can ask the library to spend.
  *
@@ -203,6 +209,21 @@ typedef struct GCERT_Limits {
    * entry on a 64-bit build, so the default bounds one at about 96 MB.
    */
   uint32_t max_crl_entries;
+  /**
+   * Most bytes one ::GCERT_RevocationStore holds: each entry's DER, and a
+   * CRL's index beside it. Default ::GCERT_STORE_BYTES_DEFAULT; 0 means the
+   * default. An entry that does not fit makes room by evicting fetched
+   * entries, least recently used first; an entry the caller loaded is never
+   * evicted, so adding one past the bound is ::GCERT_ERR_LIMIT, and so is
+   * any entry when only loaded entries are left to evict.
+   */
+  uint32_t max_store_bytes;
+  /**
+   * Most entries one ::GCERT_RevocationStore holds, a CRL or an OCSP
+   * response each. Default ::GCERT_STORE_ENTRIES_DEFAULT; 0 means the
+   * default. Reached, it is enforced as @p max_store_bytes is.
+   */
+  uint32_t max_store_entries;
 } GCERT_Limits;
 
 /**

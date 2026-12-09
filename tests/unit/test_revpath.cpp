@@ -1,0 +1,1161 @@
+/**
+ * @file
+ *
+ * gcert_revocation_check_path: every row of its matrix over a path built
+ * here (root -> ca -> leaf), with staples, a store, fetched answers and
+ * local responders; the verdict's precedence, the fetch targets and their
+ * order, the depth-1 targets for a delegated responder and an indirect CRL
+ * issuer, the signature budget, and independence from the order of the
+ * evidence.
+ *
+ * Copyright 2026 by Corey Pennycuff
+ */
+
+#include "test_helpers.h"
+#include "ocsp_build.h"
+#include "crl_build.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+using pki::Bytes;
+using pki::kDay;
+using pki::kNow;
+
+const int64_t kSkew = GCERT_REVOCATION_SKEW_DEFAULT;
+
+const pki::Key kRootKey = pki::key(0x41);
+const pki::Key kCaKey = pki::key(0x42);
+const pki::Key kLeafKey = pki::key(0x43);
+const pki::Key kResponderKey = pki::key(0x44);
+const pki::Key kIcaKey = pki::key(0x45);
+const pki::Key kLocalKey = pki::key(0x46);
+const pki::Key kStrangerKey = pki::key(0x47);
+
+/* authorityInfoAccess with one id-ad-ocsp URI. */
+Bytes aia_ocsp(const std::string & uri) {
+  Bytes ad = pki::tlv(0x30, pki::cat({pki::tlv(0x06,
+      Bytes{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01}), pki::gn_uri(uri)}));
+  return pki::extension(Bytes{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01}, false,
+      pki::tlv(0x30, ad));
+}
+
+Bytes cdp(const std::vector<std::string> & uris) {
+  std::vector<Bytes> gns;
+  for (const std::string & u : uris) {
+    gns.push_back(pki::gn_uri(u));
+  }
+  crlb::Dp dp;
+  dp.name = crlb::full(gns);
+  return crlb::cdp_extension({dp});
+}
+
+Bytes freshest(const std::string & uri) {
+  crlb::Dp dp;
+  dp.name = crlb::full({pki::gn_uri(uri)});
+  return crlb::freshest_ext({dp});
+}
+
+/* root -> ca -> leaf. Beside them: a delegated OCSP responder ca issued, an
+ * indirect CRL issuer root issued, and a local responder. Serials: root 1,
+ * ca 2, ica 3, responder 4, leaf 5. */
+struct World {
+  Bytes root = pki::raw_cert(pki::name("root"), pki::name("root"), kRootKey, kRootKey,
+      {pki::ca_extension()}, 1);
+  Bytes ca = pki::raw_cert(pki::name("ca"), pki::name("root"), kCaKey, kRootKey,
+      {pki::ca_extension()}, 2);
+  Bytes ica = pki::raw_cert(pki::name("ica"), pki::name("root"), kIcaKey, kRootKey,
+      {crlb::ku_extension(crlb::kKuCrlSign), cdp({"http://root.example/ica.crl"})}, 3);
+  Bytes responder = pki::raw_cert(pki::name("responder"), pki::name("ca"), kResponderKey, kCaKey,
+      {ocspb::eku_extension({ocspb::kOidOcspSigning}), cdp({"http://ca.example/resp.crl"}),
+       aia_ocsp("http://never.example/")}, 4);
+  Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+      {aia_ocsp("http://ocsp.example/"),
+       cdp({"http://ca.example/ca.crl", "ldap://ldap.example/cn=ca"}),
+       freshest("HTTP://ca.example/delta.crl")}, 5);
+  Bytes indirect_leaf;
+  Bytes local = pki::raw_cert(pki::name("local"), pki::name("local"), kLocalKey, kLocalKey, {}, 6);
+
+  World() {
+    crlb::Dp dp;
+    dp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+    dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("ica"))});
+    indirect_leaf = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+        {crlb::cdp_extension({dp})}, 5);
+  }
+};
+
+GCERT_X509 x509(const Bytes & der) {
+  GCERT_X509 x;
+  EXPECT_EQ(gcert_x509_parse(der.data(), der.size(), &x), GCERT_OK);
+  return x;
+}
+
+/* An OCSP response about @p cert (issued by @p issuer), signed by @p issuer. */
+ocspb::Response by_issuer(const Bytes & issuer, const pki::Key & key, const Bytes & cert) {
+  GCERT_X509 i = x509(issuer);
+  GCERT_X509 c = x509(cert);
+  ocspb::Response r;
+  r.responder_id = ocspb::by_subject(i);
+  r.signer = key;
+  r.singles.push_back(ocspb::single_for(i, c));
+  return r;
+}
+
+Bytes good_staple(const World & w) {
+  return ocspb::build(by_issuer(w.ca, kCaKey, w.leaf));
+}
+
+crlb::Crl list_of(const std::string & cn, const pki::Key & key) {
+  crlb::Crl c;
+  c.issuer = pki::name(cn);
+  c.signer = key;
+  return c;
+}
+
+Bytes root_list(std::vector<crlb::Entry> entries = {}) {
+  crlb::Crl c = list_of("root", kRootKey);
+  c.entries = entries;
+  return crlb::build(c);
+}
+
+Bytes ca_list(std::vector<crlb::Entry> entries = {}) {
+  crlb::Crl c = list_of("ca", kCaKey);
+  c.entries = entries;
+  return crlb::build(c);
+}
+
+/* ca's list for the responder's distribution point only: it says nothing
+ * about the leaf, whose point is another. */
+Bytes responder_list(std::vector<crlb::Entry> entries = {}) {
+  crlb::Crl c = list_of("ca", kCaKey);
+  crlb::Idp idp;
+  idp.name = crlb::full({pki::gn_uri("http://ca.example/resp.crl")});
+  c.extensions = {crlb::idp_ext(idp)};
+  c.entries = entries;
+  return crlb::build(c);
+}
+
+struct Answer {
+  size_t position;
+  unsigned kind;
+  Bytes der;
+  Bytes nonce;
+};
+
+/* One call of gcert_revocation_check_path. */
+struct PathRun {
+  std::vector<Bytes> path;
+  std::vector<Answer> staples;
+  std::vector<Answer> fetched;
+  GCERT_RevocationStore * store = nullptr;
+  std::vector<Bytes> locals;          /* local responders, for every CA */
+  std::vector<Bytes> pool;
+  GCERT_RevocationPolicy policy;
+  GCERT_RevocationScope scope = GCERT_SCOPE_PATH;
+  uint32_t max_checks = 0;
+  int nonce = 0;
+  GCERT_Result result = GCERT_OK;
+  GCERT_RevocationResult * out = nullptr;
+
+  PathRun() { gcert_revocation_policy_default(&policy); }
+  ~PathRun() {
+    gcert_revocation_result_free(out);
+    gcert_revstore_free(store);
+  }
+  PathRun(const PathRun &) = delete;
+  PathRun & operator=(const PathRun &) = delete;
+
+  GCERT_RevocationStore * s() {
+    if (store == nullptr) {
+      EXPECT_EQ(gcert_revstore_new(nullptr, nullptr, &store), GCERT_OK);
+    }
+    return store;
+  }
+  void load_crl(const Bytes & der) {
+    int stored = 0;
+    EXPECT_EQ(gcert_revstore_add_crl(s(), der.data(), der.size(), GCERT_STORE_LOADED, kNow,
+        &stored), GCERT_OK);
+    EXPECT_EQ(stored, 1);
+  }
+  void load_ocsp(const Bytes & der) {
+    int stored = 0;
+    EXPECT_EQ(gcert_revstore_add_ocsp(s(), der.data(), der.size(), GCERT_STORE_LOADED, kNow,
+        &stored), GCERT_OK);
+    EXPECT_EQ(stored, 1);
+  }
+
+  const GCERT_RevocationResult & go(int64_t now = kNow) {
+    gcert_revocation_result_free(out);
+    out = nullptr;
+    std::vector<GCERT_X509> xs;
+    for (const Bytes & b : path) {
+      xs.push_back(x509(b));
+    }
+    auto answers = [](const std::vector<Answer> & v) {
+      std::vector<GCERT_RevocationAnswer> a;
+      for (const Answer & s : v) {
+        GCERT_RevocationAnswer one;
+        std::memset(&one, 0, sizeof one);
+        one.position = s.position;
+        one.kind = s.kind;
+        one.der = s.der.empty() ? nullptr : s.der.data();
+        one.len = s.der.size();
+        one.nonce = s.nonce.empty() ? nullptr : s.nonce.data();
+        one.nonce_len = s.nonce.size();
+        a.push_back(one);
+      }
+      return a;
+    };
+    std::vector<GCERT_RevocationAnswer> st = answers(staples);
+    std::vector<GCERT_RevocationAnswer> fe = answers(fetched);
+    std::vector<GCERT_X509> lx;
+    for (const Bytes & b : locals) {
+      lx.push_back(x509(b));
+    }
+    std::vector<GCERT_OcspLocalResponder> lr;
+    for (const GCERT_X509 & x : lx) {
+      GCERT_OcspLocalResponder one = {&x, nullptr};
+      lr.push_back(one);
+    }
+    std::vector<const void *> pp;
+    std::vector<size_t> pl;
+    for (const Bytes & b : pool) {
+      pp.push_back(b.data());
+      pl.push_back(b.size());
+    }
+    GCERT_RevocationCheck in;
+    std::memset(&in, 0, sizeof in);
+    in.path = xs.data();
+    in.path_len = xs.size();
+    in.staples = st.empty() ? nullptr : st.data();
+    in.staple_count = st.size();
+    in.fetched = fe.empty() ? nullptr : fe.data();
+    in.fetched_count = fe.size();
+    in.store = store;
+    in.local_responders = lr.empty() ? nullptr : lr.data();
+    in.local_count = lr.size();
+    in.policy = &policy;
+    in.scope = scope;
+    in.max_revocation_checks = max_checks;
+    in.nonce = nonce;
+    in.pool = pp.empty() ? nullptr : pp.data();
+    in.pool_lens = pl.empty() ? nullptr : pl.data();
+    in.pool_count = pp.size();
+    result = gcert_revocation_check_path(&in, now, &out);
+    static GCERT_RevocationResult empty;
+    std::memset(&empty, 0, sizeof empty);
+    EXPECT_EQ(result, GCERT_OK);
+    return out != nullptr ? *out : empty;
+  }
+  const GCERT_RevocationOutcome & at(size_t i) const { return out->outcomes[i]; }
+};
+
+Answer staple(size_t pos, const Bytes & der) {
+  return Answer{pos, GCERT_EVIDENCE_OCSP, der, {}};
+}
+
+Answer fetched_ocsp(size_t pos, const Bytes & der, const Bytes & nonce = {}) {
+  return Answer{pos, GCERT_EVIDENCE_OCSP, der, nonce};
+}
+
+Answer fetched_crl(size_t pos, const Bytes & der) {
+  return Answer{pos, GCERT_EVIDENCE_CRL, der, {}};
+}
+
+std::string url(const GCERT_RevocationUrl & u) {
+  return std::string(u.url, u.url + u.len);
+}
+
+}  // namespace
+
+/* --- The matrix ----------------------------------------------------------- */
+
+TEST(RevPath, GoodStapleAndAStoredCrlForTheIntermediate) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.staples = {staple(0, good_staple(w))};
+  r.load_crl(root_list());
+  const GCERT_RevocationResult & res = r.go();
+  ASSERT_EQ(res.outcome_count, 3u);
+  EXPECT_EQ(res.verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(r.at(0).source, GCERT_SOURCE_STAPLE);
+  EXPECT_EQ(r.at(0).bad_staple, 0);
+  EXPECT_EQ(r.at(0).expires, kNow + kDay + kSkew);
+  EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(r.at(1).source, GCERT_SOURCE_STORE);
+  EXPECT_EQ(r.at(2).status, GCERT_OUTCOME_NOT_CHECKED);
+  EXPECT_EQ(res.target_count, 0u);
+  EXPECT_EQ(res.targets, nullptr);
+  EXPECT_EQ(res.checks, 2u);
+}
+
+TEST(RevPath, ARevocationInTheStoreBeatsAGoodStaple) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.staples = {staple(0, good_staple(w))};
+  crlb::Entry e = crlb::entry(5, 1);
+  e.invalidity = kNow - 2 * kDay;
+  r.load_crl(ca_list({e}));
+  r.load_crl(root_list());
+  const GCERT_RevocationResult & res = r.go();
+  EXPECT_EQ(res.verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_REVOKED);
+  EXPECT_EQ(r.at(0).source, GCERT_SOURCE_STORE);
+  EXPECT_EQ(r.at(0).reason_code, 1);
+  EXPECT_EQ(r.at(0).revoked_at, kNow - kDay);
+  EXPECT_EQ(r.at(0).invalidity_date, kNow - 2 * kDay);
+  EXPECT_EQ(r.at(0).bad_staple, 0);
+  EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
+  /* The same from a revoked staple and a good store. */
+  PathRun s;
+  s.path = {w.leaf, w.ca, w.root};
+  ocspb::Response rev = by_issuer(w.ca, kCaKey, w.leaf);
+  rev.singles[0].status = GCERT_OCSP_REVOKED;
+  rev.singles[0].reason = 4;
+  s.staples = {staple(0, ocspb::build(rev))};
+  s.load_crl(ca_list());
+  s.load_crl(root_list());
+  EXPECT_EQ(s.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(s.at(0).source, GCERT_SOURCE_STAPLE);
+  EXPECT_EQ(s.at(0).reason_code, 4);
+  /* Revoked on a fetched CRL, good from the store's OCSP and the staple. */
+  PathRun f;
+  f.path = {w.leaf, w.ca, w.root};
+  f.staples = {staple(0, good_staple(w))};
+  f.load_ocsp(good_staple(w));
+  f.load_crl(root_list());
+  f.fetched = {fetched_crl(0, ca_list({crlb::entry(5, 3)}))};
+  EXPECT_EQ(f.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(f.at(0).source, GCERT_SOURCE_FETCHED);
+  EXPECT_EQ(f.at(0).reason_code, 3);
+}
+
+TEST(RevPath, AStaleStapleIsReportedBesideAGoodAnswer) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  ocspb::Response stale = by_issuer(w.ca, kCaKey, w.leaf);
+  stale.singles[0].this_update = kNow - 2 * kDay;
+  stale.singles[0].next_update = kNow - kSkew - 1;
+  r.staples = {staple(0, ocspb::build(stale))};
+  r.load_crl(ca_list());
+  r.load_crl(root_list());
+  const GCERT_RevocationResult & res = r.go();
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(r.at(0).source, GCERT_SOURCE_STORE);
+  EXPECT_EQ(r.at(0).bad_staple, 1);
+  EXPECT_EQ(r.at(0).staple_reason, GCERT_REVOCATION_STALE);
+  EXPECT_EQ(res.verdict, GCERT_PATH_BAD_STAPLE);
+  /* Alone, the staple is the certificate's status, and soft fail refuses it
+   * as hard fail does. */
+  PathRun alone;
+  alone.path = {w.leaf, w.ca, w.root};
+  alone.staples = {staple(0, ocspb::build(stale))};
+  alone.load_crl(root_list());
+  alone.policy.soft_fail = 1;
+  EXPECT_EQ(alone.go().verdict, GCERT_PATH_BAD_STAPLE);
+  EXPECT_EQ(alone.at(0).status, GCERT_OUTCOME_BAD_STAPLE);
+  EXPECT_EQ(alone.at(0).reason, GCERT_REVOCATION_STALE);
+  EXPECT_EQ(alone.at(0).source, GCERT_SOURCE_STAPLE);
+  /* A bad staple is a fetch target. */
+  ASSERT_EQ(alone.out->target_count, 1u);
+  EXPECT_EQ(alone.out->targets[0].position, 0u);
+  /* Unparseable, signed by a stranger, about another certificate: each bad. */
+  for (int k = 0; k < 3; k++) {
+    PathRun b;
+    b.path = {w.leaf, w.ca, w.root};
+    Bytes der;
+    GCERT_RevocationReason want;
+    if (k == 0) {
+      der = Bytes{0x30, 0x03, 0x0a, 0x01, 0x00};
+      want = GCERT_REVOCATION_MALFORMED;
+    } else if (k == 1) {
+      ocspb::Response forged = by_issuer(w.ca, kCaKey, w.leaf);
+      forged.signer = kStrangerKey;
+      der = ocspb::build(forged);
+      want = GCERT_REVOCATION_BAD_SIGNATURE;
+    } else {
+      der = ocspb::build(by_issuer(w.ca, kCaKey, w.responder));
+      want = GCERT_REVOCATION_UNKNOWN_CERT;
+    }
+    b.staples = {staple(0, der)};
+    b.load_crl(root_list());
+    EXPECT_EQ(b.go().verdict, GCERT_PATH_BAD_STAPLE) << k;
+    EXPECT_EQ(b.at(0).status, GCERT_OUTCOME_BAD_STAPLE) << k;
+    EXPECT_EQ(b.at(0).bad_staple, 1) << k;
+    EXPECT_EQ(b.at(0).staple_reason, want) << k;
+  }
+  /* Revoked elsewhere still wins the verdict over a bad staple. */
+  PathRun rv;
+  rv.path = {w.leaf, w.ca, w.root};
+  rv.staples = {staple(0, ocspb::build(stale))};
+  rv.load_crl(ca_list({crlb::entry(5)}));
+  rv.load_crl(root_list());
+  EXPECT_EQ(rv.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(rv.at(0).bad_staple, 1);
+}
+
+TEST(RevPath, NoEvidenceSoftAndHardAndTheTargets) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  const GCERT_RevocationResult & res = r.go();
+  EXPECT_EQ(res.verdict, GCERT_PATH_UNCHECKED_HARD);
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_NONE);
+  EXPECT_EQ(r.at(0).source, GCERT_SOURCE_NONE);
+  EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_UNCHECKED);
+  ASSERT_EQ(res.target_count, 2u);
+  const GCERT_RevocationTarget & t = res.targets[0];
+  EXPECT_EQ(t.position, 0u);
+  EXPECT_EQ(t.depth, 0);
+  EXPECT_EQ(Bytes(t.cert, t.cert + t.cert_len), w.leaf);
+  ASSERT_NE(t.request, nullptr);
+  EXPECT_EQ(t.nonce, nullptr);
+  EXPECT_EQ(t.nonce_len, 0u);
+  /* The request is the one gcert_ocsp_request_build makes, SHA-1, no nonce. */
+  {
+    GCERT_X509 leaf = x509(w.leaf);
+    GCERT_X509 ca = x509(w.ca);
+    unsigned char req[GCERT_OCSP_REQUEST_MAX];
+    size_t n = 0;
+    ASSERT_EQ(gcert_ocsp_request_build(&leaf, &ca, 0, nullptr, 0, req, sizeof req, &n), GCERT_OK);
+    EXPECT_EQ(Bytes(t.request, t.request + t.request_len), Bytes(req, req + n));
+  }
+  /* AIA OCSP, then CDP, then freshestCRL; the scheme compared without case,
+   * and anything not http reported but not fetchable. */
+  ASSERT_EQ(t.url_count, 4u);
+  EXPECT_EQ(t.urls[0].kind, GCERT_URL_OCSP);
+  EXPECT_EQ(url(t.urls[0]), "http://ocsp.example/");
+  EXPECT_EQ(t.urls[0].fetchable, 1);
+  EXPECT_EQ(t.urls[1].kind, GCERT_URL_CRL);
+  EXPECT_EQ(url(t.urls[1]), "http://ca.example/ca.crl");
+  EXPECT_EQ(t.urls[1].fetchable, 1);
+  EXPECT_EQ(t.urls[2].kind, GCERT_URL_CRL);
+  EXPECT_EQ(url(t.urls[2]), "ldap://ldap.example/cn=ca");
+  EXPECT_EQ(t.urls[2].fetchable, 0);
+  EXPECT_EQ(t.urls[3].kind, GCERT_URL_DELTA_CRL);
+  EXPECT_EQ(url(t.urls[3]), "HTTP://ca.example/delta.crl");
+  EXPECT_EQ(t.urls[3].fetchable, 1);
+  /* The intermediate names no URL, but still has its request. */
+  EXPECT_EQ(res.targets[1].position, 1u);
+  EXPECT_NE(res.targets[1].request, nullptr);
+  EXPECT_EQ(res.targets[1].url_count, 0u);
+  EXPECT_EQ(res.targets[1].urls, nullptr);
+  /* Soft. */
+  PathRun soft;
+  soft.path = {w.leaf, w.ca, w.root};
+  soft.policy.soft_fail = 1;
+  EXPECT_EQ(soft.go().verdict, GCERT_PATH_UNCHECKED_SOFT);
+  EXPECT_EQ(soft.out->target_count, 2u);
+  /* A zeroed policy is hard fail, as is no policy at all. */
+  GCERT_RevocationPolicy zero;
+  std::memset(&zero, 0, sizeof zero);
+  PathRun z;
+  z.path = {w.leaf, w.ca, w.root};
+  z.policy = zero;
+  EXPECT_EQ(z.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+  /* An ldap-only URL list: reported, not fetchable. */
+  Bytes ldap_leaf = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+      {cdp({"ldap://ldap.example/x"})}, 5);
+  PathRun l;
+  l.path = {ldap_leaf, w.ca, w.root};
+  l.go();
+  ASSERT_GE(l.out->target_count, 1u);
+  ASSERT_EQ(l.out->targets[0].url_count, 1u);
+  EXPECT_EQ(l.out->targets[0].urls[0].fetchable, 0);
+}
+
+TEST(RevPath, TheNonceOnlyWhenAsked) {
+  World w;
+  for (int mode = 0; mode < 4; mode++) {
+    PathRun r;
+    r.path = {w.leaf, w.ca, w.root};
+    if (mode == 1) {
+      r.nonce = 1;
+    } else if (mode == 2) {
+      r.policy.require_nonce = 1;
+    } else if (mode == 3) {
+      r.locals = {w.local};
+    }
+    r.go();
+    ASSERT_EQ(r.out->target_count, 2u);
+    for (size_t i = 0; i < 2; i++) {
+      const GCERT_RevocationTarget & t = r.out->targets[i];
+      if (mode == 0) {
+        EXPECT_EQ(t.nonce, nullptr) << i;
+        EXPECT_EQ(t.nonce_len, 0u) << i;
+      } else {
+        ASSERT_NE(t.nonce, nullptr) << mode << " " << i;
+        EXPECT_EQ(t.nonce_len, GCERT_OCSP_NONCE_LEN);
+        /* The request carries it. */
+        GCERT_X509 cert = x509(r.path[i]);
+        GCERT_X509 issuer = x509(r.path[i + 1]);
+        unsigned char req[GCERT_OCSP_REQUEST_MAX];
+        size_t n = 0;
+        ASSERT_EQ(gcert_ocsp_request_build(&cert, &issuer, 0, t.nonce, t.nonce_len, req,
+            sizeof req, &n), GCERT_OK);
+        EXPECT_EQ(Bytes(t.request, t.request + t.request_len), Bytes(req, req + n));
+      }
+    }
+    if (mode != 0) {
+      EXPECT_NE(Bytes(r.out->targets[0].nonce, r.out->targets[0].nonce + 32),
+          Bytes(r.out->targets[1].nonce, r.out->targets[1].nonce + 32));
+    }
+  }
+  /* A local responder for one CA only: a nonce only in the requests that
+   * CA's responder may answer. */
+  PathRun one;
+  one.path = {w.leaf, w.ca, w.root};
+  GCERT_X509 local = x509(w.local);
+  GCERT_X509 ca = x509(w.ca);
+  (void)local;
+  (void)ca;
+  /* (The Run helper gives every local responder for_ca NULL; this is the
+   * same check with for_ca set, done by hand.) */
+  std::vector<GCERT_X509> xs = {x509(w.leaf), x509(w.ca), x509(w.root)};
+  GCERT_OcspLocalResponder lr = {&local, &ca};
+  GCERT_RevocationCheck in;
+  std::memset(&in, 0, sizeof in);
+  in.path = xs.data();
+  in.path_len = 3;
+  in.local_responders = &lr;
+  in.local_count = 1;
+  GCERT_RevocationResult * out = nullptr;
+  ASSERT_EQ(gcert_revocation_check_path(&in, kNow, &out), GCERT_OK);
+  ASSERT_EQ(out->target_count, 2u);
+  EXPECT_NE(out->targets[0].nonce, nullptr);
+  EXPECT_EQ(out->targets[1].nonce, nullptr);
+  gcert_revocation_result_free(out);
+}
+
+TEST(RevPath, LeafScope) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.scope = GCERT_SCOPE_LEAF;
+  r.staples = {staple(0, good_staple(w))};
+  const GCERT_RevocationResult & res = r.go();
+  EXPECT_EQ(res.verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_NOT_CHECKED);
+  EXPECT_EQ(r.at(2).status, GCERT_OUTCOME_NOT_CHECKED);
+  EXPECT_EQ(res.target_count, 0u);
+  /* Path scope, the same evidence: the intermediate is unchecked. */
+  PathRun p;
+  p.path = {w.leaf, w.ca, w.root};
+  p.staples = {staple(0, good_staple(w))};
+  EXPECT_EQ(p.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+  EXPECT_EQ(p.at(1).status, GCERT_OUTCOME_UNCHECKED);
+}
+
+TEST(RevPath, TheAnchorIsNeverChecked) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.staples = {staple(0, good_staple(w))};
+  /* root's own list revokes root (serial 1) and is good for ca. */
+  r.load_crl(root_list({crlb::entry(1, 2)}));
+  const GCERT_RevocationResult & res = r.go();
+  EXPECT_EQ(res.verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(r.at(2).status, GCERT_OUTCOME_NOT_CHECKED);
+  EXPECT_EQ(r.at(2).source, GCERT_SOURCE_NONE);
+  /* A one-certificate path is the anchor alone. */
+  PathRun a;
+  a.path = {w.root};
+  a.load_crl(root_list({crlb::entry(1, 2)}));
+  EXPECT_EQ(a.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(a.at(0).status, GCERT_OUTCOME_NOT_CHECKED);
+  EXPECT_EQ(a.out->target_count, 0u);
+}
+
+TEST(RevPath, AFetchedAnswerIsUsedAndStored) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.s();
+  r.fetched = {fetched_ocsp(0, good_staple(w)), fetched_crl(1, root_list())};
+  const GCERT_RevocationResult & res = r.go();
+  EXPECT_EQ(res.verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(r.at(0).source, GCERT_SOURCE_FETCHED);
+  EXPECT_EQ(r.at(1).source, GCERT_SOURCE_FETCHED);
+  GCERT_RevocationStoreStats st;
+  ASSERT_EQ(gcert_revstore_stats(r.store, &st), GCERT_OK);
+  EXPECT_EQ(st.entries, 2u);
+  EXPECT_EQ(st.loaded, 0u);
+  /* The next check finds them in the store, with their signatures
+   * remembered. */
+  r.fetched.clear();
+  const GCERT_RevocationResult & again = r.go();
+  EXPECT_EQ(again.verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(r.at(0).source, GCERT_SOURCE_STORE);
+  EXPECT_EQ(r.at(1).source, GCERT_SOURCE_STORE);
+  EXPECT_EQ(again.checks, 0u);
+  /* A forged answer is not stored. */
+  PathRun f;
+  f.path = {w.leaf, w.ca, w.root};
+  f.s();
+  ocspb::Response forged = by_issuer(w.ca, kCaKey, w.leaf);
+  forged.signer = kStrangerKey;
+  crlb::Crl forged_list = list_of("root", kStrangerKey);
+  forged_list.extensions = {crlb::number_ext(99)};
+  f.fetched = {fetched_ocsp(0, ocspb::build(forged)), fetched_crl(1, crlb::build(forged_list))};
+  EXPECT_EQ(f.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+  EXPECT_EQ(f.at(0).reason, GCERT_REVOCATION_BAD_SIGNATURE);
+  ASSERT_EQ(gcert_revstore_stats(f.store, &st), GCERT_OK);
+  EXPECT_EQ(st.entries, 0u);
+  /* A fetched answer for another position is not this certificate's. */
+  PathRun o;
+  o.path = {w.leaf, w.ca, w.root};
+  o.fetched = {fetched_ocsp(1, good_staple(w))};
+  o.go();
+  EXPECT_EQ(o.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  /* A fetched answer must echo its request's nonce. */
+  Bytes nonce(GCERT_OCSP_NONCE_LEN, 0x5a);
+  ocspb::Response echoed = by_issuer(w.ca, kCaKey, w.leaf);
+  echoed.extensions = {ocspb::nonce_extension(nonce)};
+  PathRun n;
+  n.path = {w.leaf, w.ca, w.root};
+  n.load_crl(root_list());
+  n.fetched = {fetched_ocsp(0, ocspb::build(echoed), nonce)};
+  EXPECT_EQ(n.go().verdict, GCERT_PATH_CHECKED);
+  /* Authenticated, it went into the store, and a later check reads it from
+   * there by time, as any stored answer. */
+  n.fetched.clear();
+  EXPECT_EQ(n.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(n.at(0).source, GCERT_SOURCE_STORE);
+  /* Answering another request's nonce, it is not used. */
+  Bytes other(GCERT_OCSP_NONCE_LEN, 0x5b);
+  PathRun m;
+  m.path = {w.leaf, w.ca, w.root};
+  m.fetched = {fetched_ocsp(0, ocspb::build(echoed), other)};
+  m.go();
+  EXPECT_EQ(m.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(m.at(0).reason, GCERT_REVOCATION_NONCE);
+  /* An unparseable fetched answer is unusable and reported, never bad. */
+  PathRun u;
+  u.path = {w.leaf, w.ca, w.root};
+  u.fetched = {fetched_crl(0, Bytes{0x30, 0x00})};
+  u.go();
+  EXPECT_EQ(u.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(u.at(0).reason, GCERT_REVOCATION_MALFORMED);
+  EXPECT_EQ(u.at(0).source, GCERT_SOURCE_FETCHED);
+  EXPECT_EQ(u.at(0).bad_staple, 0);
+}
+
+TEST(RevPath, ALocalResponder) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.locals = {w.local};
+  ocspb::Response lr = by_issuer(w.ca, kCaKey, w.leaf);
+  lr.responder_id = ocspb::by_subject(x509(w.local));
+  lr.signer = kLocalKey;
+  r.staples = {staple(0, ocspb::build(lr))};
+  r.load_crl(root_list());
+  EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(r.at(0).source, GCERT_SOURCE_LOCAL_RESPONDER);
+}
+
+TEST(RevPath, ADelegatedResponderUnchecked) {
+  World w;
+  ocspb::Response d = by_issuer(w.ca, kCaKey, w.leaf);
+  d.responder_id = ocspb::by_subject(x509(w.responder));
+  d.signer = kResponderKey;
+  d.certs = {w.responder};
+  Bytes der = ocspb::build(d);
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.load_ocsp(der);
+  r.load_crl(root_list());
+  const GCERT_RevocationResult & res = r.go();
+  EXPECT_EQ(res.verdict, GCERT_PATH_UNCHECKED_HARD);
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
+  EXPECT_EQ(r.at(0).source, GCERT_SOURCE_STORE);
+  ASSERT_NE(r.at(0).responder, nullptr);
+  EXPECT_EQ(Bytes(r.at(0).responder, r.at(0).responder + r.at(0).responder_len), w.responder);
+  /* Targets: the leaf's own, then the responder's CDP, and nothing else: no
+   * request about it, not its AIA OCSP URL. */
+  ASSERT_EQ(res.target_count, 2u);
+  EXPECT_EQ(res.targets[0].depth, 0);
+  const GCERT_RevocationTarget & t = res.targets[1];
+  EXPECT_EQ(t.position, 0u);
+  EXPECT_EQ(t.depth, 1);
+  EXPECT_EQ(Bytes(t.cert, t.cert + t.cert_len), w.responder);
+  EXPECT_EQ(t.request, nullptr);
+  EXPECT_EQ(t.nonce, nullptr);
+  ASSERT_EQ(t.url_count, 1u);
+  EXPECT_EQ(t.urls[0].kind, GCERT_URL_CRL);
+  EXPECT_EQ(url(t.urls[0]), "http://ca.example/resp.crl");
+  /* The same as a staple: not unsatisfactory, a fetch away from usable. */
+  PathRun s;
+  s.path = {w.leaf, w.ca, w.root};
+  s.staples = {staple(0, der)};
+  s.load_crl(root_list());
+  EXPECT_EQ(s.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+  EXPECT_EQ(s.at(0).bad_staple, 0);
+  EXPECT_EQ(s.at(0).reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
+  /* Its CA's list, fetched, settles it: good when not listed... */
+  s.fetched = {fetched_crl(0, responder_list())};
+  EXPECT_EQ(s.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(s.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(s.at(0).source, GCERT_SOURCE_STAPLE);
+  /* ...and never accepted when it is (A3). */
+  s.fetched = {fetched_crl(0, responder_list({crlb::entry(4, 1)}))};
+  EXPECT_EQ(s.go().verdict, GCERT_PATH_BAD_STAPLE);
+  EXPECT_EQ(s.at(0).status, GCERT_OUTCOME_BAD_STAPLE);
+  EXPECT_EQ(s.at(0).staple_reason, GCERT_REVOCATION_RESPONDER);
+  /* ca's full list covers the leaf as well: good from it, the staple still
+   * reported. */
+  s.fetched = {fetched_crl(0, ca_list({crlb::entry(4, 1)}))};
+  EXPECT_EQ(s.go().verdict, GCERT_PATH_BAD_STAPLE);
+  EXPECT_EQ(s.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(s.at(0).source, GCERT_SOURCE_FETCHED);
+  EXPECT_EQ(s.at(0).bad_staple, 1);
+  PathRun st;
+  st.path = {w.leaf, w.ca, w.root};
+  st.load_ocsp(der);
+  st.load_crl(responder_list({crlb::entry(4, 1)}));
+  st.load_crl(root_list());
+  EXPECT_EQ(st.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+  EXPECT_EQ(st.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(st.at(0).reason, GCERT_REVOCATION_RESPONDER);
+}
+
+TEST(RevPath, AnIndirectCrlIssuerUnchecked) {
+  World w;
+  crlb::Crl c = list_of("ica", kIcaKey);
+  crlb::Idp idp;
+  idp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+  idp.indirect = true;
+  c.extensions = {crlb::idp_ext(idp)};
+  Bytes clean = crlb::build(c);
+  crlb::Entry e = crlb::entry(5, 1);
+  e.cert_issuer = crlb::names({pki::gn_dir(pki::name("ca"))});
+  c.entries = {e};
+  Bytes revoking = crlb::build(c);
+
+  PathRun r;
+  r.path = {w.indirect_leaf, w.ca, w.root};
+  r.pool = {w.ica};
+  r.load_crl(clean);
+  const GCERT_RevocationResult & res = r.go();
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_SIGNER_UNCHECKED);
+  ASSERT_NE(r.at(0).responder, nullptr);
+  EXPECT_EQ(Bytes(r.at(0).responder, r.at(0).responder + r.at(0).responder_len), w.ica);
+  ASSERT_GE(res.target_count, 2u);
+  const GCERT_RevocationTarget & t = res.targets[1];
+  EXPECT_EQ(t.position, 0u);
+  EXPECT_EQ(t.depth, 1);
+  EXPECT_EQ(Bytes(t.cert, t.cert + t.cert_len), w.ica);
+  EXPECT_EQ(t.request, nullptr);
+  ASSERT_EQ(t.url_count, 1u);
+  EXPECT_EQ(url(t.urls[0]), "http://root.example/ica.crl");
+  /* root's list, good for ica: the indirect list decides. */
+  r.load_crl(root_list());
+  r.go();
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+  /* ica revoked on root's list: its list is not used, its revocation of
+   * the leaf included (A4). */
+  PathRun v;
+  v.path = {w.indirect_leaf, w.ca, w.root};
+  v.pool = {w.ica};
+  v.load_crl(revoking);
+  v.load_crl(root_list({crlb::entry(3, 1)}));
+  v.go();
+  EXPECT_EQ(v.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(v.at(0).reason, GCERT_REVOCATION_SIGNER);
+  /* The same with ica good: the revocation stands. */
+  PathRun g;
+  g.path = {w.indirect_leaf, w.ca, w.root};
+  g.pool = {w.ica};
+  g.load_crl(revoking);
+  g.load_crl(root_list());
+  EXPECT_EQ(g.go().verdict, GCERT_PATH_REVOKED);
+}
+
+TEST(RevPath, TheSignatureBudget) {
+  World w;
+  /* 1: the leaf is checked by its staple, the intermediate is left. */
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.staples = {staple(0, good_staple(w))};
+  r.load_crl(root_list());
+  r.max_checks = 1;
+  const GCERT_RevocationResult & res = r.go();
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(r.at(1).reason, GCERT_REVOCATION_LIMIT);
+  EXPECT_EQ(res.checks, 1u);
+  EXPECT_EQ(res.verdict, GCERT_PATH_UNCHECKED_HARD);
+  /* A four-certificate path: everything after the limit is LIMIT, and
+   * never read as checked. */
+  const pki::Key kMid = pki::key(0x48);
+  Bytes mid = pki::raw_cert(pki::name("mid"), pki::name("root"), kMid, kRootKey,
+      {pki::ca_extension()}, 7);
+  Bytes ca2 = pki::raw_cert(pki::name("ca"), pki::name("mid"), kCaKey, kMid,
+      {pki::ca_extension()}, 2);
+  crlb::Crl ml = list_of("mid", kMid);
+  PathRun four;
+  four.path = {w.leaf, ca2, mid, w.root};
+  four.staples = {staple(0, good_staple(w))};
+  four.load_crl(crlb::build(ml));
+  four.load_crl(root_list());
+  four.max_checks = 1;
+  EXPECT_EQ(four.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+  EXPECT_EQ(four.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(four.at(1).reason, GCERT_REVOCATION_LIMIT);
+  EXPECT_EQ(four.at(2).reason, GCERT_REVOCATION_LIMIT);
+  EXPECT_EQ(four.at(3).status, GCERT_OUTCOME_NOT_CHECKED);
+  four.max_checks = 3;
+  EXPECT_EQ(four.go().verdict, GCERT_PATH_CHECKED);
+  /* A revocation found within the budget stands even when the rest of that
+   * certificate's evidence could not be read. */
+  PathRun rv;
+  rv.path = {w.leaf, w.ca, w.root};
+  ocspb::Response rev = by_issuer(w.ca, kCaKey, w.leaf);
+  rev.singles[0].status = GCERT_OCSP_REVOKED;
+  rv.staples = {staple(0, ocspb::build(rev))};
+  rv.load_crl(ca_list());
+  rv.max_checks = 1;
+  EXPECT_EQ(rv.go().verdict, GCERT_PATH_REVOKED);
+  /* A good one is not enough: the store's list might revoke. */
+  PathRun gd;
+  gd.path = {w.leaf, w.ca, w.root};
+  gd.staples = {staple(0, good_staple(w))};
+  gd.load_crl(ca_list());
+  gd.max_checks = 1;
+  gd.go();
+  EXPECT_EQ(gd.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(gd.at(0).reason, GCERT_REVOCATION_LIMIT);
+  EXPECT_EQ(gd.at(0).bad_staple, 0);
+  /* 0 is the default of 64. */
+  PathRun d;
+  d.path = {w.leaf, w.ca, w.root};
+  d.staples = {staple(0, good_staple(w))};
+  d.load_crl(root_list());
+  EXPECT_EQ(d.go().verdict, GCERT_PATH_CHECKED);
+}
+
+TEST(RevPath, OneVerificationPerListAndKey) {
+  World w;
+  PathRun r;
+  r.path = {w.ca, w.root};
+  r.load_crl(root_list());
+  EXPECT_EQ(r.go().checks, 1u);
+  EXPECT_EQ(r.go().checks, 0u);
+  EXPECT_EQ(r.out->verdict, GCERT_PATH_CHECKED);
+  /* A list that failed is remembered as failing. */
+  PathRun f;
+  f.path = {w.ca, w.root};
+  f.load_crl(crlb::build(list_of("root", kStrangerKey)));
+  EXPECT_EQ(f.go().checks, 1u);
+  EXPECT_EQ(f.at(0).reason, GCERT_REVOCATION_BAD_SIGNATURE);
+  EXPECT_EQ(f.go().checks, 0u);
+  EXPECT_EQ(f.at(0).reason, GCERT_REVOCATION_BAD_SIGNATURE);
+}
+
+namespace {
+
+bool same_outcome(const GCERT_RevocationOutcome & a, const GCERT_RevocationOutcome & b) {
+  if (a.status != b.status || a.reason != b.reason || a.source != b.source ||
+      a.revoked_at != b.revoked_at || a.reason_code != b.reason_code ||
+      a.invalidity_date != b.invalidity_date || a.expires != b.expires ||
+      a.bad_staple != b.bad_staple || a.staple_reason != b.staple_reason ||
+      a.responder_len != b.responder_len) {
+    return false;
+  }
+  return a.responder_len == 0 ||
+      std::memcmp(a.responder, b.responder, a.responder_len) == 0;
+}
+
+}  // namespace
+
+TEST(RevPath, TheOrderOfTheEvidenceDoesNotMatter) {
+  World w;
+  ocspb::Response rev = by_issuer(w.ca, kCaKey, w.leaf);
+  rev.singles[0].status = GCERT_OCSP_REVOKED;
+  rev.singles[0].reason = 1;
+  rev.singles[0].revoked_at = kNow - 5 * kDay;
+  ocspb::Response later = rev;
+  later.singles[0].reason = 0;
+  later.singles[0].revoked_at = kNow - 3 * kDay;
+  ocspb::Response longer = by_issuer(w.ca, kCaKey, w.leaf);
+  longer.singles[0].next_update = kNow + 3 * kDay;
+  std::vector<Answer> pool = {
+    fetched_ocsp(0, good_staple(w)),
+    fetched_ocsp(0, ocspb::build(longer)),
+    fetched_crl(0, ca_list()),
+    fetched_crl(1, root_list()),
+    fetched_crl(0, Bytes{0x30, 0x00}),
+    fetched_ocsp(1, good_staple(w)),
+  };
+  std::vector<std::vector<Answer>> sets = {pool, pool};
+  sets[1].push_back(fetched_ocsp(0, ocspb::build(rev)));
+  sets[1].push_back(fetched_ocsp(0, ocspb::build(later)));
+  sets[1].push_back(fetched_crl(0, ca_list({crlb::entry(5, 2)})));
+  for (const std::vector<Answer> & set : sets) {
+    std::vector<size_t> order(set.size());
+    for (size_t i = 0; i < order.size(); i++) {
+      order[i] = i;
+    }
+    std::vector<GCERT_RevocationOutcome> first;
+    GCERT_PathVerdict verdict = GCERT_PATH_CHECKED;
+    std::vector<Bytes> keep;
+    PathRun base;
+    for (int perm = 0; perm < 40; perm++) {
+      PathRun r;
+      r.path = {w.leaf, w.ca, w.root};
+      r.staples = {staple(0, good_staple(w))};
+      for (size_t i : order) {
+        r.fetched.push_back(set[i]);
+      }
+      const GCERT_RevocationResult & res = r.go();
+      if (perm == 0) {
+        verdict = res.verdict;
+        for (size_t i = 0; i < res.outcome_count; i++) {
+          first.push_back(res.outcomes[i]);
+          if (res.outcomes[i].responder != nullptr) {
+            keep.push_back(Bytes(res.outcomes[i].responder,
+                res.outcomes[i].responder + res.outcomes[i].responder_len));
+            first.back().responder = keep.back().data();
+          }
+        }
+      } else {
+        EXPECT_EQ(res.verdict, verdict) << perm;
+        for (size_t i = 0; i < res.outcome_count; i++) {
+          EXPECT_TRUE(same_outcome(res.outcomes[i], first[i])) << perm << " " << i;
+        }
+      }
+      std::next_permutation(order.begin(), order.end());
+      if (perm % 7 == 6) {
+        std::reverse(order.begin(), order.end());
+      }
+    }
+    if (set.size() > pool.size()) {
+      EXPECT_EQ(verdict, GCERT_PATH_REVOKED);
+      /* The earliest revocation is reported. */
+      EXPECT_EQ(first[0].revoked_at, kNow - 5 * kDay);
+      EXPECT_EQ(first[0].reason_code, 1);
+    } else {
+      EXPECT_EQ(verdict, GCERT_PATH_CHECKED);
+      /* The answer that expires last is reported. */
+      EXPECT_EQ(first[0].expires, kNow + 3 * kDay + kSkew);
+    }
+  }
+}
+
+TEST(RevPath, Arguments) {
+  World w;
+  std::vector<GCERT_X509> xs = {x509(w.leaf), x509(w.ca), x509(w.root)};
+  GCERT_RevocationCheck in;
+  std::memset(&in, 0, sizeof in);
+  in.path = xs.data();
+  in.path_len = 3;
+  GCERT_RevocationResult * out = reinterpret_cast<GCERT_RevocationResult *>(1);
+  EXPECT_EQ(gcert_revocation_check_path(nullptr, kNow, &out), GCERT_ERR_INVALID);
+  EXPECT_EQ(out, nullptr);
+  EXPECT_EQ(gcert_revocation_check_path(&in, kNow, nullptr), GCERT_ERR_INVALID);
+  auto expect = [&](GCERT_Result want, const char * what) {
+    GCERT_RevocationResult * o = reinterpret_cast<GCERT_RevocationResult *>(1);
+    EXPECT_EQ(gcert_revocation_check_path(&in, kNow, &o), want) << what;
+    if (want != GCERT_OK) {
+      EXPECT_EQ(o, nullptr) << what;
+    }
+    gcert_revocation_result_free(want == GCERT_OK ? o : nullptr);
+  };
+  expect(GCERT_OK, "valid");
+  in.path_len = 0;
+  expect(GCERT_ERR_INVALID, "an empty path");
+  in.path_len = 3;
+  in.staple_count = 1;
+  expect(GCERT_ERR_INVALID, "a count without its array");
+  Bytes sd = good_staple(w);
+  GCERT_RevocationAnswer two[2];
+  std::memset(two, 0, sizeof two);
+  two[0].kind = GCERT_EVIDENCE_OCSP;
+  two[0].der = sd.data();
+  two[0].len = sd.size();
+  two[1] = two[0];
+  in.staples = two;
+  in.staple_count = 2;
+  expect(GCERT_ERR_INVALID, "two staples for one position");
+  in.staple_count = 1;
+  two[0].kind = GCERT_EVIDENCE_CRL;
+  expect(GCERT_ERR_INVALID, "a staple that is not OCSP");
+  two[0].kind = GCERT_EVIDENCE_OCSP;
+  two[0].position = 3;
+  expect(GCERT_ERR_INVALID, "a position past the path");
+  two[0].position = 0;
+  expect(GCERT_OK, "one staple");
+  in.staples = nullptr;
+  in.staple_count = 0;
+  GCERT_RevocationAnswer f;
+  std::memset(&f, 0, sizeof f);
+  f.kind = 9;
+  f.der = sd.data();
+  f.len = sd.size();
+  in.fetched = &f;
+  in.fetched_count = 1;
+  expect(GCERT_ERR_INVALID, "an unknown kind");
+  f.kind = GCERT_EVIDENCE_OCSP;
+  unsigned char big[GCERT_OCSP_NONCE_MAX + 1] = {0};
+  f.nonce = big;
+  f.nonce_len = sizeof big;
+  expect(GCERT_ERR_INVALID, "a nonce too long");
+  f.nonce_len = 0;
+  expect(GCERT_ERR_INVALID, "a nonce without its length");
+  f.nonce = nullptr;
+  expect(GCERT_OK, "one fetched");
+  in.fetched = nullptr;
+  in.fetched_count = 0;
+  in.scope = static_cast<GCERT_RevocationScope>(7);
+  expect(GCERT_ERR_INVALID, "an unknown scope");
+  in.scope = GCERT_SCOPE_PATH;
+  GCERT_X509 blank;
+  std::memset(&blank, 0, sizeof blank);
+  std::vector<GCERT_X509> bad = {blank, xs[1], xs[2]};
+  in.path = bad.data();
+  expect(GCERT_ERR_INVALID, "a certificate without its DER");
+  in.path = xs.data();
+  /* Past the bounds. */
+  std::vector<GCERT_X509> longp(GCERT_X509_CHAIN_MAX + 3, xs[0]);
+  in.path = longp.data();
+  in.path_len = longp.size();
+  expect(GCERT_ERR_LIMIT, "a path too long");
+  in.path = xs.data();
+  in.path_len = 3;
+  std::vector<GCERT_RevocationAnswer> many(GCERT_REVOCATION_ANSWERS_MAX + 1, two[0]);
+  in.fetched = many.data();
+  in.fetched_count = many.size();
+  expect(GCERT_ERR_LIMIT, "too many fetched answers");
+  in.fetched = nullptr;
+  in.fetched_count = 0;
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  lim.max_chain_pool = 2;
+  in.limits = &lim;
+  const void * pp[1] = {w.ica.data()};
+  size_t pl[1] = {w.ica.size()};
+  in.pool = pp;
+  in.pool_lens = pl;
+  in.pool_count = 1;
+  expect(GCERT_ERR_LIMIT, "a pool past max_chain_pool");
+  lim.max_chain_pool = 3;
+  expect(GCERT_OK, "a pool within it");
+  gcert_revocation_result_free(nullptr);
+}
+
+namespace {
+
+struct Counter {
+  size_t calls = 0, fail_at = 0, live = 0;
+};
+
+GCERT_Allocator counting(Counter * f) {
+  auto m = [](void * ctx, size_t n) -> void * {
+    auto * c = static_cast<Counter *>(ctx);
+    if (++c->calls == c->fail_at) return nullptr;
+    void * p = std::malloc(n == 0 ? 1 : n);
+    if (p) c->live++;
+    return p;
+  };
+  auto ca = [](void * ctx, size_t a, size_t b) -> void * {
+    auto * c = static_cast<Counter *>(ctx);
+    if (++c->calls == c->fail_at) return nullptr;
+    void * p = std::calloc(a == 0 ? 1 : a, b == 0 ? 1 : b);
+    if (p) c->live++;
+    return p;
+  };
+  auto r = [](void * ctx, void * old, size_t n) -> void * {
+    auto * c = static_cast<Counter *>(ctx);
+    if (++c->calls == c->fail_at) return nullptr;
+    void * p = std::realloc(old, n == 0 ? 1 : n);
+    if (p && !old) c->live++;
+    return p;
+  };
+  auto fr = [](void * ctx, void * p) {
+    auto * c = static_cast<Counter *>(ctx);
+    if (p) c->live--;
+    std::free(p);
+  };
+  GCERT_Allocator a = {f, m, ca, r, fr};
+  return a;
+}
+
+}  // namespace
+
+TEST(RevPath, EveryAllocationMayFail) {
+  World w;
+  std::vector<GCERT_X509> xs = {x509(w.indirect_leaf), x509(w.ca), x509(w.root)};
+  Bytes sd = good_staple(w);
+  Bytes rl = root_list();
+  GCERT_RevocationAnswer st;
+  std::memset(&st, 0, sizeof st);
+  st.kind = GCERT_EVIDENCE_OCSP;
+  st.der = sd.data();
+  st.len = sd.size();
+  GCERT_RevocationAnswer fe;
+  std::memset(&fe, 0, sizeof fe);
+  fe.position = 1;
+  fe.kind = GCERT_EVIDENCE_CRL;
+  fe.der = rl.data();
+  fe.len = rl.size();
+  const void * pp[1] = {w.ica.data()};
+  size_t pl[1] = {w.ica.size()};
+  bool finished = false;
+  for (size_t at = 1; at < 2000 && !finished; at++) {
+    GCERT_RevocationStore * store = nullptr;
+    ASSERT_EQ(gcert_revstore_new(nullptr, nullptr, &store), GCERT_OK);
+    int stored = 0;
+    ASSERT_EQ(gcert_revstore_add_crl(store, rl.data(), rl.size(), GCERT_STORE_LOADED, kNow,
+        &stored), GCERT_OK);
+    Counter c;
+    c.fail_at = at;
+    GCERT_Allocator a = counting(&c);
+    GCERT_RevocationCheck in;
+    std::memset(&in, 0, sizeof in);
+    in.path = xs.data();
+    in.path_len = 3;
+    in.staples = &st;
+    in.staple_count = 1;
+    in.fetched = &fe;
+    in.fetched_count = 1;
+    in.store = store;
+    in.pool = pp;
+    in.pool_lens = pl;
+    in.pool_count = 1;
+    in.alloc = &a;
+    GCERT_RevocationResult * out = nullptr;
+    GCERT_Result r = gcert_revocation_check_path(&in, kNow, &out);
+    if (r == GCERT_OK) {
+      ASSERT_NE(out, nullptr);
+      EXPECT_EQ(out->outcomes[1].status, GCERT_OUTCOME_GOOD) << at;
+      gcert_revocation_result_free(out);
+      finished = c.calls < at;
+    } else {
+      EXPECT_EQ(r, GCERT_ERR_OOM) << at;
+      EXPECT_EQ(out, nullptr) << at;
+    }
+    EXPECT_EQ(c.live, 0u) << at;
+    gcert_revstore_free(store);
+  }
+  EXPECT_TRUE(finished);
+}
+
+int main(int argc, char ** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

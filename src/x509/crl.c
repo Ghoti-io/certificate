@@ -766,6 +766,14 @@ static int entry_order(const void * x, const void * y) {
   return serial_cmp(a->serial, a->serial_len, b->serial, b->serial_len);
 }
 
+size_t gcert_crl_index_bytes(const GCERT_CrlIndex * index) {
+  if (index == NULL) {
+    return 0;
+  }
+  return sizeof *index + index->count * sizeof *index->entries +
+      index->group_count * sizeof *index->groups;
+}
+
 void gcert_crl_index_free(GCERT_CrlIndex * index) {
   const GCERT_Allocator * a;
   if (index == NULL) {

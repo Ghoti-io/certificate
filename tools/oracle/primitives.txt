@@ -27,5 +27,6 @@ general_names	implemented	self	-
 chain	implemented	openssl-diff	-
 policy	implemented	openssl-diff	-
 revocation	implemented	openssl-diff	-
+revstore	implemented	self	-
 key	implemented	openssl-diff	-
 ssh_cert	excluded	none	-

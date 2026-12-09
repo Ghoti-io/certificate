@@ -391,7 +391,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(CERTLIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing
-.PHONY: check-secret check-foundation check-fuzz-ub check-harden check-depfiles check-sanitizer-build
+.PHONY: check-secret check-foundation check-fuzz-ub check-harden check-depfiles check-sanitizer-build test-tsan
 .PHONY: check-analyzer analyze
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -782,6 +782,69 @@ test-asan: $(ASAN_TEST_EXECUTABLES) ## Build with ASan+UBSan and run the tests
 	@printf '\nASan+UBSan suite clean.\n'
 
 ####################################################################
+# ThreadSanitizer, in its own tree
+####################################################################
+
+# The evidence store is the one object this library shares across threads,
+# so the concurrency test is its own program (tests/tsan/), built with the
+# library's objects under -fsanitize=thread. The dependencies (cutil,
+# security) are not instrumented; cutil's mutex is header-only over pthreads,
+# which TSan intercepts, so every lock the store takes is seen.
+#
+# LD_PRELOAD is cleared, not inherited: the TSan runtime is first in the
+# program's own NEEDED list, and a preload from the environment would only
+# reach an uninstrumented child. Linux only.
+TSAN_SAN_FLAGS := -fsanitize=thread -fno-omit-frame-pointer -g -O1
+TSAN_BUILD_DIR := ./build/$(BUILD)-tsan
+TSAN_OBJ_DIR := $(TSAN_BUILD_DIR)/objects
+TSAN_FLAGS_STAMP := $(TSAN_OBJ_DIR)/.flags
+TSAN_APP_DIR := $(TSAN_BUILD_DIR)/apps
+TSAN_LIBOBJECTS := $(patsubst src/%.c,$(TSAN_OBJ_DIR)/%.o,$(SOURCES))
+TSAN_TEST_NAMES := $(basename $(notdir $(wildcard tests/tsan/tsan_*.cpp)))
+TSAN_TEST_BINARIES := $(addprefix $(TSAN_APP_DIR)/,$(addsuffix $(EXE_EXTENSION),$(TSAN_TEST_NAMES)))
+TSAN_DEPFILES := $(TSAN_LIBOBJECTS:.o=.d) \
+    $(addprefix $(TSAN_OBJ_DIR)/tests/,$(addsuffix .d,$(TSAN_TEST_NAMES)))
+-include $(TSAN_DEPFILES)
+TSAN_ARCHIVE := $(TSAN_APP_DIR)/$(STATIC_TARGET)
+TSAN_CERTLIBRARY := -Wl,--whole-archive $(TSAN_ARCHIVE) -Wl,--no-whole-archive $(DEP_LIBS)
+TSAN_CFLAGS := $(CFLAGS) $(TSAN_SAN_FLAGS) -DGCERT_BUILD -fPIC
+TSAN_CXXFLAGS := $(CXXFLAGS) $(TSAN_SAN_FLAGS)
+TSAN_LDFLAGS := $(LDFLAGS) $(TSAN_SAN_FLAGS) -lpthread
+
+$(TSAN_OBJ_DIR)/%.o: src/%.c $(TSAN_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(TSAN_CFLAGS) $(INCLUDE) -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+$(TSAN_ARCHIVE): $(TSAN_LIBOBJECTS)
+	@mkdir -p $(@D)
+	@rm -f $@
+	ar rcs $@ $^
+
+.SECONDARY: $(addprefix $(TSAN_OBJ_DIR)/tests/,$(addsuffix .o,$(TSAN_TEST_NAMES)))
+
+$(TSAN_OBJ_DIR)/tests/%.o: tests/tsan/%.cpp $(TSAN_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(TSAN_CXXFLAGS) $(INCLUDE) -Itests -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+$(TSAN_APP_DIR)/%$(EXE_EXTENSION): $(TSAN_OBJ_DIR)/tests/%.o $(TSAN_ARCHIVE) $(TSAN_FLAGS_STAMP)
+	@mkdir -p $(@D)
+	$(CXX) $(TSAN_CXXFLAGS) -o $@ $< $(TSAN_LDFLAGS) $(TSAN_CERTLIBRARY) $(DEP_LIBS) $(TESTFLAGS)
+
+test-tsan: ## Build the concurrency tests with ThreadSanitizer and run them (Linux)
+ifeq ($(OS_NAME), Linux)
+test-tsan: $(TSAN_TEST_BINARIES)
+	@for t in $(TSAN_TEST_BINARIES); do \
+		printf '\n### TSan %s ###\n\n' "$$(basename $$t)"; \
+		env LD_PRELOAD= LD_LIBRARY_PATH="$(LIB_INSTALL_PATH)/$(SUITE)" \
+			TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+			$$t --gtest_brief=1 || exit 1; \
+	done
+	@printf '\nTSan suite clean.\n'
+else
+	@printf 'test-tsan: ThreadSanitizer builds are only supported on Linux\n' >&2; exit 1
+endif
+
+####################################################################
 # Fuzzing
 ####################################################################
 
@@ -855,8 +918,10 @@ $(eval $(call fuzz-rule,fuzz_chain,chain))
 $(eval $(call fuzz-rule,fuzz_key,key))
 $(eval $(call fuzz-rule,fuzz_dn,dn))
 $(eval $(call fuzz-rule,fuzz_constraints,constraints))
+$(eval $(call fuzz-rule,fuzz_revocation_signed,revocation_signed))
 
-FUZZERS := chain constraints crl der dn identity key names ocsp pem pkcs12 pkcs8 trust x509
+FUZZERS := chain constraints crl der dn identity key names ocsp pem pkcs12 pkcs8 \
+    revocation_signed trust x509
 
 fuzz: $(addprefix fuzz-run-,$(FUZZERS)) ## Build and run every fuzzer
 
@@ -1015,6 +1080,11 @@ $(FLAGS_STAMP): force-flags
 $(ASAN_FLAGS_STAMP): force-flags
 	@mkdir -p $(@D)
 	@printf '%s\n' '$(CC) $(CXX) $(ASAN_CFLAGS) $(ASAN_CXXFLAGS) $(ASAN_LDFLAGS) $(INCLUDE) $(TEST_DATA) $(ASAN_CERTLIBRARY) $(DEP_LIBS) $(TESTFLAGS)' > $@.new
+	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
+
+$(TSAN_FLAGS_STAMP): force-flags
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(CC) $(CXX) $(TSAN_CFLAGS) $(TSAN_CXXFLAGS) $(TSAN_LDFLAGS) $(INCLUDE) $(TSAN_CERTLIBRARY) $(DEP_LIBS) $(TESTFLAGS)' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
 
 $(FUZZ_FLAGS_STAMP): force-flags
