@@ -114,16 +114,23 @@ static int may_sign(const GCERT_X509 * issuer, int need_crl_sign) {
 
 /* GCERT_REVOCATION_NONE when an answer produced at @p this_update, good until
  * @p next_update, is fresh at @p now. */
+/* @p later is after @p earlier by more than @p limit. The difference is
+ * taken unsigned once the order is known: far-apart times would overflow a
+ * signed subtraction. @p limit is positive (resolve and in_force see to it). */
+static int past(int64_t later, int64_t earlier, int64_t limit) {
+  return later > earlier && (uint64_t)later - (uint64_t)earlier > (uint64_t)limit;
+}
+
 static GCERT_RevocationReason fresh(int64_t this_update, int have_next, int64_t next_update,
     int64_t now, const GCERT_RevocationPolicy * p) {
-  if (this_update > now && this_update - now > p->clock_skew) {
+  if (past(this_update, now, p->clock_skew)) {
     return GCERT_REVOCATION_NOT_YET_VALID;
   }
   if (have_next) {
-    if (now > next_update && now - next_update > p->clock_skew) {
+    if (past(now, next_update, p->clock_skew)) {
       return GCERT_REVOCATION_STALE;
     }
-  } else if (now > this_update && now - this_update > p->max_age) {
+  } else if (past(now, this_update, p->max_age)) {
     return GCERT_REVOCATION_STALE;
   }
   return GCERT_REVOCATION_NONE;
@@ -162,6 +169,7 @@ GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 * issuer,
   why = fresh(crl->this_update, crl->next_set, crl->next_update, now, &p);
   if (why != GCERT_REVOCATION_NONE) {
     unusable(out, why);
+    set_times(out, crl->this_update, crl->next_set, crl->next_update, &p);
     return GCERT_OK;
   }
   result = gcert_crl_contains(crl, cert->serial, cert->serial_len);
@@ -222,13 +230,10 @@ static int id_names(const GCERT_Ocsp * ocsp, const GCERT_X509 * cand) {
 /* In force at @p now, with @p skew of tolerance either side (RFC 6960
  * 4.2.2.2.1 does not exempt a responder from the clock everyone else has). */
 static int in_force(const GCERT_X509 * c, int64_t now, int64_t skew) {
-  if (c->not_before > now && c->not_before - now > skew) {
-    return 0;
+  if (skew < 0) {
+    skew = 0;
   }
-  if (now > c->not_after && now - c->not_after > skew) {
-    return 0;
-  }
-  return 1;
+  return !past(c->not_before, now, skew) && !past(now, c->not_after, skew);
 }
 
 /* RFC 6960 4.2.2.2, the third criterion: issued directly by the CA that
@@ -239,6 +244,7 @@ static int delegated_ok(const GCERT_X509 * r, const GCERT_X509 * issuer, int64_t
       r->issuer != NULL &&
       gcert_dn_same(r->issuer, r->issuer_len, issuer->subject, issuer->subject_len) &&
       r->eku_set && (r->eku & GCERT_X509_EKU_OCSP_SIGNING) != 0 &&
+      (!r->key_usage_set || (r->key_usage & GCERT_X509_KU_DIGITAL_SIGNATURE) != 0) &&
       in_force(r, now, skew);
 }
 
@@ -363,6 +369,7 @@ GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer
   const unsigned char * nonce = NULL;
   size_t nonce_len = 0;
   int responder_unchecked = 0;
+  int64_t vouched_until = INT64_MAX;
   const unsigned char * names[2];
   size_t name_lens[2];
   size_t name_count;
@@ -455,10 +462,15 @@ GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer
       }
       if (verdict.status == GCERT_REVOCATION_REVOKED) {
         unusable(out, GCERT_REVOCATION_RESPONDER);
+        out->responder = signer->der;
+        out->responder_len = signer->der != NULL ? signer->der_len : 0;
         return GCERT_OK;
       }
       if (verdict.status == GCERT_REVOCATION_GOOD) {
         good = 1;
+        if (verdict.expires < vouched_until) {
+          vouched_until = verdict.expires;
+        }
       }
     }
     responder_unchecked = !good;
@@ -553,37 +565,47 @@ GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer
       answer.have_next_update = 1;
     }
   }
-  if (conflict) {
+  /* Agreeing entries merged from different SingleResponses can end before
+   * they begin, an order gcert_ocsp_entry_next refuses within one entry. */
+  if (conflict || (found && answer.have_next_update && answer.next_update < answer.this_update)) {
     unusable(out, GCERT_REVOCATION_CONFLICT);
     return GCERT_OK;
   }
-  if (!found || answer.status == GCERT_OCSP_UNKNOWN) {
+  if (!found) {
     unusable(out, GCERT_REVOCATION_UNKNOWN_CERT);
     return GCERT_OK;
   }
 
-  /* 6. Fresh at @p now. */
-  why = fresh(answer.this_update, answer.have_next_update, answer.next_update, now, &p);
-  if (why == GCERT_REVOCATION_NONE && !answer.have_next_update && p.require_next_update) {
-    why = GCERT_REVOCATION_STALE;
+  /* From here the entry for the certificate was found and read: the times
+   * and the signer are reported whatever the outcome. */
+  if (answer.status == GCERT_OCSP_UNKNOWN) {
+    why = GCERT_REVOCATION_UNKNOWN_CERT;
+  } else {
+    /* 6. Fresh at @p now. */
+    why = fresh(answer.this_update, answer.have_next_update, answer.next_update, now, &p);
+    if (why == GCERT_REVOCATION_NONE && !answer.have_next_update && p.require_next_update) {
+      why = GCERT_REVOCATION_STALE;
+    }
+    /* An unchecked responder holds back only a good answer: believing a
+     * revocation from it can only refuse. */
+    if (why == GCERT_REVOCATION_NONE && responder_unchecked &&
+        answer.status == GCERT_OCSP_GOOD) {
+      why = GCERT_REVOCATION_RESPONDER_UNCHECKED;
+    }
   }
-  if (why != GCERT_REVOCATION_NONE) {
-    unusable(out, why);
-    set_times(out, answer.this_update, answer.have_next_update, answer.next_update, &p);
-    out->signer = kind;
-    return GCERT_OK;
+  unusable(out, why);
+  set_times(out, answer.this_update, answer.have_next_update, answer.next_update, &p);
+  if (vouched_until < out->expires) {
+    out->expires = vouched_until;
   }
-  if (responder_unchecked) {
-    unusable(out, GCERT_REVOCATION_RESPONDER_UNCHECKED);
-    set_times(out, answer.this_update, answer.have_next_update, answer.next_update, &p);
-    out->signer = kind;
+  out->signer = kind;
+  if (why == GCERT_REVOCATION_RESPONDER_UNCHECKED) {
     out->responder = signer->der;
     out->responder_len = signer->der != NULL ? signer->der_len : 0;
+  }
+  if (why != GCERT_REVOCATION_NONE) {
     return GCERT_OK;
   }
-  unusable(out, GCERT_REVOCATION_NONE);
-  set_times(out, answer.this_update, answer.have_next_update, answer.next_update, &p);
-  out->signer = kind;
   if (answer.status == GCERT_OCSP_GOOD) {
     out->status = GCERT_REVOCATION_GOOD;
   } else {

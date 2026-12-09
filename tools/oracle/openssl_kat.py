@@ -27,6 +27,7 @@ import ipaddress
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1823,13 +1824,21 @@ def diff_revocation():
                 raise SystemExit(1)
             return out
 
-        def nonce_theirs(req, resp):
-            """OpenSSL's nonce check of `resp` against the request `req`."""
+        def nonce_verdict(req, resp):
+            """OpenSSL's nonce check of `resp` against the request `req`:
+            "ok", "mismatch" for its own nonce verdict, or "other"."""
             done = ossl(["ocsp", "-reqin", req, "-respin", resp, "-CAfile",
                          pki.path("ca", "pem")], scratch)
             text = (done.stdout + done.stderr).decode()
-            return (done.returncode == 0 and "Response verify OK" in text
-                    and "nonce" not in text.lower())
+            if "Nonce Verify error" in text:
+                return "mismatch"
+            if done.returncode == 0 and "Response verify OK" in text and \
+                    "nonce" not in text.lower():
+                return "ok"
+            return "other"
+
+        def nonce_theirs(req, resp):
+            return nonce_verdict(req, resp) == "ok"
 
         def same(label, a, b, want):
             if a != b or a != want:
@@ -1866,6 +1875,18 @@ def diff_revocation():
                     raise SystemExit(1)
                 declared.differ("responder-unchecked", label)
 
+        # A byKey ResponderID (RFC 6960 4.2.2.3), which OpenSSL writes for
+        # -resp_key_id: read and checked here.
+        resp = respond("bykey", "revoked", "ca", ["-resp_key_id"])
+        text = must(ossl(["ocsp", "-respin", resp, "-resp_text", "-noverify"], scratch),
+                    "ocsp -resp_text").stdout.decode()
+        rid = [line for line in text.splitlines() if "Responder Id:" in line]
+        if len(rid) != 1 or "CN" in rid[0]:
+            sys.stderr.write("-resp_key_id did not write a byKey ResponderID:\n%s\n" % text)
+            raise SystemExit(1)
+        same("byKey ResponderID", ocsp_ours(resp, "revoked"), ocsp_theirs(resp, "revoked"),
+             "revoked")
+
         # A SHA-384 CertID, in OpenSSL's request and answered by it.
         for leaf in ("good", "revoked"):
             resp = respond("sha384-" + leaf, leaf, "ca", digest="-sha384")
@@ -1901,8 +1922,8 @@ def diff_revocation():
         same("nonce echoed", a, b, "good")
         other_req = request("req-other", "good", "sha256", other_nonce)
         a = ocsp_ours(resp, "good", extra=["--nonce", other_nonce], full=True)
-        b = "good" if nonce_theirs(other_req, resp) else "unusable"
-        if a != "unusable nonce" or b != "unusable":
+        b = nonce_verdict(other_req, resp)
+        if a != "unusable nonce" or b != "mismatch":
             sys.stderr.write("ocsp nonce mismatched: this library %s, OpenSSL %s\n" % (a, b))
             raise SystemExit(1)
         declared.agree()
@@ -1925,14 +1946,19 @@ def diff_revocation():
         # ocsp -port` on the loopback address, answered, and checked here.
         trip_req = request("req-trip", "revoked", None, nonce)
         trip_resp = pki.path("trip", "resp")
+        # A port the kernel says is free. In the container the loopback is
+        # the container's own, but in host mode it is shared.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
         script = (
-            "openssl ocsp -index %s -CA %s -rsigner %s -rkey %s -port 18888 "
+            "openssl ocsp -index %s -CA %s -rsigner %s -rkey %s -port %d "
             "-nrequest 1 -ndays 7 >/dev/null 2>&1 & "
             "for i in 1 2 3 4 5 6 7 8 9 10; do "
-            "openssl ocsp -reqin %s -url http://127.0.0.1:18888 -respout %s -noverify "
+            "openssl ocsp -reqin %s -url http://127.0.0.1:%d -respout %s -noverify "
             ">/dev/null 2>&1 && break; sleep 1; done; wait"
             % (db, pki.path("ca", "pem"), pki.path("ca", "pem"), pki.path("ca", "key"),
-               trip_req, trip_resp))
+               port, trip_req, port, trip_resp))
         done = subprocess.run(oracle_env.command("openssl", ["timeout", "60", "sh", "-c", script],
                                                  scratch=scratch), capture_output=True)
         if done.returncode != 0 or not os.path.exists(trip_resp):

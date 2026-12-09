@@ -569,6 +569,8 @@ GCERT_Result gcert_ocsp_status(const GCERT_Ocsp * ocsp, uint32_t hash,
   const unsigned char * p;
   size_t left;
   size_t expect;
+  GCERT_Ocsp_Single answer;
+  int found = 0;
 
   if (ocsp == NULL || out == NULL || (name_hash == NULL && name_hash_len != 0) ||
       (key_hash == NULL && key_hash_len != 0) || (serial == NULL && serial_len != 0)) {
@@ -591,6 +593,8 @@ GCERT_Result gcert_ocsp_status(const GCERT_Ocsp * ocsp, uint32_t hash,
   if (name_hash_len != expect || key_hash_len != expect) {
     return GCERT_ERR_INVALID;
   }
+  /* Every entry is parsed, including those after the answer: the response
+   * is well-formed or it is not, whichever certificate is asked about. */
   p = ocsp->responses;
   left = ocsp->responses_len;
   while (left != 0) {
@@ -599,7 +603,7 @@ GCERT_Result gcert_ocsp_status(const GCERT_Ocsp * ocsp, uint32_t hash,
     if (result != GCERT_OK) {
       return result;
     }
-    if (e.hash != hash ||
+    if (found || e.hash != hash ||
         !gcert_der_eq(e.name_hash, e.name_hash_len, (const unsigned char *)name_hash,
             name_hash_len) ||
         !gcert_der_eq(e.key_hash, e.key_hash_len, (const unsigned char *)key_hash,
@@ -611,18 +615,21 @@ GCERT_Result gcert_ocsp_status(const GCERT_Ocsp * ocsp, uint32_t hash,
     /* singleExtensions of the entry being answered, and a critical one this
      * parser does not understand refuses the answer rather than being read
      * past. Only this entry's: a critical extension on another certificate's
-     * entry says nothing about this one, and refusing the whole response for
-     * it would let an unrelated entry deny service for this one. */
+     * entry says nothing about this one. */
     if (e.extensions != NULL) {
       result = gcert_ocsp_extensions_check(e.extensions, e.extensions_len);
       if (result != GCERT_OK) {
         return result;
       }
     }
-    *out = e.single;
-    return GCERT_OK;
+    answer = e.single;
+    found = 1;
   }
-  return GCERT_ERR_MISMATCH;
+  if (!found) {
+    return GCERT_ERR_MISMATCH;
+  }
+  *out = answer;
+  return GCERT_OK;
 }
 
 GCERT_Result gcert_ocsp_responder_id(const GCERT_Ocsp * ocsp, uint32_t * kind,

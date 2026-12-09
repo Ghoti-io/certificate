@@ -27,9 +27,9 @@
  * `revoke crl <list.der> <issuer.der> <cert.der> <now>` or `revoke ocsp
  * <response.der> <issuer.der> <cert.der> <now> [options]`, where the options
  * are `--responder <cert.der>` (a delegated responder's certificate),
- * `--responder-crl <list.der>` (a CRL that may cover the responder; may be
- * repeated), `--local <cert.der>` (a responder trusted for every CA),
- * `--nonce <hex>` (the nonce the request carried) and `--require-nonce`.
+ * `--responder-crl <list.der>` (a CRL that may cover the responder; up to
+ * four), `--local <cert.der>` (a responder trusted for every CA; once),
+ * `--nonce <64 hex digits>` (the nonce the request carried) and `--require-nonce`.
  * Prints `good`, `revoked` or `unusable <reason>` and exits 0, 1 or 2.
  *
  * `revoke request <issuer.der> <cert.der> <out.der> [--hash sha1|sha256|
@@ -85,10 +85,14 @@ static int hex_digit(char c) {
   return -1;
 }
 
+/* Exactly @p cap octets as 2 * @p cap hex digits: a nonce is
+ * GCERT_OCSP_NONCE_LEN octets, which is what the builder writes. */
 static int parse_hex(const char * text, unsigned char * out, size_t cap, size_t * len) {
   size_t n = strlen(text);
   size_t i;
-  if (n == 0 || n % 2 != 0 || n / 2 > cap) {
+  if (n != 2 * cap) {
+    /* check-secret: allow printf -- a usage message about a public nonce, never a secret */
+    fprintf(stderr, "revoke: a nonce is exactly %u hex digits\n", (unsigned)(2 * cap));
     return 0;
   }
   for (i = 0; i < n / 2; i++) {
@@ -239,7 +243,7 @@ int main(int argc, char ** argv) {
   const GCERT_Crl * crl_list[MAX_CRLS];
   GCERT_RevocationPolicy policy;
   GCERT_OcspOptions opt;
-  unsigned char nonce[GCERT_OCSP_NONCE_MAX];
+  unsigned char nonce[GCERT_OCSP_NONCE_LEN];
   GCERT_Revocation out;
   GCERT_Result r;
   int64_t now;
@@ -301,9 +305,13 @@ int main(int argc, char ** argv) {
         }
         opt.responder = &responder;
       /* check-secret: allow strcmp -- command-line words, never a secret */
-      } else if (strcmp(argv[i], "--responder-crl") == 0 && i + 1 < argc &&
-          opt.responder_crl_count < MAX_CRLS) {
+      } else if (strcmp(argv[i], "--responder-crl") == 0 && i + 1 < argc) {
         size_t k = opt.responder_crl_count;
+        if (k == MAX_CRLS) {
+          /* check-secret: allow printf -- a usage message, never a secret */
+          fprintf(stderr, "revoke: at most %d --responder-crl\n", MAX_CRLS);
+          return 3;
+        }
         if (!read_file(argv[++i], crl_buf[k], &len) ||
             gcert_crl_parse(crl_buf[k], len, &crls[k]) != GCERT_OK) {
           /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
@@ -314,6 +322,11 @@ int main(int argc, char ** argv) {
         opt.responder_crl_count = k + 1;
       /* check-secret: allow strcmp -- command-line words, never a secret */
       } else if (strcmp(argv[i], "--local") == 0 && i + 1 < argc) {
+        if (opt.local_count != 0) {
+          /* check-secret: allow printf -- a usage message, never a secret */
+          fprintf(stderr, "revoke: --local may be given once\n");
+          return 3;
+        }
         if (!read_file(argv[++i], local_buf, &len) ||
             gcert_x509_parse(local_buf, len, &local) != GCERT_OK) {
           /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */

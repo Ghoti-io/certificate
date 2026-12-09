@@ -553,6 +553,23 @@ TEST(OcspRequest, Refusals) {
       out.size(), &len), GCERT_ERR_INVALID);
   EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, &p.ca.x, 99, nullptr, 0, out.data(),
       out.size(), &len), GCERT_ERR_INVALID);
+  /* A serial the parser could never have produced: none, or over 20 octets
+   * (RFC 5280 4.1.2.2). */
+  {
+    GCERT_X509 odd = p.leaf.x;
+    unsigned char serial[21];
+    std::memset(serial, 0x11, sizeof serial);
+    odd.serial = serial;
+    odd.serial_len = 0;
+    EXPECT_EQ(gcert_ocsp_request_build(&odd, &p.ca.x, 0, nullptr, 0, out.data(),
+        out.size(), &len), GCERT_ERR_INVALID);
+    odd.serial_len = 21;
+    EXPECT_EQ(gcert_ocsp_request_build(&odd, &p.ca.x, 0, nullptr, 0, out.data(),
+        out.size(), &len), GCERT_ERR_INVALID);
+    odd.serial_len = 20;
+    EXPECT_EQ(gcert_ocsp_request_build(&odd, &p.ca.x, 0, nullptr, 0, out.data(),
+        out.size(), &len), GCERT_OK);
+  }
   /* Not the issuer of this certificate. */
   EXPECT_EQ(gcert_ocsp_request_build(&p.leaf.x, &p.leaf.x, 0, nullptr, 0, out.data(),
       out.size(), &len), GCERT_ERR_MISMATCH);

@@ -158,7 +158,8 @@ GCERT_Result gcert_ocsp_request_build(const GCERT_X509 * cert,
   size_t serial_len;
 
   if (cert == NULL || issuer == NULL || out_len == NULL || (out == NULL && cap != 0) ||
-      cert->serial == NULL || cert->serial_len == 0 || cert->issuer == NULL ||
+      cert->serial == NULL || cert->serial_len == 0 || cert->serial_len > 20 ||
+      cert->issuer == NULL ||
       issuer->subject == NULL || issuer->key_bits == NULL) {
     return GCERT_ERR_INVALID;
   }
@@ -255,11 +256,16 @@ GCERT_Result gcert_ocsp_request_build(const GCERT_X509 * cert,
   return GCERT_OK;
 }
 
-GCERT_Result gcert_ocsp_nonce_generate(unsigned char out[32]) {
+GCERT_Result gcert_ocsp_nonce_generate(unsigned char out[GCERT_OCSP_NONCE_LEN]) {
+  GSEC_Result r;
   if (out == NULL) {
     return GCERT_ERR_INVALID;
   }
-  return gcert_from_gsec(gsec_random_bytes(out, GCERT_OCSP_NONCE_LEN, NULL));
+  r = gsec_random_bytes(out, GCERT_OCSP_NONCE_LEN, NULL);
+  if (r != GSEC_OK) {
+    memset(out, 0, GCERT_OCSP_NONCE_LEN);
+  }
+  return gcert_from_gsec(r);
 }
 
 GCERT_Result gcert_ocsp_request_url(const char * url, size_t url_len, const void * req,

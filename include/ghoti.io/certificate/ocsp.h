@@ -29,10 +29,13 @@
  * response is bytes the caller received. A critical extension this parser
  * does not understand is rejected: the response's own at parse time, and
  * the answered SingleResponse's by ::gcert_ocsp_status and
- * ::gcert_ocsp_check, which is where a per-entry one can matter. A critical
- * extension on some *other* certificate's entry is not examined, because
- * it says nothing about this one and refusing the whole response for it
- * would let an unrelated entry deny service. The pointers address the
+ * ::gcert_ocsp_check, which is where a per-entry one can matter. Every
+ * SingleResponse is parsed strictly for its syntax, whichever certificate it
+ * is about: the entries are under the signature, which the check verifies
+ * first, so only the responder can make one malformed, and a response with
+ * a malformed entry is malformed. The one thing left unexamined on another
+ * certificate's entry is a critical extension, which says nothing about the
+ * certificate asked about. The pointers address the
  * caller's buffer, except an ECDSA signature, which is copied into the
  * result.
  *
@@ -181,7 +184,10 @@ GCERT_API GCERT_Result gcert_ocsp_signed_by(const GCERT_Ocsp * ocsp,
  * entry for the certificate and refuses entries that disagree.
  *
  * @param out Filled on ::GCERT_OK. Not NULL.
- * @return ::GCERT_OK, ::GCERT_ERR_MISMATCH, ::GCERT_ERR_CORRUPT, or
+ * @return ::GCERT_OK; ::GCERT_ERR_MISMATCH when no entry is for the CertID;
+ *   ::GCERT_ERR_CORRUPT when any SingleResponse in the response is
+ *   malformed, including one for another certificate, or the answered entry
+ *   carries a critical extension this parser does not understand; or
  *   ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_ocsp_status(const GCERT_Ocsp * ocsp, uint32_t hash,
@@ -274,7 +280,9 @@ GCERT_API GCERT_Result gcert_ocsp_cert_next(const GCERT_Ocsp * ocsp,
  *   @p issuer as its issuer (names compared as RFC 5280 7.1 compares them);
  *   ::GCERT_ERR_LIMIT when @p cap is too small, with nothing written;
  *   ::GCERT_ERR_INVALID for a NULL argument, a @p hash that is not one of the
- *   four, or a nonce of any length but ::GCERT_OCSP_NONCE_LEN; or
+ *   four, a nonce of any length but ::GCERT_OCSP_NONCE_LEN, or a serial of
+ *   0 or more than 20 octets (the bound ::gcert_x509_parse enforces, RFC
+ *   5280 4.1.2.2); or
  *   ::GCERT_ERR_INTERNAL when a hash fails.
  */
 GCERT_API GCERT_Result gcert_ocsp_request_build(const GCERT_X509 * cert,
@@ -283,12 +291,13 @@ GCERT_API GCERT_Result gcert_ocsp_request_build(const GCERT_X509 * cert,
 
 /**
  * @brief Fill @p out with a fresh ::GCERT_OCSP_NONCE_LEN-octet nonce from
- *   the kernel generator.
+ *   `security`'s random source (gsec_random_bytes).
  *
- * @return ::GCERT_OK, ::GCERT_ERR_INVALID, or ::GCERT_ERR_IO when the
- *   generator fails (and @p out is wiped).
+ * @return ::GCERT_OK; ::GCERT_ERR_INVALID for a NULL @p out; or the random
+ *   source's failure, converted to a ::GCERT_Result, in which case @p out is
+ *   zeroed.
  */
-GCERT_API GCERT_Result gcert_ocsp_nonce_generate(unsigned char out[32]);
+GCERT_API GCERT_Result gcert_ocsp_nonce_generate(unsigned char out[GCERT_OCSP_NONCE_LEN]);
 
 /**
  * @brief The URL for sending a request with HTTP GET (RFC 6960 A.1, RFC 5019

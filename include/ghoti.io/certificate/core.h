@@ -161,15 +161,20 @@ typedef struct GCERT_Limits {
    * Most SingleResponses ::gcert_ocsp_check walks in one OCSP response.
    * Every entry is read, because two entries for one certificate that
    * disagree make the response unusable, so the walk cannot stop at the
-   * first match. A response with more is ::GCERT_ERR_LIMIT from the check,
-   * and unusable. Default ::GCERT_OCSP_SINGLES_DEFAULT; 0 means the default.
+   * first match. Walking past this many is ::GCERT_ERR_LIMIT from the check,
+   * and the response unusable; the entries are walked only once the signer,
+   * the responder's revocation and the nonce have passed, and a check that
+   * decides before then reads no further. Default ::GCERT_OCSP_SINGLES_DEFAULT; 0 means the default.
    */
   uint32_t max_ocsp_singles;
   /**
    * Most certificates ::gcert_ocsp_check reads from an OCSP response's
    * `certs` field, each a candidate delegated responder that costs a parse
-   * and a signature check. A response with more is ::GCERT_ERR_LIMIT from
-   * the check, and unusable. RFC 5019 2.2.2 asks for the responder's own
+   * and a signature check. The field is counted before any is parsed, and
+   * more than this many is ::GCERT_ERR_LIMIT from the check, and the
+   * response unusable; it is reached only when no local responder, the
+   * issuer or the caller's responder signed, and a check that decides
+   * before then reads no further. RFC 5019 2.2.2 asks for the responder's own
    * certificate there; real responses carry one or two. Default
    * ::GCERT_OCSP_CERTS_DEFAULT; 0 means the default.
    */

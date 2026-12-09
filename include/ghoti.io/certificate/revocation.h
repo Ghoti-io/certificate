@@ -122,15 +122,18 @@ typedef enum GCERT_RevocationReason {
   GCERT_REVOCATION_NOT_YET_VALID,    ///< Its thisUpdate is in the future beyond the skew.
   GCERT_REVOCATION_STALE,            ///< Past its nextUpdate, or older than the age limit.
   GCERT_REVOCATION_UNKNOWN_CERT,     ///< An OCSP response that does not cover this certificate, or says unknown.
-  GCERT_REVOCATION_RESPONDER,        ///< No signer the ResponderID names may answer for this issuer, or the delegated responder is revoked.
+  GCERT_REVOCATION_RESPONDER,        ///< No signer the ResponderID names may answer for this issuer, or the delegated responder is revoked on a CRL the caller supplied; in the second case ::GCERT_Revocation::responder names it.
   GCERT_REVOCATION_MALFORMED,        ///< It could not be read far enough to answer.
   /**
-   * The response is otherwise usable, and signed by a delegated responder
-   * whose own revocation could not be established: it has no
+   * The response says good and is otherwise usable, and signed by a
+   * delegated responder whose own revocation could not be established: it
+   * has no
    * id-pkix-ocsp-nocheck and none of the CRLs supplied covers it.
    * ::GCERT_Revocation::responder names the responder's certificate, whose
    * cRLDistributionPoints say what to fetch. Unlike
-   * ::GCERT_REVOCATION_RESPONDER, this is a fetch away from usable.
+   * ::GCERT_REVOCATION_RESPONDER, this is a fetch away from usable. A
+   * revoked answer from such a responder is reported as revoked: believing
+   * it can only refuse, so the responder's standing cannot make it worse.
    */
   GCERT_REVOCATION_RESPONDER_UNCHECKED,
   GCERT_REVOCATION_CONFLICT,         ///< Two entries for the certificate disagree in status, revocation time or reason.
@@ -149,10 +152,15 @@ typedef enum GCERT_OcspSigner {
  * @brief The result of checking one piece of evidence.
  *
  * The times are filled in whenever the answer for the certificate was found
- * and read, which includes an answer that is stale, not yet valid, or whose
- * responder is unchecked; they are 0 otherwise. @p expires is when the
- * answer stops being fresh under the policy the check used: nextUpdate plus
- * the skew, or, without nextUpdate, thisUpdate plus the age limit.
+ * and read: for OCSP, an answer that is good, revoked, unknown, stale, not
+ * yet valid, or whose responder is unchecked; for a CRL, one that is good,
+ * revoked, stale or not yet valid. ::GCERT_REVOCATION_CONFLICT and every
+ * failure before the answer is read leave them 0, and the signer
+ * ::GCERT_OCSP_SIGNER_NONE. @p expires is when the answer stops being fresh
+ * under the policy the check used: nextUpdate plus the skew, or, without
+ * nextUpdate, thisUpdate plus the age limit; for OCSP from a delegated
+ * responder vouched for by CRLs, no later than the earliest expiry among
+ * those CRLs' verdicts, since the answer is only as good as that evidence.
  */
 typedef struct GCERT_Revocation {
   GCERT_RevocationStatus status;  ///< Good, revoked, or unusable.
@@ -162,12 +170,13 @@ typedef struct GCERT_Revocation {
   int64_t this_update;            ///< thisUpdate of the answer; 0 when not read.
   int64_t next_update;            ///< nextUpdate of the answer; 0 when absent or not read.
   int64_t expires;                ///< When the answer stops being fresh; 0 when not read.
-  GCERT_OcspSigner signer;        ///< Who signed the OCSP response, once its signature has verified and its entry for the certificate was read: on good, revoked, stale and unchecked answers; ::GCERT_OCSP_SIGNER_NONE otherwise, and for a CRL.
+  GCERT_OcspSigner signer;        ///< Who signed the OCSP response, set whenever the times are (see above); ::GCERT_OCSP_SIGNER_NONE otherwise, and for a CRL.
   /**
-   * With ::GCERT_REVOCATION_RESPONDER_UNCHECKED, the delegated responder's
-   * certificate, as DER, in the response's `certs` or the caller's
-   * certificate (NULL when the caller's view has no GCERT_X509::der).
-   * Otherwise NULL.
+   * With ::GCERT_REVOCATION_RESPONDER_UNCHECKED, and with
+   * ::GCERT_REVOCATION_RESPONDER when a supplied CRL revokes the delegated
+   * responder, that responder's certificate, as DER, in the response's
+   * `certs` or the caller's certificate (NULL when the caller's view has no
+   * GCERT_X509::der). Otherwise NULL.
    */
   const unsigned char * responder;
   size_t responder_len;           ///< Length of @p responder.
@@ -250,8 +259,10 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 *
  *      response's `certs` (at most GCERT_Limits::max_ocsp_certs, or
  *      ::GCERT_ERR_LIMIT). It must be signed by @p issuer's key, name
  *      @p issuer as its issuer, carry extendedKeyUsage id-kp-OCSPSigning (a
- *      certificate with no extendedKeyUsage is not a responder), and be in
- *      force at @p now within the clock skew either side.
+ *      certificate with no extendedKeyUsage is not a responder), allow
+ *      digitalSignature when it carries keyUsage (RFC 5280 4.2.1.3; the
+ *      issuer's own key is not held to this, since CA keys commonly lack
+ *      it), and be in force at @p now within the clock skew either side.
  *
  *    The first whose key verifies the response's signature signs it.
  *    ::GCERT_REVOCATION_BAD_SIGNATURE when some candidate qualified and none
@@ -259,11 +270,14 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 *
  * 3. **A delegated responder's own revocation** (RFC 6960 4.2.2.2.1): with
  *    id-pkix-ocsp-nocheck it is trusted for its validity. Otherwise each of
  *    ::GCERT_OcspOptions::responder_crls that ::gcert_crl_check can use for
- *    it decides: revoked on any is ::GCERT_REVOCATION_RESPONDER. When none
- *    can be used, the response is judged on through step 6 and then, if it
- *    would have been usable, is ::GCERT_REVOCATION_RESPONDER_UNCHECKED, with
+ *    it decides: revoked on any is ::GCERT_REVOCATION_RESPONDER, with
+ *    ::GCERT_Revocation::responder set to the revoked responder; good on
+ *    any vouches for it, and the result expires no later than that CRL's
+ *    verdict. When none can be used, the response is judged on through
+ *    step 6 and then, if it would have been good, is
+ *    ::GCERT_REVOCATION_RESPONDER_UNCHECKED, with
  *    ::GCERT_Revocation::responder set: a CRL away from usable, and only
- *    then. No OCSP is asked about a responder, so this never recurses.
+ *    then. A revoked answer is reported as revoked all the same. No OCSP is asked about a responder, so this never recurses.
  *    Local responders and the issuer are not checked here.
  * 4. **The nonce** (RFC 8954, RFC 5019 4 and 7.1): with
  *    ::GCERT_OcspOptions::nonce, a response nonce that differs is
@@ -280,7 +294,8 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_Crl * crl, const GCERT_X509 *
  *    differ (RFC 6960 4.1.1 hashes the issuer's name, which both are). Two
  *    matches that disagree in status, revocation time or reason are
  *    ::GCERT_REVOCATION_CONFLICT; matches that agree are one answer, with the
- *    latest thisUpdate and the earliest nextUpdate among them. No match is
+ *    latest thisUpdate and the earliest nextUpdate among them, and if that
+ *    nextUpdate is before that thisUpdate they are a conflict too. No match is
  *    ::GCERT_REVOCATION_UNKNOWN_CERT; so is a status of unknown, which is
  *    unusable, not good. A critical singleExtension this library does not
  *    understand on a matching entry is ::GCERT_REVOCATION_MALFORMED.
