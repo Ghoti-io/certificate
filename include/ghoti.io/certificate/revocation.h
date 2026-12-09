@@ -728,6 +728,83 @@ GCERT_API size_t gcert_revstore_expire(GCERT_RevocationStore * store, int64_t no
 GCERT_API GCERT_Result gcert_revstore_stats(GCERT_RevocationStore * store,
     GCERT_RevocationStoreStats * out);
 
+/* --- Asking without the issuer -------------------------------------------- */
+
+/** The longest serial (its magnitude, leading zero octets dropped) a
+ *  ::GCERT_RevocationId holds: RFC 5280 4.1.2.2's 20 octets. */
+#define GCERT_REVOCATION_ID_SERIAL_MAX 20u
+
+/**
+ * @brief A certificate's identity for ::gcert_revstore_may_be_revoked, made
+ * while its issuer is at hand and kept without it (in a TLS session ticket,
+ * say). Every field is an octet string, so the struct has no padding and its
+ * 105 bytes may be copied as they are; it holds nothing secret.
+ */
+typedef struct GCERT_RevocationId {
+  /** SHA-256 of the issuer name's canonical form: two names RFC 5280 7.1
+   *  compares equal (::gcert_x509_name_equal) give the same digest. */
+  unsigned char name_hash[32];
+  /** SHA-256 of the issuer's subjectPublicKey, as an OCSP CertID's
+   *  issuerKeyHash under SHA-256. */
+  unsigned char key_sha256[32];
+  /** SHA-1 of the same: the hash most CertIDs carry, compared as it is. */
+  unsigned char key_sha1[20];
+  unsigned char serial[GCERT_REVOCATION_ID_SERIAL_MAX]; ///< The serial's magnitude, in its first @p serial_len octets; the rest zero.
+  unsigned char serial_len;                             ///< 1 to ::GCERT_REVOCATION_ID_SERIAL_MAX.
+} GCERT_RevocationId;
+
+/**
+ * @brief Make @p cert's ::GCERT_RevocationId, @p issuer being the
+ * certificate that issued it.
+ *
+ * @return ::GCERT_OK; ::GCERT_ERR_INVALID for a NULL argument or a
+ *   certificate without its issuer name, serial or key; ::GCERT_ERR_CORRUPT
+ *   for an issuer name that is not a well-formed Name;
+ *   ::GCERT_ERR_LIMIT for a serial longer than ::GCERT_REVOCATION_ID_SERIAL_MAX
+ *   octets, which cannot be asked about without the certificate (*out is
+ *   zeroed on every failure).
+ */
+GCERT_API GCERT_Result gcert_revocation_id(const GCERT_X509 * cert, const GCERT_X509 * issuer,
+    GCERT_RevocationId * out);
+
+/**
+ * @brief Might the certificate @p id names now be revoked, by what the store
+ * holds?
+ *
+ * **A hit means do a full check; no hit is not a verdict.** Nothing is
+ * authenticated here: every stored entry not expired at @p now counts,
+ * whether or not any check has yet verified it, so evidence loaded after
+ * @p id was made is never missed. *hit is 1 when one of these says the
+ * certificate is revoked, a certificateHold included:
+ * - **a CRL**, complete or delta, that lists the serial with any reason but
+ *   removeFromCRL (which, being no revocation, neither hits nor lifts
+ *   another list's entry), when the list's issuer name has @p id's
+ *   canonical digest, or under any certificateIssuer of an indirect list
+ *   (whatever that issuer, since it is not compared). The list's
+ *   authorityKeyIdentifier is not compared: a keyIdentifier need not be any
+ *   hash of the key, so nothing in @p id can contradict it, and a list from
+ *   another key of the same name is a hit;
+ * - **an OCSP response** with a SingleResponse for the serial whose status is
+ *   revoked, when its CertID's issuerKeyHash is @p id's under SHA-1 or
+ *   SHA-256; under any other hash it is a hit on the serial alone. The
+ *   issuerNameHash is not compared, since it is a hash of the name's
+ *   encoding, which @p id does not keep.
+ *
+ * So a hit can be false (another issuer's certificate with the same serial,
+ * or a name that differs only where RFC 5280 7.1 cannot decide); a miss
+ * cannot, as far as the store goes. The work, under the store's lock, is one
+ * binary search per certificateIssuer group of each stored CRL plus the
+ * OCSP SingleResponses in one hash bucket: proportional to the store's
+ * size, GCERT_Limits::max_store_entries, never to what one list holds. Safe
+ * to call from any thread, as the store's other functions are.
+ *
+ * @return ::GCERT_OK; ::GCERT_ERR_INVALID for a NULL argument, or an @p id
+ *   whose serial_len is 0 or past ::GCERT_REVOCATION_ID_SERIAL_MAX (*hit is
+ *   then 1, if @p hit is not NULL).
+ */
+GCERT_API GCERT_Result gcert_revstore_may_be_revoked(GCERT_RevocationStore * store,
+    const GCERT_RevocationId * id, int64_t now, int * hit);
+
 /* --- The path check ---------------------------------------------------------- */
 
 /** Default for GCERT_RevocationCheck::max_revocation_checks. */

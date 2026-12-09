@@ -171,6 +171,24 @@ TEST(RevStoreThreads, AddExpireEvictAndCheck) {
       }
     });
   }
+  /* An asker without the issuer: nothing anywhere revokes either. */
+  threads.emplace_back([&]() {
+    GCERT_X509 rootx = x509(w.root);
+    GCERT_RevocationId leaf_id;
+    GCERT_RevocationId ca_id;
+    if (gcert_revocation_id(&leafx, &cax, &leaf_id) != GCERT_OK ||
+        gcert_revocation_id(&cax, &rootx, &ca_id) != GCERT_OK) {
+      failures++;
+      return;
+    }
+    for (int round = 0; round < 400 && !stop.load(); round++) {
+      int hit = -1;
+      const GCERT_RevocationId & id = round % 2 == 0 ? leaf_id : ca_id;
+      if (gcert_revstore_may_be_revoked(store, &id, kNow, &hit) != GCERT_OK || hit != 0) {
+        failures++;
+      }
+    }
+  });
   for (std::thread & th : threads) {
     th.join();
   }

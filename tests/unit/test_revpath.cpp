@@ -1690,6 +1690,303 @@ TEST(RevPath, FreedResultsAndStoresAreWiped) {
   EXPECT_TRUE(sw.sizes.empty());
 }
 
+/* --- Asking without the issuer ------------------------------------------- */
+
+namespace {
+
+const Bytes kOidCn{0x55, 0x04, 0x03};
+const Bytes kOidO{0x55, 0x04, 0x0a};
+
+Bytes atv(const Bytes & oid, unsigned char tag, const Bytes & v) {
+  return pki::tlv(0x30, pki::cat({pki::tlv(0x06, oid), pki::tlv(tag, v)}));
+}
+
+Bytes str(const std::string & s) {
+  return Bytes(s.begin(), s.end());
+}
+
+Bytes rdn(std::initializer_list<Bytes> atvs) {
+  Bytes b;
+  for (const Bytes & a : atvs) {
+    b.insert(b.end(), a.begin(), a.end());
+  }
+  return pki::tlv(0x31, b);
+}
+
+Bytes dn(std::initializer_list<Bytes> rdns) {
+  Bytes b;
+  for (const Bytes & r : rdns) {
+    b.insert(b.end(), r.begin(), r.end());
+  }
+  return pki::tlv(0x30, b);
+}
+
+/* The leaf's id, with its issuer name replaced by @p issuer_name when given. */
+GCERT_RevocationId id_of(const World & w, const Bytes & issuer_name = {}) {
+  GCERT_X509 c = x509(w.leaf);
+  GCERT_X509 i = x509(w.ca);
+  if (!issuer_name.empty()) {
+    c.issuer = issuer_name.data();
+    c.issuer_len = issuer_name.size();
+  }
+  GCERT_RevocationId id;
+  EXPECT_EQ(gcert_revocation_id(&c, &i, &id), GCERT_OK);
+  return id;
+}
+
+/* A store to ask. Everything goes in loaded and unverified. */
+struct Probe {
+  GCERT_RevocationStore * s = nullptr;
+  Probe() { EXPECT_EQ(gcert_revstore_new(nullptr, nullptr, &s), GCERT_OK); }
+  ~Probe() { gcert_revstore_free(s); }
+  Probe(const Probe &) = delete;
+  Probe & operator=(const Probe &) = delete;
+  void crl(const Bytes & d) {
+    int st = 0;
+    EXPECT_EQ(gcert_revstore_add_crl(s, d.data(), d.size(), GCERT_STORE_LOADED, kNow, &st),
+        GCERT_OK);
+    EXPECT_EQ(st, 1);
+  }
+  void ocsp(const Bytes & d) {
+    int st = 0;
+    EXPECT_EQ(gcert_revstore_add_ocsp(s, d.data(), d.size(), GCERT_STORE_LOADED, kNow, &st),
+        GCERT_OK);
+    EXPECT_EQ(st, 1);
+  }
+  int hit(const GCERT_RevocationId & id, int64_t now = kNow) {
+    int h = -1;
+    EXPECT_EQ(gcert_revstore_may_be_revoked(s, &id, now, &h), GCERT_OK);
+    return h;
+  }
+};
+
+}  // namespace
+
+TEST(RevId, TheIdIsTheIssuersNameDigestKeyHashesAndSerial) {
+  static_assert(sizeof(GCERT_RevocationId) == 105, "no padding, a fixed size");
+  World w;
+  GCERT_RevocationId id = id_of(w);
+  GCERT_X509 ca = x509(w.ca);
+  unsigned char k256[32];
+  unsigned char k1[20];
+  ASSERT_EQ(gsec_sha256(ca.key_bits, ca.key_bits_len, k256), GSEC_OK);
+  ASSERT_EQ(gsec_sha1(ca.key_bits, ca.key_bits_len, k1), GSEC_OK);
+  EXPECT_EQ(Bytes(id.key_sha256, id.key_sha256 + 32), Bytes(k256, k256 + 32));
+  EXPECT_EQ(Bytes(id.key_sha1, id.key_sha1 + 20), Bytes(k1, k1 + 20));
+  ASSERT_EQ(id.serial_len, 1u);
+  EXPECT_EQ(id.serial[0], 5u);
+  /* A leading zero octet is not part of the magnitude. */
+  GCERT_X509 c = x509(w.leaf);
+  unsigned char padded[2] = {0x00, 0x05};
+  c.serial = padded;
+  c.serial_len = 2;
+  GCERT_RevocationId p;
+  ASSERT_EQ(gcert_revocation_id(&c, &ca, &p), GCERT_OK);
+  EXPECT_EQ(Bytes(p.serial, p.serial + p.serial_len), Bytes{0x05});
+  /* Twenty octets fit; twenty-one cannot be kept, and nothing is left. */
+  unsigned char long_serial[21];
+  std::memset(long_serial, 0x7f, sizeof long_serial);
+  c.serial = long_serial;
+  c.serial_len = 20;
+  ASSERT_EQ(gcert_revocation_id(&c, &ca, &p), GCERT_OK);
+  EXPECT_EQ(p.serial_len, 20u);
+  c.serial_len = 21;
+  EXPECT_EQ(gcert_revocation_id(&c, &ca, &p), GCERT_ERR_LIMIT);
+  EXPECT_EQ(p.serial_len, 0u);
+  EXPECT_EQ(gcert_revocation_id(nullptr, &ca, &p), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_revocation_id(&c, nullptr, &p), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_revocation_id(&c, &ca, nullptr), GCERT_ERR_INVALID);
+  /* A name that is not a Name. */
+  c = x509(w.leaf);
+  Bytes junk{0x30, 0x03, 0x02, 0x01, 0x00};
+  c.issuer = junk.data();
+  c.issuer_len = junk.size();
+  EXPECT_EQ(gcert_revocation_id(&c, &ca, &p), GCERT_ERR_CORRUPT);
+}
+
+TEST(RevId, NamesRfc5280CallsEqualShareTheDigest) {
+  World w;
+  std::string longer(300, 'a');
+  std::string longer_up(300, 'A');
+  std::vector<Bytes> names = {
+      dn({rdn({atv(kOidCn, 0x0c, str("ca"))})}),
+      dn({rdn({atv(kOidCn, 0x13, str("CA"))})}),                   /* PrintableString, case */
+      dn({rdn({atv(kOidCn, 0x0c, str("  Ca  "))})}),               /* insignificant spaces */
+      dn({rdn({atv(kOidCn, 0x1e, Bytes{0x00, 'c', 0x00, 'A'})})}),  /* BMPString */
+      dn({rdn({atv(kOidCn, 0x0c, str("c a"))})}),
+      dn({rdn({atv(kOidCn, 0x0c, str("c  A"))})}),                 /* an inner run is one */
+      dn({rdn({atv(kOidCn, 0x0c, Bytes{0xc3, 0xa9})})}),            /* e acute */
+      dn({rdn({atv(kOidCn, 0x0c, Bytes{0xc3, 0x89})})}),            /* E acute */
+      dn({rdn({atv(kOidCn, 0x0c, Bytes{'e', 0xcc, 0x81})})}),       /* e, combining acute */
+      dn({rdn({atv(kOidCn, 0x0c, str(longer))})}),                 /* past the prepared cap */
+      dn({rdn({atv(kOidCn, 0x13, str(longer_up))})}),
+      /* One multi-valued RDN listed in two orders, each in DER's (the
+       * trailing spaces lengthen one encoding past the other). */
+      dn({rdn({atv(kOidO, 0x0c, str("x")), atv(kOidCn, 0x0c, str("cc"))})}),
+      dn({rdn({atv(kOidCn, 0x0c, str("cc")), atv(kOidO, 0x0c, str("x  "))})}),
+      dn({rdn({atv(kOidO, 0x0c, str("x"))}), rdn({atv(kOidCn, 0x0c, str("ca"))})}),
+      dn({rdn({atv(kOidCn, 0x0c, str("ca"))}), rdn({atv(kOidO, 0x0c, str("x"))})}),
+      dn({rdn({atv(kOidCn, 0x04, str("ca"))})}),                   /* OCTET STRING: bytes only */
+      dn({rdn({atv(kOidCn, 0x04, str("CA"))})}),
+      dn({rdn({atv(kOidO, 0x0c, str("ca"))})}),                    /* another type */
+  };
+  std::vector<GCERT_RevocationId> ids;
+  for (const Bytes & n : names) {
+    ids.push_back(id_of(w, n));
+  }
+  size_t equal_pairs = 0;
+  for (size_t i = 0; i < names.size(); i++) {
+    for (size_t j = 0; j < names.size(); j++) {
+      bool same = Bytes(ids[i].name_hash, ids[i].name_hash + 32) ==
+          Bytes(ids[j].name_hash, ids[j].name_hash + 32);
+      bool equal = gcert_x509_name_equal(names[i].data(), names[i].size(), names[j].data(),
+          names[j].size()) == GCERT_OK;
+      /* Equal names always share it; in this set nothing else does. */
+      EXPECT_EQ(same, equal) << i << " " << j;
+      equal_pairs += (equal && i != j) ? 1 : 0;
+    }
+  }
+  /* ca/CA/Ca/BMP; c a and c  A; the three e acutes; the long pair; the
+   * reordered RDN: 12 + 2 + 6 + 2 + 2 ordered pairs. */
+  EXPECT_EQ(equal_pairs, 24u);
+}
+
+TEST(RevId, AnyStoredListNamingTheSerialIsAHit) {
+  World w;
+  GCERT_RevocationId id = id_of(w);
+  {
+    /* Signed by no key of ca's, never verified: still a hit. */
+    Probe p;
+    crlb::Crl l = list_of("ca", kStrangerKey);
+    l.entries = {crlb::entry(5)};
+    p.crl(crlb::build(l));
+    EXPECT_EQ(p.hit(id), 1);
+  }
+  {
+    /* On hold. */
+    Probe p;
+    p.crl(ca_list({crlb::entry(5, 6)}));
+    EXPECT_EQ(p.hit(id), 1);
+  }
+  {
+    /* Another serial, or the serial on another issuer's list: no hit. */
+    Probe p;
+    p.crl(ca_list({crlb::entry(6)}));
+    p.crl(root_list({crlb::entry(5)}));
+    EXPECT_EQ(p.hit(id), 0);
+  }
+  {
+    /* The issuer's name encoded otherwise, as 7.1 compares it. */
+    Probe p;
+    crlb::Crl l = list_of("ca", kCaKey);
+    l.issuer = dn({rdn({atv(kOidCn, 0x13, str("CA"))})});
+    l.entries = {crlb::entry(5)};
+    p.crl(crlb::build(l));
+    EXPECT_EQ(p.hit(id), 1);
+  }
+  {
+    /* Expired by the time it is asked. */
+    Probe p;
+    p.crl(ca_list({crlb::entry(5)}));
+    EXPECT_EQ(p.hit(id), 1);
+    EXPECT_EQ(p.hit(id, kNow + 10 * pki::kDay), 0);
+  }
+}
+
+TEST(RevId, RemoveFromCrlIsNeitherAHitNorALift) {
+  World w;
+  GCERT_RevocationId id = id_of(w);
+  crlb::Crl full = list_of("ca", kCaKey);
+  full.extensions = {crlb::number_ext(1)};
+  full.entries = {crlb::entry(5, 6)};
+  crlb::Crl delta = list_of("ca", kCaKey);
+  delta.extensions = {crlb::number_ext(2), crlb::delta_ext(1)};
+  delta.entries = {crlb::entry(5, 8)};
+  Probe d;
+  d.crl(crlb::build(delta));
+  EXPECT_EQ(d.hit(id), 0);
+  Probe both;
+  both.crl(crlb::build(delta));
+  both.crl(crlb::build(full));
+  EXPECT_EQ(both.hit(id), 1);
+}
+
+TEST(RevId, AnIndirectListsEntriesAreAHitWhateverTheirIssuer) {
+  World w;
+  GCERT_RevocationId id = id_of(w);
+  crlb::Crl l = list_of("root", kRootKey);
+  crlb::Idp idp;
+  idp.indirect = true;
+  l.extensions = {crlb::idp_ext(idp)};
+  crlb::Entry e = crlb::entry(5);
+  e.cert_issuer = pki::gn_dir(pki::name("ca"));
+  l.entries = {e};
+  Probe p;
+  p.crl(crlb::build(l));
+  EXPECT_EQ(p.hit(id), 1);
+}
+
+TEST(RevId, ARevokedOcspAnswerIsAHit) {
+  World w;
+  GCERT_RevocationId id = id_of(w);
+  GCERT_X509 ca = x509(w.ca);
+  GCERT_X509 root = x509(w.root);
+  GCERT_X509 leaf = x509(w.leaf);
+  auto revoked = [&](const GCERT_X509 & issuer, uint32_t hash) {
+    ocspb::Response r = by_issuer(w.ca, kCaKey, w.leaf);
+    r.singles[0] = ocspb::single_for(issuer, leaf, hash);
+    r.singles[0].status = GCERT_OCSP_REVOKED;
+    r.singles[0].reason = 6;
+    return ocspb::build(r);
+  };
+  {
+    Probe p;  /* SHA-1 CertID, unverified, on hold */
+    p.ocsp(revoked(ca, GSEC_HMAC_SHA1));
+    EXPECT_EQ(p.hit(id), 1);
+    EXPECT_EQ(p.hit(id, kNow + 10 * pki::kDay), 0);  /* expired */
+  }
+  {
+    Probe p;
+    p.ocsp(revoked(ca, GSEC_HMAC_SHA256));
+    EXPECT_EQ(p.hit(id), 1);
+  }
+  {
+    Probe p;  /* good */
+    p.ocsp(good_staple(w));
+    EXPECT_EQ(p.hit(id), 0);
+  }
+  {
+    Probe p;  /* another issuer's key, under a hash the id carries */
+    p.ocsp(revoked(root, GSEC_HMAC_SHA1));
+    p.ocsp(revoked(root, GSEC_HMAC_SHA256));
+    EXPECT_EQ(p.hit(id), 0);
+  }
+  {
+    Probe p;  /* a hash the id cannot compare: the serial decides */
+    p.ocsp(revoked(root, GSEC_HMAC_SHA384));
+    EXPECT_EQ(p.hit(id), 1);
+  }
+}
+
+TEST(RevId, Arguments) {
+  World w;
+  GCERT_RevocationId id = id_of(w);
+  Probe p;
+  int hit = 0;
+  EXPECT_EQ(gcert_revstore_may_be_revoked(nullptr, &id, kNow, &hit), GCERT_ERR_INVALID);
+  EXPECT_EQ(hit, 1);
+  hit = 0;
+  EXPECT_EQ(gcert_revstore_may_be_revoked(p.s, nullptr, kNow, &hit), GCERT_ERR_INVALID);
+  EXPECT_EQ(hit, 1);
+  EXPECT_EQ(gcert_revstore_may_be_revoked(p.s, &id, kNow, nullptr), GCERT_ERR_INVALID);
+  GCERT_RevocationId bad = id;
+  bad.serial_len = 0;
+  EXPECT_EQ(gcert_revstore_may_be_revoked(p.s, &bad, kNow, &hit), GCERT_ERR_INVALID);
+  bad.serial_len = GCERT_REVOCATION_ID_SERIAL_MAX + 1;
+  EXPECT_EQ(gcert_revstore_may_be_revoked(p.s, &bad, kNow, &hit), GCERT_ERR_INVALID);
+  EXPECT_EQ(p.hit(id), 0);
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

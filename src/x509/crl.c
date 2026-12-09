@@ -1050,6 +1050,51 @@ GCERT_Result gcert_crl_lookup(const GCERT_Crl * crl, const GCERT_CrlIndex * inde
   }
 }
 
+int gcert_crl_index_may_list(const GCERT_Crl * crl, const GCERT_CrlIndex * index,
+    int list_issuer, const unsigned char * serial, size_t serial_len) {
+  size_t g;
+  if (index == NULL || index->revoked != crl->revoked ||
+      index->revoked_len != crl->revoked_len) {
+    return 1;  /* nothing to search by: assume it may */
+  }
+  strip_zeros(&serial, &serial_len);
+  for (g = 0; g < index->group_count; g++) {
+    const Group * grp = &index->groups[g];
+    size_t lo = grp->first;
+    size_t hi = grp->first + grp->count;
+    if (grp->issuer == NULL && !list_issuer) {
+      continue;
+    }
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      const IndexEntry * e = &index->entries[mid];
+      int c = serial_cmp(e->serial, e->serial_len, serial, serial_len);
+      if (c == 0) {
+        GCERT_CrlEntry got;
+        /* removeFromCRL lifts nothing here, and revokes nothing either. An
+         * entry that no longer reads, or a second entry for the serial (a
+         * corrupt list), is taken as a revocation. */
+        if ((mid > grp->first && serial_cmp(index->entries[mid - 1].serial,
+                 index->entries[mid - 1].serial_len, serial, serial_len) == 0) ||
+            (mid + 1 < grp->first + grp->count &&
+             serial_cmp(index->entries[mid + 1].serial, index->entries[mid + 1].serial_len,
+                 serial, serial_len) == 0) ||
+            entry_at(crl, e->at, grp->issuer, grp->issuer_len, &got) != GCERT_OK ||
+            got.reason_code != 8) {
+          return 1;
+        }
+        break;
+      }
+      if (c < 0) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+  }
+  return 0;
+}
+
 GCERT_Result gcert_crl_contains(const GCERT_Crl * crl, const void * serial,
     size_t serial_len) {
   GCERT_CrlLookup found;

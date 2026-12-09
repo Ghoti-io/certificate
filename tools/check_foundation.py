@@ -229,6 +229,7 @@ def main():
         "gcert_revocation_check_path", "gcert_revocation_result_free",
         "gcert_revstore_new", "gcert_revstore_free", "gcert_revstore_add_crl",
         "gcert_revstore_add_ocsp", "gcert_revstore_expire", "gcert_revstore_stats",
+        "gcert_revocation_id", "gcert_revstore_may_be_revoked",
         "gcert_x509_san_next", "gcert_x509_name_attr", "gcert_x509_eku_next",
         "gcert_x509_name_equal", "gcert_x509_path_policy", "gcert_chain_build_policy",
         "gcert_policy_set_next",

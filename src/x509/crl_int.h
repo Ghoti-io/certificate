@@ -80,6 +80,14 @@ GCERT_Result gcert_crl_lookup(const GCERT_Crl * crl, const GCERT_CrlIndex * inde
     const unsigned char * cert_issuer, size_t cert_issuer_len, const unsigned char * serial,
     size_t serial_len, GCERT_CrlLookup * out);
 
+/* Whether @p index (@p crl's) may list @p serial (a magnitude) as revoked,
+ * for any issuer: 1 when an entry for that serial, with any reason but
+ * removeFromCRL (8), is in a certificateIssuer group, or in the list's own
+ * issuer's group when @p list_issuer. One binary search per group. Without a
+ * usable index, 1. */
+int gcert_crl_index_may_list(const GCERT_Crl * crl, const GCERT_CrlIndex * index,
+    int list_issuer, const unsigned char * serial, size_t serial_len);
+
 /* The memory @p index holds, in bytes; 0 for NULL. */
 size_t gcert_crl_index_bytes(const GCERT_CrlIndex * index);
 

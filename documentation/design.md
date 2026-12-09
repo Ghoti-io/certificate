@@ -282,6 +282,46 @@ at once. It is freed when the last reference is dropped. `make test-tsan`
 runs threads adding, expiring, evicting and checking against one store
 under ThreadSanitizer.
 
+**Asking without the issuer.** A caller that resumes a TLS session holds
+no issuer certificate, only what it kept when the session was made: a
+`GCERT_RevocationId` per non-anchor certificate, from
+`gcert_revocation_id`. It is 105 bytes of octet strings: SHA-256 of the
+issuer name's canonical form, SHA-256 and SHA-1 of the issuer's
+subjectPublicKey (as an OCSP CertID's issuerKeyHash), and the serial's
+magnitude, at most RFC 5280's 20 octets (a longer serial gets no id, and
+such a certificate cannot be asked about this way).
+`gcert_revstore_may_be_revoked` answers one question with it: might the
+store's evidence revoke this certificate? **A hit means do a full check; no
+hit is not a verdict.** The answer must never miss, so nothing is
+authenticated and every stored entry not expired counts, verified by a
+check or not: a list or response loaded after the id was made is seen at
+once. A CRL hits when it lists the serial with any reason but
+removeFromCRL (a certificateHold included; removeFromCRL neither hits nor
+lifts another list's entry) and either its issuer name has the id's digest
+or the entry is under an indirect list's certificateIssuer, which is not
+compared. An OCSP response hits when a SingleResponse for the serial is
+revoked and its issuerKeyHash is the id's under SHA-1 or SHA-256; under
+another hash the serial alone decides. Neither the list's
+authorityKeyIdentifier nor the CertID's issuerNameHash is compared: a
+keyIdentifier need not be a hash of the key, and the name hash is of the
+name's encoding, which the id does not keep. Each of these choices can
+only add a false hit, which costs the caller a full handshake. The work is
+one binary search per certificateIssuer group of each stored CRL and the
+SingleResponses in one hash bucket, under the store's lock: bounded by the
+store's size, never by one list's.
+
+The canonical name digest is built so that two names RFC 5280 7.1
+compares equal always share it. A DirectoryString value is its prepared
+code points (an ASCII value as the streaming comparison reads it, with no
+length cap; any other through the full preparation); any other value, or
+one whose preparation fails, is its tag and bytes, since it equals only an
+identical encoding; a multi-valued RDN is its attributes' digests sorted;
+an RDN of more attributes than are compared is its bytes; a name is its
+RDNs in order. Names that are not equal may share a digest where the
+comparison cannot decide, which again is only a false hit. A test holds
+the digest to the comparison over names that differ in case, spacing,
+string type, normalization, attribute order and length.
+
 ### CRLs
 
 A certificate revocation list is the one form of revocation a publicly

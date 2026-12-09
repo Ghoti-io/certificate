@@ -45,8 +45,10 @@
 #include <ghoti.io/unicode/char.h>
 #include <ghoti.io/unicode/norm.h>
 #include <ghoti.io/unicode/utf.h>
+#include <ghoti.io/security/sha256.h>
 
 #include <stdbool.h>
+#include <string.h>
 
 /* The string types this library prepares, by universal tag number. Any
  * other value type is compared by its encoding alone. */
@@ -696,4 +698,156 @@ GCERT_Result gcert_x509_name_equal(const void * a, size_t a_len, const void * b,
     return GCERT_ERR_INVALID;
   }
   return gcert_dn_equal((const unsigned char *)a, a_len, (const unsigned char *)b, b_len);
+}
+
+/* --- A digest equal names share --------------------------------------------- */
+
+/* The canonical form is built so that two names gcert_dn_equal calls equal
+ * always give the same digest; names it does not call equal may share one,
+ * which costs a caller only a false match. Every way gcert_dn_equal finds
+ * equality is reproduced by the form:
+ *
+ * - A value of a prepared type whose encoding is sound is its prepared code
+ *   points: the streaming ASCII reading for an ASCII value (which agrees with
+ *   gcert_dn_prepare wherever that succeeds, and has no length cap, as
+ *   ascii_equal has none), gcert_dn_prepare's output otherwise. Any other
+ *   value, or one whose preparation fails, is its type tag and bytes: such a
+ *   value equals only an identical encoding.
+ * - An attribute is its type's OID and its value's form, as one digest.
+ * - An RDN is its attributes' digests sorted, so the order a multi-valued RDN
+ *   lists them in does not matter, as a perfect matching ignores it. An RDN
+ *   of more than GCERT_X509_NAME_RDN_ATTRS_MAX attributes is never compared
+ *   but byte for byte, and is its bytes.
+ * - A name is its RDNs in order. */
+
+static void put32(GSEC_Sha256 * h, uint32_t v) {
+  unsigned char b[4];
+  b[0] = (unsigned char)(v >> 24);
+  b[1] = (unsigned char)(v >> 16);
+  b[2] = (unsigned char)(v >> 8);
+  b[3] = (unsigned char)v;
+  (void)gsec_sha256_update(h, b, sizeof b);
+}
+
+static void put_bytes(GSEC_Sha256 * h, const unsigned char * p, size_t n) {
+  put32(h, (uint32_t)n);
+  if (n != 0) {
+    (void)gsec_sha256_update(h, p, n);
+  }
+}
+
+/* Byte order of two digests, for sorting public data. */
+static int digest_after(const unsigned char * a, const unsigned char * b) {
+  size_t i;
+  for (i = 0; i < 32; i++) {
+    if (a[i] != b[i]) {
+      return a[i] > b[i];
+    }
+  }
+  return 0;
+}
+
+static GCERT_Result atv_digest(const unsigned char * atv, size_t len, unsigned char out[32]) {
+  GCERT_Der type;
+  GCERT_Der value;
+  GSEC_Sha256 h;
+  int asc;
+  atv_parts(atv, len, &type, &value);
+  if (gsec_sha256_init(&h) != GSEC_OK) {
+    return GCERT_ERR_INTERNAL;
+  }
+  put_bytes(&h, type.value, type.value_len);
+  asc = prepared_type(&value) ? all_ascii(&value) : -1;
+  if (asc == 1) {
+    AsciiReader r = {&value, 0, 0, 0, 0, 0};
+    uint32_t c;
+    (void)gsec_sha256_update(&h, "P", 1);
+    while (ascii_next(&r, &c)) {
+      put32(&h, c);
+    }
+  } else {
+    uint32_t prep[GCERT_X509_NAME_VALUE_MAX];
+    uint32_t scratch[GCERT_X509_NAME_VALUE_MAX];
+    size_t n = 0;
+    size_t i;
+    if (asc == 0 &&
+        gcert_dn_prepare(&value, prep, scratch, GCERT_X509_NAME_VALUE_MAX, &n) == GCERT_OK) {
+      (void)gsec_sha256_update(&h, "P", 1);
+      for (i = 0; i < n; i++) {
+        put32(&h, prep[i]);
+      }
+    } else {
+      (void)gsec_sha256_update(&h, "R", 1);
+      put32(&h, (uint32_t)value.tag_class);
+      put32(&h, (uint32_t)value.constructed);
+      put32(&h, (uint32_t)value.number);
+      put_bytes(&h, value.value, value.value_len);
+    }
+  }
+  return gsec_sha256_final(&h, out) == GSEC_OK ? GCERT_OK : GCERT_ERR_INTERNAL;
+}
+
+GCERT_Result gcert_dn_digest(const unsigned char * name, size_t name_len,
+    unsigned char out[32]) {
+  GCERT_Der seq;
+  const unsigned char * p;
+  size_t left;
+  GSEC_Sha256 h;
+  GCERT_Result r = gcert_dn_check(name, name_len, NULL);
+  if (r != GCERT_OK) {
+    return r;
+  }
+  (void)gcert_der_tlv(name, name_len, &seq);
+  if (gsec_sha256_init(&h) != GSEC_OK) {
+    return GCERT_ERR_INTERNAL;
+  }
+  (void)gsec_sha256_update(&h, "gcert-dn-1", 10);
+  for (p = seq.value, left = seq.value_len; left != 0;) {
+    GCERT_Der rdn;
+    unsigned char d[GCERT_X509_NAME_RDN_ATTRS_MAX][32];
+    unsigned char rd[32];
+    size_t n = 0;
+    const unsigned char * ip;
+    size_t ileft;
+    GSEC_Sha256 rh;
+    (void)gcert_der_next(&p, &left, &rdn);
+    if (gsec_sha256_init(&rh) != GSEC_OK) {
+      return GCERT_ERR_INTERNAL;
+    }
+    for (ip = rdn.value, ileft = rdn.value_len; ileft != 0; n++) {
+      GCERT_Der atv;
+      (void)gcert_der_next(&ip, &ileft, &atv);
+      if (n < GCERT_X509_NAME_RDN_ATTRS_MAX) {
+        r = atv_digest(ip - atv.total_len, atv.total_len, d[n]);
+        if (r != GCERT_OK) {
+          return r;
+        }
+      }
+    }
+    if (n > GCERT_X509_NAME_RDN_ATTRS_MAX) {
+      (void)gsec_sha256_update(&rh, "X", 1);
+      put_bytes(&rh, rdn.value, rdn.value_len);
+    } else {
+      size_t i;
+      size_t j;
+      for (i = 1; i < n; i++) {     /* insertion sort: at most 16 */
+        for (j = i; j > 0 && digest_after(d[j - 1], d[j]); j--) {
+          unsigned char t[32];
+          memcpy(t, d[j], 32);
+          memcpy(d[j], d[j - 1], 32);
+          memcpy(d[j - 1], t, 32);
+        }
+      }
+      (void)gsec_sha256_update(&rh, "S", 1);
+      put32(&rh, (uint32_t)n);
+      for (i = 0; i < n; i++) {
+        (void)gsec_sha256_update(&rh, d[i], 32);
+      }
+    }
+    if (gsec_sha256_final(&rh, rd) != GSEC_OK) {
+      return GCERT_ERR_INTERNAL;
+    }
+    (void)gsec_sha256_update(&h, rd, sizeof rd);
+  }
+  return gsec_sha256_final(&h, out) == GSEC_OK ? GCERT_OK : GCERT_ERR_INTERNAL;
 }

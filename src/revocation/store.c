@@ -110,6 +110,7 @@ typedef struct OcspKey {
   const unsigned char * serial;   /* magnitude, leading zeros stripped */
   size_t serial_len;
   int64_t expires;
+  int revoked;                    /* its status is revoked */
   uint64_t h;                     /* hash of the serial */
   struct OcspKey * next;          /* bucket chain */
 } OcspKey;
@@ -123,6 +124,8 @@ struct GCERT_RevEntry {
   uint64_t h;                     /* hash of digest, for the table */
   GCERT_Crl crl;
   GCERT_CrlIndex * index;
+  unsigned char name_digest[32];  /* a CRL issuer's gcert_dn_digest */
+  int name_digest_ok;
   GCERT_Ocsp ocsp;
   OcspKey * keys;
   size_t key_count;
@@ -557,6 +560,8 @@ static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64
     if (r != GCERT_OK) {
       return r;
     }
+    e->name_digest_ok = gcert_dn_digest(e->crl.issuer, e->crl.issuer_len, e->name_digest) ==
+        GCERT_OK;
     e->bytes = e->len + gcert_crl_index_bytes(e->index);
     return GCERT_OK;
   }
@@ -607,6 +612,7 @@ static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64
       k->h = fnv(k->serial, k->serial_len);
       k->expires = expiry(one.single.this_update, one.single.have_next_update,
           one.single.next_update);
+      k->revoked = one.single.status == GCERT_OCSP_REVOKED;
       if (k->expires > e->expires) {
         e->expires = k->expires;
       }
@@ -957,6 +963,89 @@ int gcert_revstore_cert_id(const GCERT_X509 * cert, const GCERT_X509 * issuer,
   id->serial_len = cert->serial_len;
   strip(&id->serial, &id->serial_len);
   return 1;
+}
+
+GCERT_Result gcert_revocation_id(const GCERT_X509 * cert, const GCERT_X509 * issuer,
+    GCERT_RevocationId * out) {
+  const unsigned char * serial;
+  size_t serial_len;
+  GCERT_Result r;
+  if (out == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  memset(out, 0, sizeof *out);
+  if (cert == NULL || issuer == NULL || cert->issuer == NULL || cert->serial == NULL ||
+      cert->serial_len == 0 || issuer->key_bits == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  serial = cert->serial;
+  serial_len = cert->serial_len;
+  strip(&serial, &serial_len);
+  if (serial_len > GCERT_REVOCATION_ID_SERIAL_MAX) {
+    return GCERT_ERR_LIMIT;
+  }
+  r = gcert_dn_digest(cert->issuer, cert->issuer_len, out->name_hash);
+  if (r == GCERT_OK && (gsec_sha256(issuer->key_bits, issuer->key_bits_len,
+          out->key_sha256) != GSEC_OK ||
+      gsec_sha1(issuer->key_bits, issuer->key_bits_len, out->key_sha1) != GSEC_OK)) {
+    r = GCERT_ERR_INTERNAL;
+  }
+  if (r != GCERT_OK) {
+    memset(out, 0, sizeof *out);
+    return r;
+  }
+  memcpy(out->serial, serial, serial_len);
+  out->serial_len = (unsigned char)serial_len;
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_revstore_may_be_revoked(GCERT_RevocationStore * s,
+    const GCERT_RevocationId * id, int64_t now, int * hit) {
+  OcspKey * k;
+  Issuer * g;
+  uint64_t h;
+  int found = 0;
+  if (hit == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  *hit = 1;  /* until answered */
+  if (s == NULL || id == NULL || id->serial_len == 0 ||
+      id->serial_len > GCERT_REVOCATION_ID_SERIAL_MAX) {
+    return GCERT_ERR_INVALID;
+  }
+  h = fnv(id->serial, id->serial_len);
+  GCU_MUTEX_LOCK(s->lock);
+  /* OCSP: the SingleResponses for this serial, one bucket. */
+  for (k = s->by_serial[h & (s->serial_cap - 1)]; k != NULL && !found; k = k->next) {
+    if (k->h != h || !k->revoked || expired(k->expires, now) ||
+        !gcert_der_eq(k->serial, k->serial_len, id->serial, id->serial_len)) {
+      continue;
+    }
+    if (k->hash == GSEC_HMAC_SHA1) {
+      found = gcert_der_eq(k->key_hash, k->key_hash_len, id->key_sha1, sizeof id->key_sha1);
+    } else if (k->hash == GSEC_HMAC_SHA256) {
+      found = gcert_der_eq(k->key_hash, k->key_hash_len, id->key_sha256,
+          sizeof id->key_sha256);
+    } else {
+      found = 1;  /* a key hash this id cannot compare: the serial decides */
+    }
+  }
+  /* CRLs: every stored list, by its issuer's digest or its indirect groups. */
+  for (g = s->issuers; g != NULL && !found; g = g->next) {
+    GCERT_RevEntry * e;
+    for (e = g->crls; e != NULL && !found; e = e->gnext) {
+      int own = !e->name_digest_ok ||
+          gcert_der_eq(e->name_digest, sizeof e->name_digest, id->name_hash,
+              sizeof id->name_hash);
+      if (expired(e->expires, now)) {
+        continue;
+      }
+      found = gcert_crl_index_may_list(&e->crl, e->index, own, id->serial, id->serial_len);
+    }
+  }
+  GCU_MUTEX_UNLOCK(s->lock);
+  *hit = found;
+  return GCERT_OK;
 }
 
 /* Append @p e to the growing result, referenced, unless it is there. */

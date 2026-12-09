@@ -82,6 +82,15 @@ GCERT_Result gcert_dn_values(const GCERT_Der * a, const GCERT_Der * b, int force
 GCERT_Result gcert_dn_prepare(const GCERT_Der * value, uint32_t * out, uint32_t * tmp,
     size_t cap, size_t * out_len);
 
+/**
+ * SHA-256 of @p name's canonical form into @p out: two names gcert_dn_equal
+ * calls equal always give the same digest (names it does not may too, rarely
+ * and harmlessly for a caller that only narrows a search by it). GCERT_OK, or
+ * GCERT_ERR_CORRUPT for a name gcert_dn_check refuses, which equals nothing.
+ */
+GCERT_Result gcert_dn_digest(const unsigned char * name, size_t name_len,
+    unsigned char out[32]);
+
 #ifdef __cplusplus
 }
 #endif
