@@ -32,8 +32,8 @@
  * header included, is wiped.
  */
 
-#ifndef GHOTI_IO_CERTIFICATE_CORE_ALLOCATOR_INT_H
-#define GHOTI_IO_CERTIFICATE_CORE_ALLOCATOR_INT_H
+#ifndef GHOTI_IO_GCERT_CORE_ALLOCATOR_INT_H
+#define GHOTI_IO_GCERT_CORE_ALLOCATOR_INT_H
 
 #include <ghoti.io/certificate/macros.h>
 
