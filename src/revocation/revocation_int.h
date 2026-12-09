@@ -53,7 +53,17 @@ typedef struct GCERT_RevHook {
   int (*crl_sig)(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer);
   int (*ocsp_sig)(void * ctx, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer);
   int (*cert_sig)(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer);
+  /* A CRL (complete or delta) that passed every step before the status
+   * (RFC 5280 6.3.3 (a) to (j): issuer, scope, a signer accepted with its own
+   * path, fresh, its entries usable, its signer's own status good) and so
+   * decided for the certificate it was read about. NULL: not told. */
+  void (*crl_used)(void * ctx, const GCERT_Crl * crl);
 } GCERT_RevHook;
+
+/* @p in with every field that is 0 replaced by gcert_limits_default's; NULL
+ * is every default. The one reading of GCERT_Limits for the path check and
+ * the store. */
+void gcert_revocation_limits(const GCERT_Limits * in, GCERT_Limits * out);
 
 /* gcert_crl_check, with @p hook (NULL: verify directly). */
 GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * issuer,

@@ -41,6 +41,7 @@
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "../core/sec_result.h"
+#include "../chain/chain_int.h"
 #include "../x509/crl_int.h"
 #include "../x509/ocsp_int.h"
 #include "revocation_int.h"
@@ -554,8 +555,12 @@ static int pool_path(Ctx * c, size_t k) {
       return 0;
     }
   }
-  r = gcert_chain_build(c->store, c->opt->pool[k], c->opt->pool_lens[k], c->opt->pool,
-      c->opt->pool_lens, c->opt->pool_count, c->now, 0, &c->lim, &chain);
+  /* Through the hook, so that the path's verifications count against the
+   * caller's budget and are remembered with the others. */
+  r = gcert_chain_build_sig(c->store, c->opt->pool[k], c->opt->pool_lens[k], c->opt->pool,
+      c->opt->pool_lens, c->opt->pool_count, c->now, 0, &c->lim,
+      c->hook != NULL ? c->hook->cert_sig : NULL, c->hook != NULL ? c->hook->ctx : NULL,
+      &chain);
   /* A bound passed is this candidate refused, as gcert_chain_build treats a
    * refused issuer: the list it would sign fails, and the check goes on. */
   if (r == GCERT_ERR_OOM) {
@@ -918,6 +923,15 @@ static void consider(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer
     d = find_delta(c, i, signer, cert, &dlook);
     if (c->error != GCERT_OK) {
       return;
+    }
+  }
+  /* Every step before the status passed: the list, and its delta, decide. */
+  if (c->hook != NULL && c->hook->crl_used != NULL) {
+    if (!rescued) {
+      c->hook->crl_used(c->hook->ctx, l);
+    }
+    if (d != NULL) {
+      c->hook->crl_used(c->hook->ctx, d);
     }
   }
   /* 9. The status. A rescued list's own times bind nothing: the delta's do. */

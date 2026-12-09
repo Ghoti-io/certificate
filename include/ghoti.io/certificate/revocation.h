@@ -577,10 +577,14 @@ GCERT_API GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidenc
  * entry names; a CRL by its issuer (names compared as RFC 5280 7.1 compares
  * them), which a lookup matches against the certificate's issuer, the
  * cRLIssuer names of its distribution points, and the issuers of the CRL
- * issuers the check may use. CRLs of one issuer and one scope (the issuer,
- * the issuingDistributionPoint's bytes, the authorityKeyIdentifier, and for a
- * delta its BaseCRLNumber) supersede each other by cRLNumber: see
- * ::gcert_revstore_add_crl.
+ * issuers the check may use. CRLs are grouped by issuer, each encoding of an
+ * issuer's name seen so far kept as a hash key: a lookup by a name encoded as
+ * a held list's issuer is a hash probe, and one encoded otherwise costs one
+ * name comparison per distinct CRL issuer held (never one per list); adding
+ * a list of a new issuer name costs the same once. CRLs of one issuer and
+ * one scope (the issuer, the issuingDistributionPoint's bytes, the
+ * authorityKeyIdentifier, and for a delta its BaseCRLNumber) supersede each
+ * other by cRLNumber, but only once verified: see ::gcert_revstore_add_crl.
  *
  * **Expiry.** An entry expires at its nextUpdate plus
  * ::GCERT_REVOCATION_SKEW_DEFAULT, or without one at its thisUpdate plus
@@ -598,10 +602,10 @@ GCERT_API GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidenc
  * caller's to remember and retry. A revoked answer is kept until its own
  * expiry, like a good one, since a certificateHold can be lifted.
  *
- * **Threads.** Every function may be called from several threads at once on
- * one store. A check takes a reference to each entry it reads, so an entry
- * replaced, expired or evicted by another thread meanwhile is freed only
- * when the last reader is done with it.
+ * **Threads.** Every function but ::gcert_revstore_free may be called from
+ * several threads at once on one store. A check takes a reference to each
+ * entry it reads, so an entry superseded, expired or evicted by another
+ * thread meanwhile is freed only when the last reader is done with it.
  */
 typedef struct GCERT_RevocationStore GCERT_RevocationStore;
 
@@ -637,8 +641,9 @@ GCERT_API GCERT_Result gcert_revstore_new(const GCERT_Limits * limits,
     const GCERT_Allocator * alloc, GCERT_RevocationStore ** out);
 
 /**
- * @brief Free a store and every entry no check is reading. NULL is ignored.
- * No other call on the store may be running or start.
+ * @brief Free a store and every entry in it. NULL is ignored. No check
+ * may be running on the store, and no other call on it may be running or
+ * start.
  */
 GCERT_API void gcert_revstore_free(GCERT_RevocationStore * store);
 
@@ -652,19 +657,21 @@ GCERT_API void gcert_revstore_free(GCERT_RevocationStore * store);
  * @p *stored set to 0 and ::GCERT_OK returned, it is not stored when:
  * - it is already expired at @p now;
  * - the same bytes are held already (one entry: a ::GCERT_STORE_LOADED add
- *   of a held fetched entry makes it loaded);
- * - a list of the same issuer and scope (see ::GCERT_RevocationStore) with an
- *   equal or greater cRLNumber is held.
+ *   of a held fetched entry makes it loaded).
  *
- * A list of the same issuer and scope with a lesser cRLNumber is replaced by
- * this one, which is loaded if either was. Lists without a cRLNumber never
- * supersede or replace one another.
+ * **Nothing is superseded here**, because insertion does not authenticate: a
+ * list with any cRLNumber is kept beside the others of its issuer and scope
+ * (see ::GCERT_RevocationStore), within the bounds, so that a forged list
+ * with a greater number, added directly, cannot push a genuine one out. A
+ * list is superseded later, when a check has verified both it and a list of
+ * its issuer and scope with a greater cRLNumber against the same issuer key:
+ * then the lesser leaves the store. A fetched list never displaces a loaded
+ * one (both stay), and a list's origin is never handed to another. Lists
+ * without a cRLNumber never supersede or are superseded.
  *
- * **Add what was fetched through ::gcert_revocation_check_path.** Insertion
- * does not authenticate, so a forged list with a greater cRLNumber, added
- * here directly, replaces a genuine one and then fails its signature check
- * when used. The path check stores a fetched answer only once its signature
- * has verified against the path.
+ * **Add what was fetched through ::gcert_revocation_check_path**, which
+ * stores a fetched answer only once its own check made it usable for the
+ * path.
  *
  * @param origin ::GCERT_STORE_LOADED or ::GCERT_STORE_FETCHED.
  * @param now The caller's clock, for expiry.
@@ -775,9 +782,18 @@ typedef struct GCERT_RevocationCheck {
    * ::GCERT_REVOCATION_CHECKS_DEFAULT. When a verification would pass it,
    * the certificate being checked and every one after it are left
    * ::GCERT_OUTCOME_UNCHECKED with ::GCERT_REVOCATION_LIMIT, unless a
-   * revocation was already found for it. This is a bound on a hostile path
-   * (32 certificates, each with a staple and a delegated responder, is about
-   * 96 verifications), never a truncation that reads as checked.
+   * revocation was already found for it. A CRL issuer's own path (RFC 5280
+   * 6.3.3 (f)) is built within the same budget.
+   *
+   * An ordinary path costs a handful: a leaf, one or two intermediates and
+   * an anchor, with a staple signed by the issuer and the store's lists for
+   * the intermediates, is one verification per non-anchor certificate, two
+   * or three for a staple from a delegated responder (the response, the
+   * responder's certificate, its CA's list), and none for anything the store
+   * has verified before. The default of 64 is ten times a four-certificate
+   * path with delegated responders throughout, so it binds only on a path
+   * built to be expensive (many candidate lists or responders, a decoy
+   * pool), and what it leaves undecided is never read as checked.
    */
   uint32_t max_revocation_checks;
   /**
@@ -833,6 +849,18 @@ typedef enum GCERT_EvidenceSource {
  * ::GCERT_REVOCATION_SIGNER_UNCHECKED first, since a fetch makes them usable).
  * Ties go to the source in the order of ::GCERT_EvidenceSource, then by
  * content, so the outcome never depends on the order of the evidence.
+ *
+ * A revoked answer found by an evaluation that
+ * GCERT_RevocationCheck::max_revocation_checks cut short still counts (its
+ * signature verified), except a certificateHold: a delta CRL, or the
+ * responder's own status, left unread may lift a hold, so that answer counts
+ * as cut short and the certificate is ::GCERT_REVOCATION_LIMIT.
+ *
+ * **What is compared with what** (the nonce rule): a staple and a stored
+ * answer are judged by their times only; there is no request of this check's
+ * for them to answer. GCERT_RevocationPolicy::require_nonce applies to a
+ * fetched OCSP answer only, the one kind that answers a request this caller
+ * sent (GCERT_RevocationAnswer::nonce).
  */
 typedef struct GCERT_RevocationOutcome {
   GCERT_OutcomeStatus status;
@@ -915,7 +943,13 @@ typedef struct GCERT_RevocationTarget {
   size_t url_count;
 } GCERT_RevocationTarget;
 
-/** @brief The path's verdict. */
+/**
+ * @brief The path's verdict.
+ *
+ * ::GCERT_PATH_CHECKED is 0, so a zeroed result would read as success: read
+ * a verdict only from a result ::gcert_revocation_check_path returned with
+ * ::GCERT_OK, and refuse on any other return.
+ */
 typedef enum GCERT_PathVerdict {
   GCERT_PATH_CHECKED = 0,       ///< Every certificate in scope is good. Go on.
   GCERT_PATH_UNCHECKED_SOFT,    ///< None revoked and no staple bad, and some certificate has no usable evidence; soft fail goes on, reporting it.
@@ -968,10 +1002,18 @@ typedef struct GCERT_RevocationResult {
  * For each certificate in scope left UNCHECKED or BAD_STAPLE the result
  * names what to fetch (::GCERT_RevocationTarget), a depth-1 target too when
  * the reported reason is ::GCERT_REVOCATION_RESPONDER_UNCHECKED or
- * ::GCERT_REVOCATION_SIGNER_UNCHECKED. A fetched answer whose signature
- * verified against the path is added to the store as
- * ::GCERT_STORE_FETCHED; one the store refuses (expired, superseded, past
- * its bounds) is not an error.
+ * ::GCERT_REVOCATION_SIGNER_UNCHECKED. A certificate another source decided
+ * GOOD or REVOKED gets none, even beside a bad staple: nothing fetched could
+ * change the outcome, and the bad staple is reported regardless.
+ *
+ * A fetched answer is added to the store as ::GCERT_STORE_FETCHED only when
+ * its own check made it usable for this path (good or revoked, with a signer
+ * accepted, its own path built, in scope, fresh, and a nonce that matched),
+ * in an order sorted by content so that what the store holds does not depend
+ * on the order of the answers. One refused (a bad signature, a signer with no
+ * path, a nonce that differs, stale) is never stored, so it cannot be
+ * accepted from the store later; one the store refuses (expired, past its
+ * bounds) is not an error.
  *
  * The library never fetches and has no clock: @p now is the caller's.
  *

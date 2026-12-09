@@ -166,57 +166,94 @@ TEST(RevStore, InsertDedupeAndRefusal) {
   EXPECT_EQ(stored, 0);
 }
 
-TEST(RevStore, Supersede) {
-  Store st;
+namespace {
+
+/* Add @p der and hold a reference to the entry, so that a test can tell the
+ * store what a verification found. */
+GCERT_RevEntry * add_held(GCERT_RevocationStore * s, const Bytes & der, unsigned origin,
+    std::vector<GCERT_RevEntry *> & held) {
+  GCERT_RevEntry * e = nullptr;
   int stored = -1;
-  Bytes n2 = crlb::build(ca_list(2));
-  ASSERT_EQ(st.add_crl(n2, GCERT_STORE_FETCHED, &stored), GCERT_OK);
+  EXPECT_EQ(gcert_revstore_add(s, GCERT_EVIDENCE_CRL, der.data(), der.size(), origin, kNow,
+      &stored, &e), GCERT_OK);
   EXPECT_EQ(stored, 1);
-  /* Older and equal numbers are not stored. */
-  ASSERT_EQ(st.add_crl(crlb::build(ca_list(1)), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 0);
+  EXPECT_NE(e, nullptr);
+  held.push_back(e);
+  return e;
+}
+
+}  // namespace
+
+TEST(RevStore, Supersede) {
+  unsigned char k[32], k2[32];
+  std::memset(k, 1, sizeof k);
+  std::memset(k2, 2, sizeof k2);
+  std::vector<GCERT_RevEntry *> held;
+  Store st;
+  /* Insertion authenticates nothing, so it supersedes nothing: older, equal
+   * and newer numbers are all kept. */
+  Bytes n2 = crlb::build(ca_list(2));
   crlb::Crl same = ca_list(2);
   same.entries = {crlb::entry(9)};
-  ASSERT_EQ(st.add_crl(crlb::build(same), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 0);
-  EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{n2});
-  /* A newer one replaces it. */
+  Bytes n2b = crlb::build(same);
+  Bytes n1 = crlb::build(ca_list(1));
   Bytes n3 = crlb::build(ca_list(3));
-  ASSERT_EQ(st.add_crl(n3, GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 1);
+  GCERT_RevEntry * e2 = add_held(st.s, n2, GCERT_STORE_FETCHED, held);
+  GCERT_RevEntry * e1 = add_held(st.s, n1, GCERT_STORE_FETCHED, held);
+  GCERT_RevEntry * e2b = add_held(st.s, n2b, GCERT_STORE_FETCHED, held);
+  GCERT_RevEntry * e3 = add_held(st.s, n3, GCERT_STORE_FETCHED, held);
+  EXPECT_EQ(st.stats().entries, 4u);
+  /* Verified by one key, a list supersedes nothing until another of its
+   * scope has verified by the same key. */
+  gcert_revstore_memo_put(st.s, e2, k, 1);
+  EXPECT_EQ(st.stats().entries, 4u);
+  gcert_revstore_memo_put(st.s, e3, k2, 1);
+  EXPECT_EQ(st.stats().entries, 4u);
+  gcert_revstore_memo_put(st.s, e1, k, 0);
+  EXPECT_EQ(st.stats().entries, 4u);
+  /* An equal number supersedes neither. */
+  gcert_revstore_memo_put(st.s, e2b, k, 1);
+  EXPECT_EQ(st.stats().entries, 4u);
+  /* Then the lesser number leaves, whichever verified first. */
+  gcert_revstore_memo_put(st.s, e3, k, 1);
+  EXPECT_EQ(st.stats().entries, 2u);
+  gcert_revstore_memo_put(st.s, e1, k, 1);
   EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{n3});
-  EXPECT_EQ(st.stats().entries, 1u);
-  /* Replacing a loaded list keeps it loaded, even from a fetch. */
+  /* A fetched list never displaces a loaded one, and the loaded one's origin
+   * is never handed on; a loaded list displaces a fetched one. */
   Store ld;
-  ASSERT_EQ(ld.add_crl(n2, GCERT_STORE_LOADED, &stored), GCERT_OK);
-  ASSERT_EQ(ld.add_crl(n3, GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 1);
+  GCERT_RevEntry * l2 = add_held(ld.s, n2, GCERT_STORE_LOADED, held);
+  GCERT_RevEntry * f3 = add_held(ld.s, n3, GCERT_STORE_FETCHED, held);
+  gcert_revstore_memo_put(ld.s, l2, k, 1);
+  gcert_revstore_memo_put(ld.s, f3, k, 1);
+  EXPECT_EQ(ld.stats().entries, 2u);
   EXPECT_EQ(ld.stats().loaded, 1u);
+  Store lf;
+  GCERT_RevEntry * f2 = add_held(lf.s, n2, GCERT_STORE_FETCHED, held);
+  GCERT_RevEntry * l3 = add_held(lf.s, n3, GCERT_STORE_LOADED, held);
+  gcert_revstore_memo_put(lf.s, f2, k, 1);
+  gcert_revstore_memo_put(lf.s, l3, k, 1);
+  EXPECT_EQ(lf.crls("ca"), std::vector<Bytes>{n3});
+  EXPECT_EQ(lf.stats().loaded, 1u);
   /* Another scope is another list: another IDP, a delta, a delta on another
    * base, another issuer. */
   crlb::Crl scoped = ca_list(1);
   crlb::Idp idp;
   idp.name = crlb::full({pki::gn_uri("http://ca.example/part1")});
   scoped.extensions.push_back(crlb::idp_ext(idp));
-  ASSERT_EQ(st.add_crl(crlb::build(scoped), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 1);
   crlb::Crl delta = ca_list(4);
   delta.extensions.push_back(crlb::delta_ext(3));
-  ASSERT_EQ(st.add_crl(crlb::build(delta), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 1);
   crlb::Crl delta2 = ca_list(5);
   delta2.extensions.push_back(crlb::delta_ext(2));
-  ASSERT_EQ(st.add_crl(crlb::build(delta2), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 1);
   crlb::Crl delta3 = ca_list(6);
   delta3.extensions.push_back(crlb::delta_ext(3));
-  ASSERT_EQ(st.add_crl(crlb::build(delta3), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 1);
   crlb::Crl other = ca_list(1);
   other.issuer = pki::name("other");
-  ASSERT_EQ(st.add_crl(crlb::build(other), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 1);
-  /* n3, scoped, delta2, delta3 (replacing delta), other. */
+  for (const crlb::Crl * c : {&scoped, &delta, &delta2, &delta3, &other}) {
+    gcert_revstore_memo_put(st.s, add_held(st.s, crlb::build(*c), GCERT_STORE_FETCHED, held), k,
+        1);
+  }
+  /* n3, scoped, delta2, delta3 (superseding delta), other. */
   EXPECT_EQ(st.stats().entries, 5u);
   EXPECT_EQ(st.crls("ca").size(), 4u);
   EXPECT_EQ(st.crls("other").size(), 1u);
@@ -225,10 +262,80 @@ TEST(RevStore, Supersede) {
   crlb::Crl p1 = ca_list();
   crlb::Crl p2 = ca_list();
   p2.entries = {crlb::entry(4)};
-  ASSERT_EQ(plain.add_crl(crlb::build(p1), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  ASSERT_EQ(plain.add_crl(crlb::build(p2), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  ASSERT_EQ(plain.add_crl(crlb::build(ca_list(1)), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+  for (const Bytes & b : {crlb::build(p1), crlb::build(p2), crlb::build(ca_list(1))}) {
+    gcert_revstore_memo_put(plain.s, add_held(plain.s, b, GCERT_STORE_FETCHED, held), k, 1);
+  }
   EXPECT_EQ(plain.stats().entries, 3u);
+  /* Each store hands its references back before it is freed. */
+  size_t at = 0;
+  auto drop = [&](GCERT_RevocationStore * s, size_t n) {
+    gcert_revstore_unref(s, held.data() + at, n);
+    at += n;
+  };
+  drop(st.s, 4);
+  drop(ld.s, 2);
+  drop(lf.s, 2);
+  drop(st.s, 5);
+  drop(plain.s, 3);
+  EXPECT_EQ(at, held.size());
+}
+
+TEST(RevStore, CrlsAreFoundByIssuerName) {
+  Store st;
+  int stored = -1;
+  /* Many issuers: a lookup finds exactly its own. */
+  for (int i = 0; i < 40; i++) {
+    crlb::Crl c = ca_list();
+    c.issuer = pki::name("ca" + std::to_string(i));
+    ASSERT_EQ(st.add_crl(crlb::build(c), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+  }
+  for (int i = 0; i < 40; i += 7) {
+    EXPECT_EQ(st.crls("ca" + std::to_string(i)).size(), 1u) << i;
+  }
+  EXPECT_EQ(st.crls("nobody").size(), 0u);
+  /* One name, two encodings (UTF8String and PrintableString): one issuer,
+   * found under either. */
+  Bytes utf8 = pki::name("Same CA");
+  Bytes printable = utf8;
+  for (size_t i = 0; i + 1 < printable.size(); i++) {
+    if (printable[i] == 0x0c && printable[i + 1] == 7) {
+      printable[i] = 0x13;
+    }
+  }
+  ASSERT_NE(printable, utf8);
+  crlb::Crl a = ca_list();
+  a.issuer = utf8;
+  crlb::Crl b = ca_list();
+  b.issuer = printable;
+  ASSERT_EQ(st.add_crl(crlb::build(a), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+  ASSERT_EQ(st.add_crl(crlb::build(b), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+  auto find = [&](const Bytes & name) {
+    const unsigned char * names[1] = {name.data()};
+    size_t lens[1] = {name.size()};
+    GCERT_RevEntry ** e = nullptr;
+    size_t n = 0;
+    EXPECT_EQ(gcert_revstore_find_crls(st.s, names, lens, 1, kNow, &e, &n), GCERT_OK);
+    gcert_revstore_release(st.s, e, n);
+    return n;
+  };
+  EXPECT_EQ(find(utf8), 2u);
+  EXPECT_EQ(find(printable), 2u);
+  /* A third encoding no list carries is found by comparison: case folded. */
+  Bytes upper = pki::name("SAME CA");
+  EXPECT_EQ(find(upper), 2u);
+  /* Asked under two names of one issuer, each list once. */
+  const unsigned char * names[2] = {utf8.data(), printable.data()};
+  size_t lens[2] = {utf8.size(), printable.size()};
+  GCERT_RevEntry ** e = nullptr;
+  size_t n = 0;
+  ASSERT_EQ(gcert_revstore_find_crls(st.s, names, lens, 2, kNow, &e, &n), GCERT_OK);
+  EXPECT_EQ(n, 2u);
+  gcert_revstore_release(st.s, e, n);
+  /* The issuer goes with its last list, and comes back with the next. */
+  EXPECT_EQ(gcert_revstore_expire(st.s, kNow + 30 * kDay), 42u);
+  EXPECT_EQ(find(utf8), 0u);
+  ASSERT_EQ(st.add_crl(crlb::build(b), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+  EXPECT_EQ(find(utf8), 1u);
 }
 
 TEST(RevStore, ExpiryIsNeverServed) {

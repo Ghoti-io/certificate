@@ -30,6 +30,7 @@
 
 #include <ghoti.io/certificate/chain.h>
 
+#include "chain_int.h"
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "../trust/trust_int.h"
@@ -82,6 +83,8 @@ typedef struct Search {
   GCERT_ChainFailure best;
   GCERT_Result hard;   /* GCERT_OK, or the error that stopped the search */
   GCERT_Chain * out;
+  GCERT_ChainSigFn sig; /* every signature, or NULL to verify directly */
+  void * sig_ctx;
 } Search;
 
 /* Priorities: a path that reached an anchor and was refused says the most. */
@@ -126,6 +129,11 @@ static int spend(Search * s) {
   }
   s->used++;
   return 1;
+}
+
+static int sig_ok(Search * s, const GCERT_X509 * cert, const GCERT_X509 * signer) {
+  return s->sig != NULL ? s->sig(s->sig_ctx, cert, signer)
+                        : gcert_x509_signed_by(cert, signer) == GCERT_OK;
 }
 
 static int rank_of(const GCERT_X509 * child, const GCERT_X509 * issuer) {
@@ -243,7 +251,7 @@ static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t d
     if (!spend(s)) {
       return 0;
     }
-    if (gcert_x509_signed_by(cur, a) != GCERT_OK) {
+    if (!sig_ok(s, cur, a)) {
       note(s, GCERT_CHAIN_BAD_SIGNATURE);
       continue;
     }
@@ -274,7 +282,7 @@ static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t d
       if (!spend(s)) {
         return 0;
       }
-      if (gcert_x509_signed_by(cur, &c->x) != GCERT_OK) {
+      if (!sig_ok(s, cur, &c->x)) {
         note(s, GCERT_CHAIN_BAD_SIGNATURE);
         continue;
       }
@@ -301,11 +309,34 @@ GCERT_Result gcert_chain_build(const GCERT_TrustStore * store, const void * leaf
       unix_time, purpose, NULL, limits, out, NULL);
 }
 
+static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
+    size_t leaf_len, const void * const * pool, const size_t * pool_lens,
+    size_t pool_count, int64_t unix_time, unsigned purpose,
+    const GCERT_PolicyInputs * policy, const GCERT_Limits * limits, GCERT_Chain * out,
+    GCERT_PolicySet * policies, GCERT_ChainSigFn sig, void * sig_ctx);
+
 GCERT_Result gcert_chain_build_policy(const GCERT_TrustStore * store, const void * leaf,
     size_t leaf_len, const void * const * pool, const size_t * pool_lens,
     size_t pool_count, int64_t unix_time, unsigned purpose,
     const GCERT_PolicyInputs * policy, const GCERT_Limits * limits, GCERT_Chain * out,
     GCERT_PolicySet * policies) {
+  return build(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose, policy,
+      limits, out, policies, NULL, NULL);
+}
+
+GCERT_Result gcert_chain_build_sig(const GCERT_TrustStore * store, const void * leaf,
+    size_t leaf_len, const void * const * pool, const size_t * pool_lens, size_t pool_count,
+    int64_t unix_time, unsigned purpose, const GCERT_Limits * limits, GCERT_ChainSigFn sig,
+    void * sig_ctx, GCERT_Chain * out) {
+  return build(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose, NULL,
+      limits, out, NULL, sig, sig_ctx);
+}
+
+static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
+    size_t leaf_len, const void * const * pool, const size_t * pool_lens,
+    size_t pool_count, int64_t unix_time, unsigned purpose,
+    const GCERT_PolicyInputs * policy, const GCERT_Limits * limits, GCERT_Chain * out,
+    GCERT_PolicySet * policies, GCERT_ChainSigFn sig, void * sig_ctx) {
   Search s;
   GCERT_X509 leaf_x;
   GCERT_Limits lim;
@@ -359,6 +390,8 @@ GCERT_Result gcert_chain_build_policy(const GCERT_TrustStore * store, const void
   s.policies = policies;
   s.budget = lim.max_chain_attempts;
   s.out = out;
+  s.sig = sig;
+  s.sig_ctx = sig_ctx;
   s.best = GCERT_CHAIN_NONE;
   {
     GCERT_ChainFailure w = window(&leaf_x, unix_time);

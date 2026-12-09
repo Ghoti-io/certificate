@@ -107,6 +107,16 @@ ocspb::Response by_issuer(const Bytes & issuer, const pki::Key & key, const Byte
   return r;
 }
 
+/* An OCSP response about the leaf from ca's delegated responder, which it
+ * carries. */
+ocspb::Response delegated(const World & w) {
+  ocspb::Response d = by_issuer(w.ca, kCaKey, w.leaf);
+  d.responder_id = ocspb::by_subject(x509(w.responder));
+  d.signer = kResponderKey;
+  d.certs = {w.responder};
+  return d;
+}
+
 Bytes good_staple(const World & w) {
   return ocspb::build(by_issuer(w.ca, kCaKey, w.leaf));
 }
@@ -154,6 +164,7 @@ struct PathRun {
   std::vector<Answer> staples;
   std::vector<Answer> fetched;
   GCERT_RevocationStore * store = nullptr;
+  const GCERT_Limits * store_limits = nullptr;
   std::vector<Bytes> locals;          /* local responders, for every CA */
   std::vector<Bytes> pool;
   GCERT_RevocationPolicy policy;
@@ -173,7 +184,7 @@ struct PathRun {
 
   GCERT_RevocationStore * s() {
     if (store == nullptr) {
-      EXPECT_EQ(gcert_revstore_new(nullptr, nullptr, &store), GCERT_OK);
+      EXPECT_EQ(gcert_revstore_new(store_limits, nullptr, &store), GCERT_OK);
     }
     return store;
   }
@@ -182,6 +193,11 @@ struct PathRun {
     EXPECT_EQ(gcert_revstore_add_crl(s(), der.data(), der.size(), GCERT_STORE_LOADED, kNow,
         &stored), GCERT_OK);
     EXPECT_EQ(stored, 1);
+  }
+  size_t entries() {
+    GCERT_RevocationStoreStats st;
+    EXPECT_EQ(gcert_revstore_stats(s(), &st), GCERT_OK);
+    return st.entries;
   }
   void load_ocsp(const Bytes & der) {
     int stored = 0;
@@ -638,10 +654,36 @@ TEST(RevPath, AFetchedAnswerIsUsedAndStored) {
   Bytes other(GCERT_OCSP_NONCE_LEN, 0x5b);
   PathRun m;
   m.path = {w.leaf, w.ca, w.root};
+  m.s();
   m.fetched = {fetched_ocsp(0, ocspb::build(echoed), other)};
   m.go();
   EXPECT_EQ(m.at(0).status, GCERT_OUTCOME_UNCHECKED);
   EXPECT_EQ(m.at(0).reason, GCERT_REVOCATION_NONCE);
+  /* Nor stored, so a replay is not accepted from the store on the next
+   * call, where no nonce is compared. */
+  EXPECT_EQ(m.entries(), 0u);
+  m.fetched.clear();
+  m.go();
+  EXPECT_EQ(m.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_NE(m.at(0).source, GCERT_SOURCE_STORE);
+  /* A list whose signature verifies against a pool certificate with no path
+   * to the anchor is not used, and not stored. */
+  crlb::Crl il = list_of("ica", kIcaKey);
+  crlb::Idp iidp;
+  iidp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+  iidp.indirect = true;
+  il.extensions = {crlb::idp_ext(iidp)};
+  Bytes lone_ica = pki::raw_cert(pki::name("ica"), pki::name("ica"), kIcaKey, kIcaKey,
+      {crlb::ku_extension(crlb::kKuCrlSign)}, 8);
+  PathRun np;
+  np.path = {w.indirect_leaf, w.ca, w.root};
+  np.pool = {lone_ica};
+  np.s();
+  np.fetched = {fetched_crl(0, crlb::build(il))};
+  np.go();
+  EXPECT_EQ(np.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(np.at(0).reason, GCERT_REVOCATION_SIGNER);
+  EXPECT_EQ(np.entries(), 0u);
   /* An unparseable fetched answer is unusable and reported, never bad. */
   PathRun u;
   u.path = {w.leaf, w.ca, w.root};
@@ -723,6 +765,10 @@ TEST(RevPath, ADelegatedResponderUnchecked) {
   EXPECT_EQ(s.at(0).status, GCERT_OUTCOME_GOOD);
   EXPECT_EQ(s.at(0).source, GCERT_SOURCE_FETCHED);
   EXPECT_EQ(s.at(0).bad_staple, 1);
+  /* The staple, the responder's certificate, and the list once across its
+   * two uses (the responder's status and the leaf's); root's list is
+   * remembered in the store from the earlier calls. */
+  EXPECT_EQ(s.out->checks, 3u);
   PathRun st;
   st.path = {w.leaf, w.ca, w.root};
   st.load_ocsp(der);
@@ -784,6 +830,25 @@ TEST(RevPath, AnIndirectCrlIssuerUnchecked) {
   g.load_crl(revoking);
   g.load_crl(root_list());
   EXPECT_EQ(g.go().verdict, GCERT_PATH_REVOKED);
+  /* The CRL issuer's path is built within the budget: a pool of decoys for
+   * its issuer costs verifications, and they are counted. */
+  const pki::Key kMidKey = pki::key(0x60);
+  Bytes ica_under_mid = pki::raw_cert(pki::name("ica"), pki::name("mid"), kIcaKey, kMidKey,
+      {crlb::ku_extension(crlb::kKuCrlSign), cdp({"http://root.example/ica.crl"})}, 3);
+  PathRun h;
+  h.path = {w.indirect_leaf, w.ca, w.root};
+  h.pool = {ica_under_mid};
+  for (int i = 0; i < 10; i++) {
+    h.pool.push_back(pki::raw_cert(pki::name("mid"), pki::name("root"),
+        pki::key(static_cast<uint8_t>(0x70 + i)), kRootKey, {pki::ca_extension()},
+        static_cast<uint64_t>(20 + i)));
+  }
+  h.load_crl(clean);
+  h.max_checks = 4;
+  h.go();
+  EXPECT_EQ(h.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(h.at(0).reason, GCERT_REVOCATION_LIMIT);
+  EXPECT_EQ(h.out->checks, 4u);
 }
 
 TEST(RevPath, TheSignatureBudget) {
@@ -841,12 +906,153 @@ TEST(RevPath, TheSignatureBudget) {
   EXPECT_EQ(gd.at(0).status, GCERT_OUTCOME_UNCHECKED);
   EXPECT_EQ(gd.at(0).reason, GCERT_REVOCATION_LIMIT);
   EXPECT_EQ(gd.at(0).bad_staple, 0);
+  /* A delegated responder's staple the budget cut short is not
+   * unsatisfactory: it is unchecked for the limit, soft under soft fail. */
+  PathRun ds;
+  ds.path = {w.leaf, w.ca, w.root};
+  ds.staples = {staple(0, ocspb::build(delegated(w)))};
+  ds.load_crl(responder_list());
+  ds.policy.soft_fail = 1;
+  ds.max_checks = 1;
+  EXPECT_EQ(ds.go().verdict, GCERT_PATH_UNCHECKED_SOFT);
+  EXPECT_EQ(ds.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(ds.at(0).reason, GCERT_REVOCATION_LIMIT);
+  EXPECT_EQ(ds.at(0).bad_staple, 0);
+  /* Its revocation stands when the budget cuts only the responder's own
+   * status: believing it can only refuse. */
+  ocspb::Response dr = delegated(w);
+  dr.singles[0].status = GCERT_OCSP_REVOKED;
+  dr.singles[0].reason = 1;
+  PathRun rs;
+  rs.path = {w.leaf, w.ca, w.root};
+  rs.staples = {staple(0, ocspb::build(dr))};
+  rs.load_crl(responder_list());
+  rs.max_checks = 2;
+  EXPECT_EQ(rs.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(rs.at(0).status, GCERT_OUTCOME_REVOKED);
+  EXPECT_EQ(rs.out->checks, 2u);
   /* 0 is the default of 64. */
   PathRun d;
   d.path = {w.leaf, w.ca, w.root};
   d.staples = {staple(0, good_staple(w))};
   d.load_crl(root_list());
   EXPECT_EQ(d.go().verdict, GCERT_PATH_CHECKED);
+}
+
+TEST(RevPath, AHoldTheBudgetCutShortIsNotARevocation) {
+  World w;
+  /* ca's list holds the leaf; its delta, which the leaf points at, lifts the
+   * hold. */
+  crlb::Crl full = list_of("ca", kCaKey);
+  full.extensions = {crlb::number_ext(1)};
+  full.entries = {crlb::entry(5, 6)};
+  crlb::Crl delta = list_of("ca", kCaKey);
+  delta.extensions = {crlb::number_ext(2), crlb::delta_ext(1)};
+  delta.entries = {crlb::entry(5, 8)};
+  PathRun h;
+  h.path = {w.leaf, w.ca, w.root};
+  h.load_crl(crlb::build(full));
+  h.load_crl(crlb::build(delta));
+  h.load_crl(root_list());
+  h.go();
+  EXPECT_EQ(h.at(0).status, GCERT_OUTCOME_GOOD);
+  /* With the budget spent on the complete list, the delta is never read:
+   * the hold is not reported revoked, only unchecked. */
+  PathRun c;
+  c.path = {w.leaf, w.ca, w.root};
+  c.load_crl(crlb::build(full));
+  c.load_crl(crlb::build(delta));
+  c.max_checks = 1;
+  EXPECT_EQ(c.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+  EXPECT_EQ(c.at(0).status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(c.at(0).reason, GCERT_REVOCATION_LIMIT);
+  c.policy.soft_fail = 1;
+  EXPECT_EQ(c.go().verdict, GCERT_PATH_UNCHECKED_SOFT);
+  /* Any other reason stands, cut short or not: nothing lifts it. */
+  full.entries = {crlb::entry(5, 1)};
+  delta.entries = {};
+  PathRun k;
+  k.path = {w.leaf, w.ca, w.root};
+  k.load_crl(crlb::build(full));
+  k.load_crl(crlb::build(delta));
+  k.max_checks = 1;
+  EXPECT_EQ(k.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(k.at(0).status, GCERT_OUTCOME_REVOKED);
+  EXPECT_EQ(k.at(0).reason_code, 1);
+}
+
+TEST(RevPath, AForgedNewerListDoesNotDisplaceTheGenuine) {
+  World w;
+  crlb::Crl genuine = list_of("ca", kCaKey);
+  genuine.extensions = {crlb::number_ext(5)};
+  genuine.entries = {crlb::entry(5, 1)};
+  crlb::Crl forged = list_of("ca", kStrangerKey);
+  forged.extensions = {crlb::number_ext(9)};
+  Bytes fd = crlb::build(forged);
+  for (unsigned origin : {GCERT_STORE_LOADED, GCERT_STORE_FETCHED}) {
+    PathRun r;
+    r.path = {w.leaf, w.ca, w.root};
+    r.load_crl(crlb::build(genuine));
+    r.load_crl(root_list());
+    int stored = 0;
+    ASSERT_EQ(gcert_revstore_add_crl(r.s(), fd.data(), fd.size(), origin, kNow, &stored),
+        GCERT_OK);
+    EXPECT_EQ(stored, 1);
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << origin;
+    EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_REVOKED) << origin;
+    EXPECT_EQ(r.entries(), 3u) << origin;
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << origin;
+  }
+  /* A genuine newer list supersedes the older once both have verified by
+   * one key; a fetched one never displaces a loaded one. */
+  crlb::Crl newer = list_of("ca", kCaKey);
+  newer.extensions = {crlb::number_ext(6)};
+  PathRun n;
+  n.path = {w.leaf, w.ca, w.root};
+  n.load_crl(crlb::build(genuine));
+  n.load_crl(crlb::build(newer));
+  n.load_crl(root_list());
+  n.go();
+  EXPECT_EQ(n.entries(), 2u);
+  EXPECT_EQ(n.go().verdict, GCERT_PATH_CHECKED);
+  PathRun f;
+  f.path = {w.leaf, w.ca, w.root};
+  f.load_crl(crlb::build(genuine));
+  f.load_crl(root_list());
+  f.fetched = {fetched_crl(0, crlb::build(newer))};
+  f.go();
+  EXPECT_EQ(f.entries(), 3u);
+}
+
+TEST(RevPath, WhatIsStoredDoesNotDependOnTheOrderOfTheAnswers) {
+  World w;
+  crlb::Crl a = list_of("root", kRootKey);
+  a.extensions = {crlb::number_ext(3)};
+  a.entries = {crlb::entry(77)};
+  crlb::Crl b = a;
+  b.entries = {crlb::entry(78)};
+  Bytes ad = crlb::build(a);
+  Bytes bd = crlb::build(b);
+  GCERT_Limits one;
+  gcert_limits_default(&one);
+  one.max_store_entries = 1;
+  std::vector<int> held_a;
+  for (int flip = 0; flip < 2; flip++) {
+    PathRun r;
+    r.store_limits = &one;
+    r.path = {w.ca, w.root};
+    r.s();
+    r.fetched = flip ? std::vector<Answer>{fetched_crl(0, bd), fetched_crl(0, ad)}
+                     : std::vector<Answer>{fetched_crl(0, ad), fetched_crl(0, bd)};
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+    EXPECT_EQ(r.entries(), 1u);
+    /* Which one is held: adding it again stores nothing. */
+    int stored = -1;
+    ASSERT_EQ(gcert_revstore_add_crl(r.store, ad.data(), ad.size(), GCERT_STORE_FETCHED, kNow,
+        &stored), GCERT_OK);
+    held_a.push_back(stored == 0);
+  }
+  EXPECT_EQ(held_a[0], held_a[1]);
 }
 
 TEST(RevPath, OneVerificationPerListAndKey) {
@@ -865,6 +1071,21 @@ TEST(RevPath, OneVerificationPerListAndKey) {
   EXPECT_EQ(f.at(0).reason, GCERT_REVOCATION_BAD_SIGNATURE);
   EXPECT_EQ(f.go().checks, 0u);
   EXPECT_EQ(f.at(0).reason, GCERT_REVOCATION_BAD_SIGNATURE);
+  /* One delegated responder signing two answers: its certificate is
+   * verified once in the check. */
+  ocspb::Response one = delegated(w);
+  ocspb::Response two = delegated(w);
+  two.singles[0].this_update = kNow - 7200;
+  PathRun d;
+  d.path = {w.leaf, w.ca, w.root};
+  d.load_ocsp(ocspb::build(one));
+  d.load_ocsp(ocspb::build(two));
+  d.load_crl(responder_list());
+  d.load_crl(root_list());
+  EXPECT_EQ(d.go().verdict, GCERT_PATH_CHECKED);
+  /* Two responses, one responder certificate, its CA's list once, root's
+   * list. */
+  EXPECT_EQ(d.out->checks, 5u);
 }
 
 namespace {
@@ -1055,6 +1276,24 @@ TEST(RevPath, Arguments) {
   expect(GCERT_ERR_LIMIT, "a pool past max_chain_pool");
   lim.max_chain_pool = 3;
   expect(GCERT_OK, "a pool within it");
+  /* Counts no array could hold are refused before an element is read, and
+   * the pool and the path are summed without wrapping. */
+  lim.max_chain_pool = UINT32_MAX;
+  in.pool_count = SIZE_MAX;
+  expect(GCERT_ERR_LIMIT, "a pool count that would wrap");
+  in.pool_count = static_cast<size_t>(UINT32_MAX) - 1;
+  expect(GCERT_ERR_LIMIT, "a pool that fills the bound beside the path");
+  in.pool_count = 1;
+  in.staples = two;
+  in.staple_count = SIZE_MAX;
+  expect(GCERT_ERR_LIMIT, "a huge staple count");
+  in.staples = nullptr;
+  in.staple_count = 0;
+  in.fetched = &f;
+  in.fetched_count = SIZE_MAX;
+  expect(GCERT_ERR_LIMIT, "a huge fetched count");
+  in.fetched = nullptr;
+  in.fetched_count = 0;
   gcert_revocation_result_free(nullptr);
 }
 

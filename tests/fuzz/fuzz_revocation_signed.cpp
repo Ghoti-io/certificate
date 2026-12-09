@@ -8,17 +8,27 @@
  * issuer, so a mutation reaches every check after the signature instead of
  * dying at it.
  *
+ * In OCSP mode, bit 1 of the first byte has the response signed by a
+ * delegated responder ("fuzz-resp", which the response carries) instead, so
+ * the responder's checks and its own revocation are reached too.
+ *
  * Properties, for each input:
  * - the verdict and every outcome are the same for every order of the
  *   evidence (the signed answer, a fixed good answer of the other kind, and
- *   an unparseable one);
+ *   an unparseable one), on the two-certificate path and on a
+ *   three-certificate one (fuzz-root above fuzz-ca);
  * - adding a revoked answer (a CRL from the same issuer listing the leaf)
  *   never turns a refused path into an accepted one, under hard and under
  *   soft fail, and never leaves it CHECKED;
  * - every value in the result is a documented one;
  * - the store accepts or refuses the signed answer with a documented result,
  *   and a check through the store agrees with one through a fetch on whether
- *   the leaf is revoked.
+ *   the leaf is revoked;
+ * - what a check stores from its fetched answers (with a nonce the answer
+ *   does not echo, in OCSP mode) never decides a later check differently:
+ *   a store-only check that finds the leaf good or revoked agrees with the
+ *   check that stored it.
+ * An allocation failure inside a check ends that input's comparisons.
  *
  * The mode is the low bit of the first byte (0 CRL, 1 OCSP), or fixed by
  * GCERT_FUZZ_MODE=crl or =ocsp, so each can be run on its own. With
@@ -120,41 +130,56 @@ Bytes time_of(int64_t t, bool general) {
 
 const Bytes kEd25519 = tlv(0x30, tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
 
-/* The fixed hierarchy: "fuzz-ca" (the anchor, and the issuer of every
- * answer) and "fuzz-leaf", serial 2, with an AIA OCSP URL and a CDP. */
+/* The fixed hierarchy: "fuzz-root" above "fuzz-ca" (the anchor of the
+ * two-certificate path, and the issuer of every answer) and "fuzz-leaf",
+ * serial 2, with an AIA OCSP URL and a CDP; and "fuzz-resp", ca's delegated
+ * OCSP responder, serial 3, with a CDP. */
 struct Keys {
   unsigned char ca_seed[32];
   unsigned char ca_pub[32];
+  unsigned char root_seed[32];
+  unsigned char resp_seed[32];
   Bytes ca_der;
   Bytes leaf_der;
+  Bytes root_der;
+  Bytes resp_der;
   GCERT_X509 ca;
   GCERT_X509 leaf;
+  GCERT_X509 root;
+  Bytes root_crl;      /* a complete list from fuzz-root: fuzz-ca not on it */
   Bytes good_crl;      /* a complete list from fuzz-ca, the leaf not on it */
   Bytes revoking_crl;  /* the same, listing the leaf */
   Bytes good_ocsp;     /* a response from fuzz-ca: the leaf good */
 };
 
-Bytes sign(const Keys & k, const Bytes & tbs) {
+Bytes sign_with(const unsigned char * seed, const Bytes & tbs) {
   unsigned char sig[64];
-  trap_unless(gsec_ed25519_sign(k.ca_seed, tbs.data(), tbs.size(), sig) == GSEC_OK);
+  trap_unless(gsec_ed25519_sign(seed, tbs.data(), tbs.size(), sig) == GSEC_OK);
   Bytes bits{0x00};
   bits.insert(bits.end(), sig, sig + 64);
   return cat({tbs, kEd25519, tlv(0x03, bits)});
+}
+
+Bytes sign(const Keys & k, const Bytes & tbs) {
+  return sign_with(k.ca_seed, tbs);
 }
 
 Bytes signed_crl(const Keys & k, const Bytes & tbs) {
   return tlv(0x30, sign(k, tbs));
 }
 
-Bytes signed_ocsp(const Keys & k, const Bytes & tbs) {
-  Bytes basic = tlv(0x30, sign(k, tbs));
+/* @p delegated: signed by fuzz-resp, which the response carries. */
+Bytes signed_ocsp(const Keys & k, const Bytes & tbs, bool delegated = false) {
+  Bytes basic = delegated
+      ? tlv(0x30, cat({sign_with(k.resp_seed, tbs), tlv(0xa0, tlv(0x30, k.resp_der))}))
+      : tlv(0x30, sign(k, tbs));
   Bytes rb = tlv(0x30, cat({tlv(0x06, Bytes{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01}),
       tlv(0x04, basic)}));
   return tlv(0x30, cat({Bytes{0x0a, 0x01, 0x00}, tlv(0xa0, rb)}));
 }
 
-Bytes crl_tbs(bool revoke_leaf) {
-  Bytes body = cat({Bytes{0x02, 0x01, 0x01}, kEd25519, name("fuzz-ca"),
+Bytes crl_tbs(bool revoke_leaf, const char * issuer = "fuzz-ca") {
+  Bytes body = cat({Bytes{0x02, 0x01, 0x01}, kEd25519, name(issuer),
       time_of(kNow - 3600, false), time_of(kNow + 86400, false)});
   if (revoke_leaf) {
     Bytes entry = tlv(0x30, cat({Bytes{0x02, 0x01, 0x02}, time_of(kNow - 86400, false)}));
@@ -164,7 +189,7 @@ Bytes crl_tbs(bool revoke_leaf) {
   return tlv(0x30, body);
 }
 
-Bytes ocsp_tbs(const Keys & k) {
+Bytes ocsp_tbs(const Keys & k, const char * responder = "fuzz-ca") {
   unsigned char nh[20];
   unsigned char kh[20];
   trap_unless(gsec_sha1(k.ca.subject, k.ca.subject_len, nh) == GSEC_OK);
@@ -174,7 +199,8 @@ Bytes ocsp_tbs(const Keys & k) {
       Bytes{0x02, 0x01, 0x02}}));
   Bytes single = tlv(0x30, cat({cert_id, Bytes{0x80, 0x00}, time_of(kNow - 3600, true),
       tlv(0xa0, time_of(kNow + 86400, true))}));
-  return tlv(0x30, cat({tlv(0xa1, name("fuzz-ca")), time_of(kNow - 60, true), tlv(0x30, single)}));
+  return tlv(0x30, cat({tlv(0xa1, name(responder)), time_of(kNow - 60, true),
+      tlv(0x30, single)}));
 }
 
 bool issue(const Bytes & subject, const Bytes & issuer, const unsigned char * pub,
@@ -222,10 +248,16 @@ const Keys & keys() {
   }
   unsigned char leaf_seed[32];
   unsigned char leaf_pub[32];
+  unsigned char root_pub[32];
+  unsigned char resp_pub[32];
   std::memset(k.ca_seed, 0x41, sizeof k.ca_seed);
   std::memset(leaf_seed, 0x42, sizeof leaf_seed);
+  std::memset(k.root_seed, 0x43, sizeof k.root_seed);
+  std::memset(k.resp_seed, 0x44, sizeof k.resp_seed);
   trap_unless(gsec_ed25519_public(k.ca_seed, k.ca_pub) == GSEC_OK);
   trap_unless(gsec_ed25519_public(leaf_seed, leaf_pub) == GSEC_OK);
+  trap_unless(gsec_ed25519_public(k.root_seed, root_pub) == GSEC_OK);
+  trap_unless(gsec_ed25519_public(k.resp_seed, resp_pub) == GSEC_OK);
   Bytes ocsp_url{'h', 't', 't', 'p', ':', '/', '/', 'o', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e'};
   Bytes crl_url{'h', 't', 't', 'p', ':', '/', '/', 'c', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e'};
   Bytes aia = extension(Bytes{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01},
@@ -233,12 +265,20 @@ const Keys & keys() {
           tlv(0x86, ocsp_url)}))));
   Bytes cdp = extension(Bytes{0x55, 0x1d, 0x1f},
       tlv(0x30, tlv(0x30, tlv(0xa0, tlv(0xa0, tlv(0x86, crl_url))))));
-  trap_unless(issue(name("fuzz-ca"), name("fuzz-ca"), k.ca_pub, k.ca_seed, true, 1, Bytes(),
+  Bytes eku = extension(Bytes{0x55, 0x1d, 0x25},
+      tlv(0x30, tlv(0x06, Bytes{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09})));
+  trap_unless(issue(name("fuzz-root"), name("fuzz-root"), root_pub, k.root_seed, true, 1,
+      Bytes(), k.root_der));
+  trap_unless(issue(name("fuzz-ca"), name("fuzz-root"), k.ca_pub, k.root_seed, true, 4, Bytes(),
       k.ca_der));
+  trap_unless(issue(name("fuzz-resp"), name("fuzz-ca"), resp_pub, k.ca_seed, false, 3,
+      cat({eku, cdp}), k.resp_der));
   trap_unless(issue(name("fuzz-leaf"), name("fuzz-ca"), leaf_pub, k.ca_seed, false, 2,
       cat({aia, cdp}), k.leaf_der));
   trap_unless(gcert_x509_parse(k.ca_der.data(), k.ca_der.size(), &k.ca) == GCERT_OK);
   trap_unless(gcert_x509_parse(k.leaf_der.data(), k.leaf_der.size(), &k.leaf) == GCERT_OK);
+  trap_unless(gcert_x509_parse(k.root_der.data(), k.root_der.size(), &k.root) == GCERT_OK);
+  k.root_crl = tlv(0x30, sign_with(k.root_seed, crl_tbs(false, "fuzz-root")));
   k.good_crl = signed_crl(k, crl_tbs(false));
   k.revoking_crl = signed_crl(k, crl_tbs(true));
   k.good_ocsp = signed_ocsp(k, ocsp_tbs(k));
@@ -249,6 +289,8 @@ const Keys & keys() {
 struct Item {
   unsigned kind;
   Bytes der;
+  size_t position = 0;
+  Bytes nonce;
 };
 
 struct Outcome {
@@ -264,12 +306,18 @@ struct Outcome {
 };
 
 struct Seen {
-  GCERT_PathVerdict verdict;
+  bool oom = false;               /* the check ran out of memory: nothing to compare */
+  GCERT_PathVerdict verdict = GCERT_PATH_UNCHECKED_HARD;
   std::vector<Outcome> outcomes;
   bool operator==(const Seen & o) const {
     return verdict == o.verdict && outcomes == o.outcomes;
   }
 };
+
+/* @p a and @p b agree, unless either ran out of memory. */
+bool agree(const Seen & a, const Seen & b) {
+  return a.oom || b.oom || a == b;
+}
 
 bool refused(GCERT_PathVerdict v) {
   return v == GCERT_PATH_REVOKED || v == GCERT_PATH_BAD_STAPLE || v == GCERT_PATH_UNCHECKED_HARD;
@@ -315,9 +363,10 @@ void documented(const GCERT_RevocationResult & r, size_t n) {
 }
 
 Seen run(const std::vector<Item> & items, bool soft, GCERT_RevocationStore * store,
-    const Item * staple_item) {
+    const Item * staple_item, bool three = false) {
   const Keys & k = keys();
-  GCERT_X509 path[2] = {k.leaf, k.ca};
+  GCERT_X509 path[3] = {k.leaf, k.ca, k.root};
+  size_t n = three ? 3 : 2;
   std::vector<GCERT_RevocationAnswer> fetched;
   GCERT_RevocationAnswer staple;
   std::memset(&staple, 0, sizeof staple);
@@ -330,10 +379,12 @@ Seen run(const std::vector<Item> & items, bool soft, GCERT_RevocationStore * sto
   for (const Item & it : items) {
     GCERT_RevocationAnswer a;
     std::memset(&a, 0, sizeof a);
-    a.position = 0;
+    a.position = it.position;
     a.kind = it.kind;
     a.der = it.der.empty() ? nullptr : it.der.data();
     a.len = it.der.size();
+    a.nonce = it.nonce.empty() ? nullptr : it.nonce.data();
+    a.nonce_len = it.nonce.size();
     fetched.push_back(a);
   }
   GCERT_RevocationPolicy policy;
@@ -342,7 +393,7 @@ Seen run(const std::vector<Item> & items, bool soft, GCERT_RevocationStore * sto
   GCERT_RevocationCheck in;
   std::memset(&in, 0, sizeof in);
   in.path = path;
-  in.path_len = 2;
+  in.path_len = n;
   in.staples = have_staple ? &staple : nullptr;
   in.staple_count = have_staple ? 1 : 0;
   in.fetched = fetched.empty() ? nullptr : fetched.data();
@@ -354,11 +405,11 @@ Seen run(const std::vector<Item> & items, bool soft, GCERT_RevocationStore * sto
   if (r == GCERT_ERR_OOM) {
     /* Not a property failure: the harness's own allocations are bounded. */
     Seen none;
-    none.verdict = GCERT_PATH_UNCHECKED_HARD;
+    none.oom = true;
     return none;
   }
   trap_unless(r == GCERT_OK && out != nullptr);
-  documented(*out, 2);
+  documented(*out, n);
   Seen s;
   s.verdict = out->verdict;
   for (size_t i = 0; i < out->outcome_count; i++) {
@@ -409,6 +460,7 @@ extern "C" int LLVMFuzzerInitialize(int *, char ***) {
     write_seed(dir, "crl-good.seed", 0, crl_tbs(false));
     write_seed(dir, "crl-revoked.seed", 0, crl_tbs(true));
     write_seed(dir, "ocsp-good.seed", 1, ocsp_tbs(k));
+    write_seed(dir, "ocsp-delegated.seed", 3, ocsp_tbs(k, "fuzz-resp"));
     std::exit(0);
   }
   return 0;
@@ -420,6 +472,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     return 0;
   }
   int mode = forced_mode() >= 0 ? forced_mode() : (data[0] & 1);
+  bool delegated = mode == 1 && (data[0] & 2) != 0;
   Bytes tbs(data + 1, data + size);
   Item signed_item;
   Item other;
@@ -427,12 +480,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     signed_item = Item{GCERT_EVIDENCE_CRL, signed_crl(k, tbs)};
     other = Item{GCERT_EVIDENCE_OCSP, k.good_ocsp};
   } else {
-    signed_item = Item{GCERT_EVIDENCE_OCSP, signed_ocsp(k, tbs)};
+    signed_item = Item{GCERT_EVIDENCE_OCSP, signed_ocsp(k, tbs, delegated)};
     other = Item{GCERT_EVIDENCE_CRL, k.good_crl};
   }
   Item junk{static_cast<unsigned>(mode == 0 ? GCERT_EVIDENCE_CRL : GCERT_EVIDENCE_OCSP),
       Bytes{0x30, 0x00}};
   Item revoking{GCERT_EVIDENCE_CRL, k.revoking_crl};
+  Item root_list{GCERT_EVIDENCE_CRL, k.root_crl};
+  root_list.position = 1;
 
   /* Order: all six orders of three answers; and in OCSP mode the same with
    * the signed answer as the staple instead, beside the other two in both
@@ -457,9 +512,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
       if (o == 0) {
         first = s;
       } else {
-        trap_unless(s == first);
+        trap_unless(agree(s, first));
       }
     }
+  }
+  /* The three-certificate path: fuzz-ca checked by root's list. */
+  {
+    Seen a = run({signed_item, root_list, junk}, false, nullptr, nullptr, true);
+    Seen b = run({junk, root_list, signed_item}, false, nullptr, nullptr, true);
+    trap_unless(agree(a, b));
   }
 
   /* A revoked answer never accepts. */
@@ -467,6 +528,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     Seen before = run({signed_item}, soft, nullptr, nullptr);
     Seen after = run({signed_item, revoking}, soft, nullptr, nullptr);
     Seen after_rev = run({revoking, signed_item}, soft, nullptr, nullptr);
+    if (before.oom || after.oom || after_rev.oom) {
+      continue;
+    }
     trap_unless(after == after_rev);
     trap_unless(after.verdict != GCERT_PATH_CHECKED);
     if (refused(before.verdict)) {
@@ -490,13 +554,38 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     trap_unless(r == GCERT_OK || stored == 0);
     Seen via_store = run({}, false, store, nullptr);
     Seen via_fetch = run({signed_item}, false, nullptr, nullptr);
-    if (stored == 1) {
+    if (via_store.oom || via_fetch.oom) {
+      /* nothing to compare */
+    } else if (stored == 1) {
       /* The store keeps what a check could use; it answers revoked exactly
        * when the fetched copy does. */
       trap_unless((via_store.outcomes[0].status == GCERT_OUTCOME_REVOKED) ==
           (via_fetch.outcomes[0].status == GCERT_OUTCOME_REVOKED));
     } else {
       trap_unless(via_store.outcomes[0].status == GCERT_OUTCOME_UNCHECKED);
+    }
+    gcert_revstore_free(store);
+  }
+
+  /* Fetched answers through a store: what the check keeps never decides a
+   * later, store-only check differently. In OCSP mode the answer was fetched
+   * with a nonce it does not echo, so it is refused and must not be kept. */
+  {
+    GCERT_RevocationStore * store = nullptr;
+    trap_unless(gcert_revstore_new(nullptr, nullptr, &store) == GCERT_OK);
+    Item fetched = signed_item;
+    if (mode == 1) {
+      fetched.nonce = Bytes(16, 0x5a);
+    }
+    Seen first = run({fetched, junk, root_list}, false, store, nullptr, true);
+    Seen later = run({}, false, store, nullptr, true);
+    if (!first.oom && !later.oom) {
+      for (size_t i = 0; i < 2; i++) {
+        int st = later.outcomes[i].status;
+        if (st == GCERT_OUTCOME_GOOD || st == GCERT_OUTCOME_REVOKED) {
+          trap_unless(st == first.outcomes[i].status);
+        }
+      }
     }
     gcert_revstore_free(store);
   }

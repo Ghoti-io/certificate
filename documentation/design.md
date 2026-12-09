@@ -116,14 +116,22 @@ why. For `GCERT_REVOCATION_RESPONDER_UNCHECKED` and
 question. A staple in one of those two states is not unsatisfactory yet: a
 fetch can still make it usable.
 
+**What is compared with what.** A staple and a stored answer are judged by
+their times only: neither answers a request of this check's. The policy's
+`require_nonce` applies to a fetched OCSP answer only, the one kind that
+answers a request this caller sent.
+
 **Two defaults, stated side by side.** A zeroed `GCERT_RevocationPolicy`
 is hard fail: no usable evidence refuses. That is the default for this
 library's direct callers, and it stays. `tls` carries its own mode, an enum
 whose zero value is soft fail, and maps it onto this policy. A caller of
 one should not assume the other's default.
 
-**Fetch targets.** Each certificate left unchecked or with a bad staple
-gets a depth-0 target. The target holds an OCSP request about it (SHA-1
+**Fetch targets.** Each certificate left without a usable answer, whether
+unchecked or with nothing but a bad staple, gets a depth-0 target. One that
+another source decided good or revoked gets none, even beside a bad staple:
+nothing fetched could change its outcome, and the bad staple is reported
+whatever is fetched. The target holds an OCSP request about it (SHA-1
 CertID, as RFC 5019 profiles), then its authorityInfoAccess OCSP URLs, then
 its cRLDistributionPoints URLs, then its freshestCRL URLs: NIST's order,
 OCSP first. A request carries a nonce only when the caller asks for one,
@@ -144,16 +152,28 @@ Appendix A profile. There are at most the non-anchor path length plus one
 depth-1 target per certificate.
 
 **The budget.** `max_revocation_checks` (64 by default) bounds the
-signature verifications one check spends: OCSP responses, CRLs and
-delegated responders' certificates. A verification remembered by the store
-does not count again. When one more would pass the budget, the certificate
-being checked and every one after it are left unchecked with
-`GCERT_REVOCATION_LIMIT`, unless a revocation was already found for it. A
-revocation found within the budget stands, because its signature verified.
-A good answer found within the budget does not, because evidence not yet
-read might revoke. A 32-certificate path with a staple and a delegated
-responder for each is about 96 verifications, so the bound applies to a
-hostile path, not to an ordinary one.
+signature verifications one check spends: OCSP responses, CRLs, delegated
+responders' certificates, and the certificates of a CRL issuer's own path
+to the anchor. A verification remembered by the store does not count
+again, and a certificate's signature by one key is verified once per check
+however many answers come back to it. When one more would pass the budget,
+the certificate being checked and every one after it are left unchecked
+with `GCERT_REVOCATION_LIMIT`, unless a revocation was already found for
+it. A revocation found within the budget stands, because its signature
+verified, with one exception: a certificateHold found by an evaluation the
+budget cut short counts as cut short, since the delta, or the responder's
+own status, it left unread may lift the hold. A good answer found within
+the budget does not stand, because evidence not yet read might revoke.
+
+What an ordinary path costs: a leaf, one or two intermediates and an
+anchor, a staple signed by the leaf's issuer, and the store's lists for the
+intermediates, is one verification per non-anchor certificate, two or three
+when the staple comes from a delegated responder (the response, the
+responder's certificate, its CA's list), and nothing for what the store has
+verified before. The default of 64 is about ten times a four-certificate
+path with delegated responders throughout, so it binds only on a path
+built to be expensive: many candidate lists or responders, or a pool of
+decoys for a CRL issuer's path.
 
 **The store** (`GCERT_RevocationStore`) holds copies of the CRLs and
 responses it is given. Each is parsed and bounds-checked on the way in, so
@@ -162,25 +182,32 @@ Insertion does not authenticate. An entry is checked against an issuer the
 first time a check uses it, and the result is remembered for that entry and
 that issuer key (the SHA-256 of its SubjectPublicKeyInfo), at most eight
 keys an entry, so a list used by many checks is verified once. It is not
-stored, with no error:
+stored, with no error, when it is already expired, or when the same bytes
+are held (a loaded add of a fetched entry makes it loaded).
 
-- evidence already expired;
-- the same bytes a second time (a loaded add of a fetched entry makes it
-  loaded);
-- a CRL whose cRLNumber is not greater than the one held for the same
-  issuer and scope.
-
-The scope is the issuer, the issuingDistributionPoint's bytes, the
-authorityKeyIdentifier, and for a delta its BaseCRLNumber. A greater one
-replaces the one held. Lists without a cRLNumber never supersede one
+**Superseding waits for verification.** Because insertion does not
+authenticate, nothing is superseded on insertion: a list of any cRLNumber
+is kept beside the others of its issuer and scope, within the bounds. The
+scope is the issuer, the issuingDistributionPoint's bytes, the
+authorityKeyIdentifier, and for a delta its BaseCRLNumber. When a check has
+verified two lists of one issuer and scope against the same issuer key, the
+one with the lesser cRLNumber leaves the store, unless it is loaded and the
+other fetched: a fetched list never displaces a loaded one, and a list's
+origin is never handed to another. A forged list with a greater cRLNumber,
+added directly, therefore never verifies and never displaces the genuine
+one, which goes on deciding. Lists without a cRLNumber never supersede one
 another, and responses never do: two responses for one certificate are both
 kept and both read.
 
-Because insertion does not authenticate, a forged list with a greater
-cRLNumber, added directly, would replace a genuine one and then fail its
-signature when used. That is why the path check adds a fetched answer only
-after its signature has verified against the path, and why a caller should
-add what it fetched through the path check rather than directly.
+**What the path check stores.** A fetched answer goes into the store only
+when its own check made it usable for the path: good or revoked, signed by
+a signer that was accepted (with its own path built, for a CRL issuer), in
+scope, fresh, and, for OCSP, with a nonce that matched. One refused for
+any of those is never stored, so a response refused for its nonce cannot be
+accepted from the store on the next call, where no nonce is compared.
+Answers are stored in an order sorted by their bytes, so the store's
+contents, and what eviction leaves, do not depend on the order the caller
+passed them in.
 
 Responses are found by (issuer name hash, issuer key hash, serial) for each
 SingleResponse, under the CertID hash the entry names. CRLs are found by
@@ -189,6 +216,16 @@ issuer, compared as RFC 5280 7.1 compares names, against:
 - the certificate's issuer;
 - the cRLIssuer names of its distribution points;
 - the issuers of the pool certificates named there.
+
+Names have no canonical form to hash, so CRLs are grouped by issuer: each
+group is one name as section 7.1 compares names, and every encoding of it
+seen so far is a key of a hash table. A lookup by a name encoded as a held
+list's issuer (the usual case, since a CA copies its subject into what it
+signs) is a hash probe. A name encoded otherwise is compared with one name
+of each group, which is linear in the number of distinct CRL issuers held,
+never in the number of lists. Adding a list of an issuer name not yet seen
+costs the same comparisons once, at insertion. The lookup runs under the
+store's mutex.
 
 An entry expires at its nextUpdate plus `GCERT_REVOCATION_SKEW_DEFAULT`,
 or, with no nextUpdate, at its thisUpdate plus
@@ -213,7 +250,7 @@ is made (its bytes, parsed views, index and keys) is written before the
 entry is published under the mutex. A reader holding a reference then reads
 it without the lock. A lookup takes a reference to each entry it returns,
 and the path check holds those references until it returns. An entry that
-another thread replaces, expires or evicts in the meantime leaves the store
+another thread supersedes, expires or evicts in the meantime leaves the store
 at once. It is freed when the last reference is dropped. `make test-tsan`
 runs threads adding, expiring, evicting and checking against one store
 under ThreadSanitizer.
@@ -679,16 +716,24 @@ taken away, and treats a leaf and an intermediate as section 4.2.1.10 says;
 a loaded key signs with every scheme that fits it, under both the TLS 1.3 and the TLS 1.2 reading, and is
 refused every scheme that does not; each signature verifies, under the
 reading it was made for, against a certificate issued for the key's public
-half (`gcert_key_public`), and does not verify over another message).
+half (`gcert_key_public`), and does not verify over another message). The
+seeds of the first seven moved with them.
+
 `fuzz_revocation_signed` takes the TBS bytes of a CRL or an OCSP response
 (a mode byte chooses, or `GCERT_FUZZ_MODE=crl` or `=ocsp` fixes it), wraps
 them, and signs them with a fixed Ed25519 issuer, so every mutation passes
-the signature and reaches the checks after it. For each input, the path
-check's verdict and outcomes are the same in every order of the evidence.
-Adding a revoked answer never turns a refused path into an accepted one,
-under hard or soft fail. Every value in the result is a documented one. A
-check through the store agrees with one through a fetch on whether the leaf
-is revoked. The seeds of the first seven moved with them. `make fuzz-run-<name>` hands that
+the signature and reaches the checks after it. In OCSP mode a second bit
+has the response signed by a delegated responder it carries, so the
+responder's checks and its own revocation are reached too. For each input,
+the path check's verdict and outcomes are the same in every order of the
+evidence, on a two-certificate path and on a three-certificate one. Adding
+a revoked answer never turns a refused path into an accepted one, under
+hard or soft fail. Every value in the result is a documented one. A check
+through the store agrees with one through a fetch on whether the leaf is
+revoked. And what a check stores from its fetched answers (fetched with a
+nonce the response does not echo, in OCSP mode) never decides a later,
+store-only check differently. A check that runs out of memory ends that
+input's comparisons rather than failing them. `make fuzz-run-<name>` hands that
 directory to libFuzzer as its corpus, so a campaign writes its own units there
 too.
 

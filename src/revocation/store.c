@@ -28,9 +28,22 @@
  * verifications. What does not change once an entry is made (its bytes, its
  * parsed views, its index, its keys) is written before the entry is
  * published under the mutex, and only read after, so a reader holding a
- * reference reads it without the lock. An entry leaves the store (replaced,
+ * reference reads it without the lock. An entry leaves the store (superseded,
  * expired, evicted) under the mutex, and is freed when it has left and its
  * last reference is dropped, whichever comes second.
+ *
+ * CRLs are grouped by issuer. Each group is one name as RFC 5280 7.1 compares
+ * names, and every encoding of it seen so far is a key of a hash table, so a
+ * lookup by a name encoded as a held list's issuer is a hash probe. A name
+ * encoded some other way is compared with one name per group: that is linear
+ * in the number of distinct CRL issuers held, never in the number of lists.
+ * Joining a group costs the same comparison once, at insertion.
+ *
+ * Nothing is superseded on insertion, because insertion does not
+ * authenticate: a list superseded by bytes nobody had verified would let a
+ * forgery push a genuine list out. A list is superseded when a newer list of
+ * its issuer and scope has verified against a key it verified against
+ * (gcert_revstore_memo_put), and a fetched list never displaces a loaded one.
  */
 
 #include <ghoti.io/certificate/macros.h>
@@ -64,6 +77,26 @@ typedef struct Memo {
   unsigned char key[32];
   int ok;
 } Memo;
+
+struct Issuer;
+
+/* One encoding of a CRL issuer's name, the key a group is found by. */
+typedef struct Alias {
+  unsigned char * name;           /* own copy */
+  size_t len;
+  uint64_t h;
+  struct Issuer * issuer;
+  struct Alias * hnext;           /* bucket chain */
+  struct Alias * inext;           /* the group's other encodings */
+} Alias;
+
+/* The CRLs of one issuer name. */
+typedef struct Issuer {
+  Alias * aliases;                /* never empty while the group lives */
+  struct GCERT_RevEntry * crls;   /* chained through gnext */
+  struct Issuer * prev;
+  struct Issuer * next;
+} Issuer;
 
 /* One SingleResponse's CertID, the key an OCSP response is found by. */
 typedef struct OcspKey {
@@ -100,8 +133,9 @@ struct GCERT_RevEntry {
   int in_store;
   struct GCERT_RevEntry * prev;   /* recency order, least recent first */
   struct GCERT_RevEntry * next;
-  struct GCERT_RevEntry * cprev;  /* the CRLs */
-  struct GCERT_RevEntry * cnext;
+  Issuer * issuer;                /* a CRL's group */
+  struct GCERT_RevEntry * gprev;  /* the group's CRLs */
+  struct GCERT_RevEntry * gnext;
   struct GCERT_RevEntry * dnext;  /* bucket chain, by digest */
   Memo memo[MEMO_MAX];
   size_t memo_count;
@@ -115,7 +149,10 @@ struct GCERT_RevocationStore {
   /* Under the mutex. */
   GCERT_RevEntry * head;          /* least recently used */
   GCERT_RevEntry * tail;
-  GCERT_RevEntry * crls;
+  Issuer * issuers;
+  Alias ** by_name;
+  size_t name_cap;
+  size_t name_count;
   size_t count;
   size_t loaded;
   size_t bytes;
@@ -215,6 +252,95 @@ static int grow_serial(GCERT_RevocationStore * s) {
   return 1;
 }
 
+static int grow_name(GCERT_RevocationStore * s) {
+  size_t cap = s->name_cap * 2;
+  Alias ** t;
+  Alias * a;
+  size_t i;
+  if (cap < s->name_cap) {
+    return 1;
+  }
+  t = (Alias **)s->alloc->calloc_fn(s->alloc->ctx, cap, sizeof *t);
+  if (t == NULL) {
+    return 0;
+  }
+  for (i = 0; i < s->name_cap; i++) {
+    while ((a = s->by_name[i]) != NULL) {
+      s->by_name[i] = a->hnext;
+      a->hnext = t[a->h & (cap - 1)];
+      t[a->h & (cap - 1)] = a;
+    }
+  }
+  s->alloc->free_fn(s->alloc->ctx, s->by_name);
+  s->by_name = t;
+  s->name_cap = cap;
+  return 1;
+}
+
+static void alias_free(GCERT_RevocationStore * s, Alias * a) {
+  if (a == NULL) {
+    return;
+  }
+  if (a->name != NULL) {
+    s->alloc->free_fn(s->alloc->ctx, a->name);
+  }
+  s->alloc->free_fn(s->alloc->ctx, a);
+}
+
+/* The group a name encoded as these bytes was filed under. Under the mutex. */
+static Alias * alias_find(GCERT_RevocationStore * s, const unsigned char * name, size_t len) {
+  uint64_t h = fnv(name, len);
+  Alias * a;
+  for (a = s->by_name[h & (s->name_cap - 1)]; a != NULL; a = a->hnext) {
+    if (a->h == h && gcert_der_eq(a->name, a->len, name, len)) {
+      return a;
+    }
+  }
+  return NULL;
+}
+
+/* The group for @p name: by its bytes, then by comparing it with one name of
+ * each group. NULL when none. Under the mutex. */
+static Issuer * issuer_find(GCERT_RevocationStore * s, const unsigned char * name, size_t len) {
+  Alias * a = alias_find(s, name, len);
+  Issuer * g;
+  if (a != NULL) {
+    return a->issuer;
+  }
+  for (g = s->issuers; g != NULL; g = g->next) {
+    if (gcert_dn_same(g->aliases->name, g->aliases->len, name, len)) {
+      return g;
+    }
+  }
+  return NULL;
+}
+
+/* A group with no CRLs left goes, with its names. Under the mutex. */
+static void issuer_drop(GCERT_RevocationStore * s, Issuer * g) {
+  Alias * a;
+  while ((a = g->aliases) != NULL) {
+    Alias ** pp;
+    g->aliases = a->inext;
+    for (pp = &s->by_name[a->h & (s->name_cap - 1)]; *pp != NULL; pp = &(*pp)->hnext) {
+      if (*pp == a) {
+        *pp = a->hnext;
+        break;
+      }
+    }
+    s->name_count--;
+    alias_free(s, a);
+  }
+  if (g->prev != NULL) {
+    g->prev->next = g->next;
+  } else {
+    s->issuers = g->next;
+  }
+  if (g->next != NULL) {
+    g->next->prev = g->prev;
+  }
+  s->alloc->free_fn(s->alloc->ctx, g);
+}
+
 /* --- Entries --------------------------------------------------------------- */
 
 static void entry_free(GCERT_RevocationStore * s, GCERT_RevEntry * e) {
@@ -247,16 +373,21 @@ static int leave(GCERT_RevocationStore * s, GCERT_RevEntry * e) {
     s->tail = e->prev;
   }
   e->prev = e->next = NULL;
-  if (e->kind == GCERT_EVIDENCE_CRL) {
-    if (e->cprev != NULL) {
-      e->cprev->cnext = e->cnext;
+  if (e->kind == GCERT_EVIDENCE_CRL && e->issuer != NULL) {
+    Issuer * g = e->issuer;
+    if (e->gprev != NULL) {
+      e->gprev->gnext = e->gnext;
     } else {
-      s->crls = e->cnext;
+      g->crls = e->gnext;
     }
-    if (e->cnext != NULL) {
-      e->cnext->cprev = e->cprev;
+    if (e->gnext != NULL) {
+      e->gnext->gprev = e->gprev;
     }
-    e->cprev = e->cnext = NULL;
+    e->gprev = e->gnext = NULL;
+    e->issuer = NULL;
+    if (g->crls == NULL) {
+      issuer_drop(s, g);
+    }
   }
   for (pp = &s->by_digest[e->h & (s->digest_cap - 1)]; *pp != NULL; pp = &(*pp)->dnext) {
     if (*pp == e) {
@@ -302,8 +433,52 @@ static void touch(GCERT_RevocationStore * s, GCERT_RevEntry * e) {
   s->tail = e;
 }
 
-static void join(GCERT_RevocationStore * s, GCERT_RevEntry * e) {
+/* Add @p e to the store. A CRL joins its issuer's group, made from
+ * @p *spare_issuer, or given the name from @p *spare_alias as a new
+ * encoding, when it needs them; one taken is set to NULL. */
+static void join(GCERT_RevocationStore * s, GCERT_RevEntry * e, Alias ** spare_alias,
+    Issuer ** spare_issuer) {
   size_t i;
+  if (e->kind == GCERT_EVIDENCE_CRL) {
+    Alias * a = alias_find(s, e->crl.issuer, e->crl.issuer_len);
+    Issuer * g = a != NULL ? a->issuer : NULL;
+    if (g == NULL) {
+      for (g = s->issuers; g != NULL; g = g->next) {
+        if (gcert_dn_same(g->aliases->name, g->aliases->len, e->crl.issuer,
+                e->crl.issuer_len)) {
+          break;
+        }
+      }
+      if (g == NULL) {
+        g = *spare_issuer;
+        *spare_issuer = NULL;
+        g->prev = NULL;
+        g->next = s->issuers;
+        if (s->issuers != NULL) {
+          s->issuers->prev = g;
+        }
+        s->issuers = g;
+      }
+      a = *spare_alias;
+      *spare_alias = NULL;
+      a->issuer = g;
+      a->inext = g->aliases;
+      g->aliases = a;
+      if (s->name_count >= s->name_cap) {
+        (void)grow_name(s);
+      }
+      a->hnext = s->by_name[a->h & (s->name_cap - 1)];
+      s->by_name[a->h & (s->name_cap - 1)] = a;
+      s->name_count++;
+    }
+    e->issuer = g;
+    e->gprev = NULL;
+    e->gnext = g->crls;
+    if (g->crls != NULL) {
+      g->crls->gprev = e;
+    }
+    g->crls = e;
+  }
   e->prev = s->tail;
   e->next = NULL;
   if (s->tail != NULL) {
@@ -312,14 +487,6 @@ static void join(GCERT_RevocationStore * s, GCERT_RevEntry * e) {
     s->head = e;
   }
   s->tail = e;
-  if (e->kind == GCERT_EVIDENCE_CRL) {
-    e->cprev = NULL;
-    e->cnext = s->crls;
-    if (s->crls != NULL) {
-      s->crls->cprev = e;
-    }
-    s->crls = e;
-  }
   if (s->count >= s->digest_cap) {
     (void)grow_digest(s);
   }
@@ -342,8 +509,6 @@ static void join(GCERT_RevocationStore * s, GCERT_RevEntry * e) {
   e->in_store = 1;
 }
 
-/* A list's scope, for superseding: the issuer, the issuingDistributionPoint,
- * the authorityKeyIdentifier, and whether (and on what base) it is a delta. */
 static int bytes_same(const unsigned char * a, size_t a_len, const unsigned char * b,
     size_t b_len) {
   if (a == NULL || b == NULL) {
@@ -352,6 +517,8 @@ static int bytes_same(const unsigned char * a, size_t a_len, const unsigned char
   return gcert_der_eq(a, a_len, b, b_len);
 }
 
+/* A list's scope, for superseding: the issuer, the issuingDistributionPoint,
+ * the authorityKeyIdentifier, and whether (and on what base) it is a delta. */
 static int same_scope(const GCERT_Crl * a, const GCERT_Crl * b) {
   if (a->delta != b->delta) {
     return 0;
@@ -458,10 +625,32 @@ static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64
 
 /* --- Public ---------------------------------------------------------------- */
 
+void gcert_revocation_limits(const GCERT_Limits * in, GCERT_Limits * out) {
+  GCERT_Limits def;
+  gcert_limits_default(&def);
+  *out = def;
+  if (in == NULL) {
+    return;
+  }
+#define TAKE(f) out->f = in->f != 0 ? in->f : def.f
+  TAKE(max_pbe_iterations);
+  TAKE(max_trust_anchors);
+  TAKE(max_trust_file_bytes);
+  TAKE(max_chain_pool);
+  TAKE(max_chain_attempts);
+  TAKE(max_policy_nodes);
+  TAKE(max_ocsp_singles);
+  TAKE(max_ocsp_certs);
+  TAKE(max_crl_bytes);
+  TAKE(max_crl_entries);
+  TAKE(max_store_bytes);
+  TAKE(max_store_entries);
+#undef TAKE
+}
+
 GCERT_Result gcert_revstore_new(const GCERT_Limits * limits, const GCERT_Allocator * alloc,
     GCERT_RevocationStore ** out) {
   GCERT_RevocationStore * s;
-  GCERT_Limits def;
   if (out == NULL) {
     return GCERT_ERR_INVALID;
   }
@@ -474,47 +663,28 @@ GCERT_Result gcert_revstore_new(const GCERT_Limits * limits, const GCERT_Allocat
     return GCERT_ERR_OOM;
   }
   s->alloc = alloc;
-  gcert_limits_default(&def);
-  s->lim = def;
-  if (limits != NULL) {
-    s->lim = *limits;
-    /* 0 is the default, field by field. */
-    if (s->lim.max_store_bytes == 0) {
-      s->lim.max_store_bytes = def.max_store_bytes;
-    }
-    if (s->lim.max_store_entries == 0) {
-      s->lim.max_store_entries = def.max_store_entries;
-    }
-    if (s->lim.max_crl_bytes == 0) {
-      s->lim.max_crl_bytes = def.max_crl_bytes;
-    }
-    if (s->lim.max_crl_entries == 0) {
-      s->lim.max_crl_entries = def.max_crl_entries;
-    }
-    if (s->lim.max_ocsp_singles == 0) {
-      s->lim.max_ocsp_singles = def.max_ocsp_singles;
-    }
-  }
+  gcert_revocation_limits(limits, &s->lim);
   s->digest_cap = TABLE_MIN;
   s->serial_cap = TABLE_MIN;
+  s->name_cap = TABLE_MIN;
   s->by_digest = (GCERT_RevEntry **)alloc->calloc_fn(alloc->ctx, s->digest_cap,
       sizeof *s->by_digest);
   s->by_serial = (OcspKey **)alloc->calloc_fn(alloc->ctx, s->serial_cap, sizeof *s->by_serial);
-  if (s->by_digest == NULL || s->by_serial == NULL) {
+  s->by_name = (Alias **)alloc->calloc_fn(alloc->ctx, s->name_cap, sizeof *s->by_name);
+  if (s->by_digest == NULL || s->by_serial == NULL || s->by_name == NULL ||
+      GCU_MUTEX_CREATE(s->lock) != 0) {
+    int oom = s->by_digest == NULL || s->by_serial == NULL || s->by_name == NULL;
     if (s->by_digest != NULL) {
       alloc->free_fn(alloc->ctx, s->by_digest);
     }
     if (s->by_serial != NULL) {
       alloc->free_fn(alloc->ctx, s->by_serial);
     }
+    if (s->by_name != NULL) {
+      alloc->free_fn(alloc->ctx, s->by_name);
+    }
     alloc->free_fn(alloc->ctx, s);
-    return GCERT_ERR_OOM;
-  }
-  if (GCU_MUTEX_CREATE(s->lock) != 0) {
-    alloc->free_fn(alloc->ctx, s->by_digest);
-    alloc->free_fn(alloc->ctx, s->by_serial);
-    alloc->free_fn(alloc->ctx, s);
-    return GCERT_ERR_INTERNAL;
+    return oom ? GCERT_ERR_OOM : GCERT_ERR_INTERNAL;
   }
   *out = s;
   return GCERT_OK;
@@ -532,14 +702,16 @@ void gcert_revstore_free(GCERT_RevocationStore * s) {
   GCU_MUTEX_DESTROY(s->lock);
   s->alloc->free_fn(s->alloc->ctx, s->by_digest);
   s->alloc->free_fn(s->alloc->ctx, s->by_serial);
+  s->alloc->free_fn(s->alloc->ctx, s->by_name);
   s->alloc->free_fn(s->alloc->ctx, s);
 }
 
 GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const void * der,
     size_t len, unsigned origin, int64_t now, int * stored, GCERT_RevEntry ** held) {
   GCERT_RevEntry * e;
-  GCERT_RevEntry * victim = NULL;
   GCERT_RevEntry * dead = NULL;  /* chained through dnext, freed after the unlock */
+  Alias * spare_alias = NULL;    /* a CRL's issuer, should it be a new name */
+  Issuer * spare_issuer = NULL;
   GCERT_Result r;
   int keep = 0;
 
@@ -576,6 +748,21 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
     entry_free(s, e);
     return r;
   }
+  if (kind == GCERT_EVIDENCE_CRL) {
+    spare_alias = (Alias *)s->alloc->calloc_fn(s->alloc->ctx, 1, sizeof *spare_alias);
+    spare_issuer = (Issuer *)s->alloc->calloc_fn(s->alloc->ctx, 1, sizeof *spare_issuer);
+    if (spare_alias != NULL) {
+      spare_alias->name = (unsigned char *)s->alloc->malloc_fn(s->alloc->ctx,
+          e->crl.issuer_len == 0 ? 1 : e->crl.issuer_len);
+    }
+    if (spare_alias == NULL || spare_issuer == NULL || spare_alias->name == NULL) {
+      r = GCERT_ERR_OOM;
+      goto out;
+    }
+    memcpy(spare_alias->name, e->crl.issuer, e->crl.issuer_len);
+    spare_alias->len = e->crl.issuer_len;
+    spare_alias->h = fnv(spare_alias->name, spare_alias->len);
+  }
 
   GCU_MUTEX_LOCK(s->lock);
   {
@@ -593,47 +780,27 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
           *held = d;
         }
         GCU_MUTEX_UNLOCK(s->lock);
-        entry_free(s, e);
-        return GCERT_OK;
+        r = GCERT_OK;
+        goto out;
       }
-    }
-  }
-  if (kind == GCERT_EVIDENCE_CRL && e->crl.crl_number_set) {
-    /* Supersede within one issuer and scope, by cRLNumber. */
-    GCERT_RevEntry * c;
-    for (c = s->crls; c != NULL; c = c->cnext) {
-      if (!c->crl.crl_number_set || !same_scope(&c->crl, &e->crl)) {
-        continue;
-      }
-      if (gcert_crl_number_cmp(c->crl.crl_number, c->crl.crl_number_len, e->crl.crl_number,
-              e->crl.crl_number_len) >= 0) {
-        GCU_MUTEX_UNLOCK(s->lock);
-        entry_free(s, e);
-        return GCERT_OK;
-      }
-      victim = c;
-      break;
-    }
-    if (victim != NULL && victim->origin == GCERT_STORE_LOADED) {
-      e->origin = GCERT_STORE_LOADED;
     }
   }
   {
     /* Room: evict fetched entries, least recently used first, but only when
      * evicting all of them would be enough. */
-    size_t count_after = s->count + 1 - (victim != NULL ? 1 : 0);
-    size_t bytes_after = s->bytes + e->bytes - (victim != NULL ? victim->bytes : 0);
+    size_t count_after = s->count + 1;
+    size_t bytes_after = s->bytes + e->bytes;
     size_t free_count = 0;
     size_t free_bytes = 0;
     GCERT_RevEntry * c;
     if (e->bytes > s->lim.max_store_bytes) {
       GCU_MUTEX_UNLOCK(s->lock);
-      entry_free(s, e);
-      return GCERT_ERR_LIMIT;
+      r = GCERT_ERR_LIMIT;
+      goto out;
     }
     if (count_after > s->lim.max_store_entries || bytes_after > s->lim.max_store_bytes) {
       for (c = s->head; c != NULL; c = c->next) {
-        if (c->origin == GCERT_STORE_FETCHED && c != victim) {
+        if (c->origin == GCERT_STORE_FETCHED) {
           free_count++;
           free_bytes += c->bytes;
         }
@@ -641,13 +808,13 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
       if (count_after - free_count > s->lim.max_store_entries ||
           bytes_after - free_bytes > s->lim.max_store_bytes) {
         GCU_MUTEX_UNLOCK(s->lock);
-        entry_free(s, e);
-        return GCERT_ERR_LIMIT;
+        r = GCERT_ERR_LIMIT;
+        goto out;
       }
       c = s->head;
       while (count_after > s->lim.max_store_entries || bytes_after > s->lim.max_store_bytes) {
         GCERT_RevEntry * next = c->next;
-        if (c->origin == GCERT_STORE_FETCHED && c != victim) {
+        if (c->origin == GCERT_STORE_FETCHED) {
           count_after--;
           bytes_after -= c->bytes;
           s->evicted++;
@@ -660,11 +827,7 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
       }
     }
   }
-  if (victim != NULL && leave(s, victim)) {
-    victim->dnext = dead;
-    dead = victim;
-  }
-  join(s, e);
+  join(s, e, &spare_alias, &spare_issuer);
   if (held != NULL) {
     e->refs++;
     *held = e;
@@ -673,12 +836,20 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
   if (stored != NULL) {
     *stored = 1;
   }
+  e = NULL;
+  r = GCERT_OK;
+out:
+  entry_free(s, e);
+  alias_free(s, spare_alias);
+  if (spare_issuer != NULL) {
+    s->alloc->free_fn(s->alloc->ctx, spare_issuer);
+  }
   while (dead != NULL) {
     GCERT_RevEntry * next = dead->dnext;
     entry_free(s, dead);
     dead = next;
   }
-  return GCERT_OK;
+  return r;
 }
 
 GCERT_Result gcert_revstore_add_crl(GCERT_RevocationStore * store, const void * der,
@@ -837,32 +1008,27 @@ GCERT_Result gcert_revstore_find_crls(GCERT_RevocationStore * s,
   GCERT_RevEntry ** arr = NULL;
   size_t got = 0;
   size_t cap = 0;
-  GCERT_RevEntry * e;
+  size_t i;
   *out = NULL;
   *count = 0;
   GCU_MUTEX_LOCK(s->lock);
-  for (e = s->crls; e != NULL; e = e->cnext) {
-    size_t i;
-    if (expired(e->expires, now)) {
-      continue;
-    }
-    for (i = 0; i < n; i++) {
-      if (gcert_dn_same(e->crl.issuer, e->crl.issuer_len, names[i], name_lens[i])) {
-        break;
+  for (i = 0; i < n; i++) {
+    Issuer * g = issuer_find(s, names[i], name_lens[i]);
+    GCERT_RevEntry * e;
+    for (e = g != NULL ? g->crls : NULL; e != NULL; e = e->gnext) {
+      if (expired(e->expires, now)) {
+        continue;
       }
-    }
-    if (i == n) {
-      continue;
-    }
-    if (!collect(s, &arr, &got, &cap, e)) {
-      GCERT_RevEntry * dead = NULL;
-      drop_locked(arr, got, &dead);
-      GCU_MUTEX_UNLOCK(s->lock);
-      if (arr != NULL) {
-        s->alloc->free_fn(s->alloc->ctx, arr);
+      if (!collect(s, &arr, &got, &cap, e)) {
+        GCERT_RevEntry * dead = NULL;
+        drop_locked(arr, got, &dead);
+        GCU_MUTEX_UNLOCK(s->lock);
+        if (arr != NULL) {
+          s->alloc->free_fn(s->alloc->ctx, arr);
+        }
+        /* nothing in @p dead: every entry collected is still in the store */
+        return GCERT_ERR_OOM;
       }
-      /* nothing in @p dead: every entry collected is still in the store */
-      return GCERT_ERR_OOM;
     }
   }
   GCU_MUTEX_UNLOCK(s->lock);
@@ -980,19 +1146,74 @@ int gcert_revstore_memo_get(GCERT_RevocationStore * s, GCERT_RevEntry * e,
   return found;
 }
 
+/* Has @p e verified against @p key? Under the mutex. */
+static int memo_ok_locked(const GCERT_RevEntry * e, const unsigned char key[32]) {
+  size_t i;
+  for (i = 0; i < e->memo_count; i++) {
+    if (gcert_der_eq(e->memo[i].key, 32, key, 32)) {
+      return e->memo[i].ok;
+    }
+  }
+  return 0;
+}
+
+/* @p e has just verified against @p key: of it and each list of its issuer
+ * and scope that verified against the same key, the one with the lesser
+ * cRLNumber leaves the store, unless that is a loaded list and the other a
+ * fetched one. Under the mutex. */
+static void supersede_locked(GCERT_RevocationStore * s, GCERT_RevEntry * e,
+    const unsigned char key[32], GCERT_RevEntry ** dead) {
+  GCERT_RevEntry * c;
+  if (e->kind != GCERT_EVIDENCE_CRL || !e->in_store || e->issuer == NULL ||
+      !e->crl.crl_number_set) {
+    return;
+  }
+  c = e->issuer->crls;
+  while (c != NULL) {
+    GCERT_RevEntry * next = c->gnext;
+    if (c != e && c->crl.crl_number_set && memo_ok_locked(c, key) &&
+        same_scope(&c->crl, &e->crl)) {
+      int cmp = gcert_crl_number_cmp(c->crl.crl_number, c->crl.crl_number_len,
+          e->crl.crl_number, e->crl.crl_number_len);
+      GCERT_RevEntry * loser = cmp < 0 ? c : e;
+      GCERT_RevEntry * winner = cmp < 0 ? e : c;
+      if (cmp != 0 &&
+          !(loser->origin == GCERT_STORE_LOADED && winner->origin == GCERT_STORE_FETCHED)) {
+        if (leave(s, loser)) {
+          loser->dnext = *dead;
+          *dead = loser;
+        }
+        if (loser == e) {
+          return;
+        }
+      }
+    }
+    c = next;
+  }
+}
+
 void gcert_revstore_memo_put(GCERT_RevocationStore * s, GCERT_RevEntry * e,
     const unsigned char key[32], int ok) {
+  GCERT_RevEntry * dead = NULL;
   size_t i;
   GCU_MUTEX_LOCK(s->lock);
   for (i = 0; i < e->memo_count; i++) {
     if (gcert_der_eq(e->memo[i].key, 32, key, 32)) {
-      e->memo[i].ok = ok;
-      GCU_MUTEX_UNLOCK(s->lock);
-      return;
+      break;
     }
   }
-  i = e->memo_count < MEMO_MAX ? e->memo_count++ : e->memo_next++ % MEMO_MAX;
-  memcpy(e->memo[i].key, key, 32);
+  if (i == e->memo_count) {
+    i = e->memo_count < MEMO_MAX ? e->memo_count++ : e->memo_next++ % MEMO_MAX;
+    memcpy(e->memo[i].key, key, 32);
+  }
   e->memo[i].ok = ok;
+  if (ok) {
+    supersede_locked(s, e, key, &dead);
+  }
   GCU_MUTEX_UNLOCK(s->lock);
+  while (dead != NULL) {
+    GCERT_RevEntry * next = dead->dnext;
+    entry_free(s, dead);
+    dead = next;
+  }
 }

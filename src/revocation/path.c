@@ -51,6 +51,9 @@
 
 #define LOCAL_MEMO 8u
 
+/* CRLReason certificateHold (RFC 5280 5.3.1). */
+#define REASON_CERTIFICATE_HOLD 6
+
 typedef struct LocalMemo {
   unsigned char key[32];
   int ok;
@@ -72,7 +75,8 @@ typedef struct Rec {
   size_t nonce_len;
   LocalMemo memo[LOCAL_MEMO];     /* when entry is NULL */
   size_t memo_count;
-  int verified;                   /* some signature on it verified */
+  int usable;                     /* its own check made it usable: a fetched answer
+                                     may go into the store */
 } Rec;
 
 /* One answer for one certificate. */
@@ -94,6 +98,15 @@ typedef struct ResultImpl {
   size_t target_cap;
 } ResultImpl;
 
+/* A certificate's signature by a key, verified once per check: a delegated
+ * responder's, or a CRL issuer's path, which several pieces of evidence may
+ * each come back to. */
+typedef struct CertMemo {
+  unsigned char cert[32];         /* SHA-256 of the certificate */
+  unsigned char key[32];          /* SHA-256 of the signer's SubjectPublicKeyInfo */
+  int ok;
+} CertMemo;
+
 typedef struct Ctx {
   const GCERT_RevocationCheck * in;
   const GCERT_Allocator * alloc;
@@ -105,6 +118,9 @@ typedef struct Ctx {
   int limit_hit;                  /* a verification was refused: stop after this certificate */
   int item_limited;               /* ... during the item being evaluated */
   GCERT_RevHook hook;
+  CertMemo * cmemo;
+  size_t cmemo_count;
+  size_t cmemo_cap;
   Rec * staples;                  /* one per GCERT_RevocationCheck::staples */
   Rec * fetched;                  /* one per GCERT_RevocationCheck::fetched */
   Rec ** fetched_sorted;          /* the fetched, in canonical order */
@@ -229,13 +245,11 @@ static int rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer, int (*verify)(
   if (have_key) {
     if (rec->entry != NULL) {
       if (gcert_revstore_memo_get(c->in->store, rec->entry, key, &ok)) {
-        rec->verified |= ok;
         return ok;
       }
     } else {
       for (i = 0; i < rec->memo_count; i++) {
         if (gcert_der_eq(rec->memo[i].key, 32, key, 32)) {
-          rec->verified |= rec->memo[i].ok;
           return rec->memo[i].ok;
         }
       }
@@ -245,7 +259,6 @@ static int rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer, int (*verify)(
     return 0;
   }
   ok = verify(rec, signer);
-  rec->verified |= ok;
   if (have_key) {
     if (rec->entry != NULL) {
       gcert_revstore_memo_put(c->in->store, rec->entry, key, ok);
@@ -275,10 +288,49 @@ static int hook_ocsp(void * ctx, const GCERT_Ocsp * ocsp, const GCERT_X509 * sig
 }
 
 static int hook_cert(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer) {
-  if (!spend((Ctx *)ctx)) {
+  Ctx * c = (Ctx *)ctx;
+  CertMemo m;
+  int have = cert->der != NULL && memo_key(signer, m.key) &&
+      gsec_sha256(cert->der, cert->der_len, m.cert) == GSEC_OK;
+  size_t i;
+  if (have) {
+    for (i = 0; i < c->cmemo_count; i++) {
+      if (gcert_der_eq(c->cmemo[i].cert, 32, m.cert, 32) &&
+          gcert_der_eq(c->cmemo[i].key, 32, m.key, 32)) {
+        return c->cmemo[i].ok;
+      }
+    }
+  }
+  if (!spend(c)) {
     return 0;
   }
-  return gcert_x509_signed_by(cert, signer) == GCERT_OK;
+  m.ok = gcert_x509_signed_by(cert, signer) == GCERT_OK;
+  if (have) {
+    /* Every new entry cost one verification, so the budget bounds the
+     * table. Out of memory, the answer is only not remembered. */
+    if (c->cmemo_count == c->cmemo_cap) {
+      size_t cap = c->cmemo_cap == 0 ? 8 : c->cmemo_cap * 2;
+      CertMemo * t = (CertMemo *)zalloc(c, cap, sizeof *t);
+      if (t != NULL) {
+        if (c->cmemo_count != 0) {
+          memcpy(t, c->cmemo, c->cmemo_count * sizeof *t);
+        }
+        zfree(c, c->cmemo);
+        c->cmemo = t;
+        c->cmemo_cap = cap;
+      }
+    }
+    if (c->cmemo_count < c->cmemo_cap) {
+      c->cmemo[c->cmemo_count++] = m;
+    }
+  }
+  return m.ok;
+}
+
+/* A CRL passed every step and decided: worth keeping, if it was fetched. */
+static void hook_used(void * ctx, const GCERT_Crl * crl) {
+  (void)ctx;
+  rec_of(crl, offsetof(Rec, crl))->usable = 1;
 }
 
 /* --- Evidence -------------------------------------------------------------- */
@@ -597,6 +649,12 @@ static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X50
       &it->r);
   it->limited = c->item_limited;
   it->source = source_of(&it->r, channel);
+  /* Usable for this path, so worth keeping if it was fetched: a response
+   * refused for its nonce, its signer or its times is not. */
+  if (r == GCERT_OK && !it->limited && (it->r.status == GCERT_REVOCATION_GOOD ||
+          it->r.status == GCERT_REVOCATION_REVOKED)) {
+    rec->usable = 1;
+  }
   if (r == GCERT_ERR_LIMIT) {
     return GCERT_OK;  /* the response is unusable: it->r says MALFORMED */
   }
@@ -649,9 +707,11 @@ static GCERT_Result decide(Ctx * c, const Items * items, int limited,
     if (it->staple) {
       staple = it;
     }
-    if (it->r.status == GCERT_REVOCATION_REVOKED) {
+    if (it->r.status == GCERT_REVOCATION_REVOKED &&
+        !(it->limited && it->r.reason_code == REASON_CERTIFICATE_HOLD)) {
       /* A revocation found stands, even from an evaluation the budget cut
-       * short: its signature verified. */
+       * short: its signature verified. A hold does not: the delta, or the
+       * responder's own status, that the budget skipped may lift it. */
       if (rev == NULL || rev_cmp(it, rev) < 0) {
         rev = it;
       }
@@ -1074,6 +1134,15 @@ static GCERT_Result validate(const GCERT_RevocationCheck * in, const GCERT_Limit
       (in->scope != GCERT_SCOPE_PATH && in->scope != GCERT_SCOPE_LEAF)) {
     return GCERT_ERR_INVALID;
   }
+  /* Every count before any element is read, and without a sum that can
+   * wrap: the pool and the non-anchor certificates share max_chain_pool,
+   * and one more slot than that is allocated. */
+  if (in->path_len > GCERT_X509_CHAIN_MAX + 2 || in->staple_count > GCERT_REVOCATION_ANSWERS_MAX ||
+      in->fetched_count > GCERT_REVOCATION_ANSWERS_MAX ||
+      in->pool_count > lim->max_chain_pool ||
+      in->path_len - 1 > lim->max_chain_pool - in->pool_count) {
+    return GCERT_ERR_LIMIT;
+  }
   for (i = 0; i < in->path_len; i++) {
     const GCERT_X509 * x = &in->path[i];
     if (x->der == NULL || x->tbs == NULL || x->subject == NULL || x->issuer == NULL ||
@@ -1113,11 +1182,6 @@ static GCERT_Result validate(const GCERT_RevocationCheck * in, const GCERT_Limit
       return GCERT_ERR_INVALID;
     }
   }
-  if (in->path_len > GCERT_X509_CHAIN_MAX + 2 || in->staple_count > GCERT_REVOCATION_ANSWERS_MAX ||
-      in->fetched_count > GCERT_REVOCATION_ANSWERS_MAX ||
-      in->pool_count + in->path_len - 1 > lim->max_chain_pool) {
-    return GCERT_ERR_LIMIT;
-  }
   return GCERT_OK;
 }
 
@@ -1133,6 +1197,7 @@ static void ctx_free(Ctx * c) {
       rec_clear(&c->fetched[i]);
     }
   }
+  zfree(c, c->cmemo);
   zfree(c, c->staples);
   zfree(c, c->fetched);
   zfree(c, c->fetched_sorted);
@@ -1150,15 +1215,18 @@ static void ctx_free(Ctx * c) {
   zfree(c, c->pool_lens);
 }
 
-/* Add what was fetched and authenticated to the store, with what was learned
- * of its signature. A refusal is not an error. */
+/* Add to the store what was fetched and made usable by its own check for
+ * this path (a signer accepted, in scope, fresh, a nonce that matched), with
+ * what was learned of its signature, in the canonical order so that the
+ * store's contents do not depend on the order of the answers. A refusal is
+ * not an error. */
 static void store_fetched(Ctx * c) {
   size_t i;
   for (i = 0; i < c->in->fetched_count; i++) {
-    Rec * f = &c->fetched[i];
+    Rec * f = c->fetched_sorted[i];
     GCERT_RevEntry * e = NULL;
     size_t m;
-    if (!f->parsed || !f->verified) {
+    if (!f->parsed || !f->usable) {
       continue;
     }
     if (gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,
@@ -1195,20 +1263,7 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
   c.in = in;
   c.alloc = in->alloc != NULL ? in->alloc : gcert_allocator_default();
   c.now = now;
-  gcert_limits_default(&c.lim);
-  if (in->limits != NULL) {
-    GCERT_Limits def = c.lim;
-    c.lim = *in->limits;
-    if (c.lim.max_chain_pool == 0) {
-      c.lim.max_chain_pool = def.max_chain_pool;
-    }
-    if (c.lim.max_crl_bytes == 0) {
-      c.lim.max_crl_bytes = def.max_crl_bytes;
-    }
-    if (c.lim.max_crl_entries == 0) {
-      c.lim.max_crl_entries = def.max_crl_entries;
-    }
-  }
+  gcert_revocation_limits(in->limits, &c.lim);
   r = validate(in, &c.lim);
   if (r != GCERT_OK) {
     return r;
@@ -1223,6 +1278,7 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
   c.hook.crl_sig = hook_crl;
   c.hook.ocsp_sig = hook_ocsp;
   c.hook.cert_sig = hook_cert;
+  c.hook.crl_used = hook_used;
   n = in->path_len;
   checked = in->scope == GCERT_SCOPE_LEAF ? (n > 1 ? 1 : 0) : n - 1;
 
