@@ -309,6 +309,15 @@ has none), every complete list is taken through the steps in order:
    status. Through a point that names a cRLIssuer, the issuer said where
    the status is kept, and an indirect CRL issuer may list itself on its
    own list (PKITS 4.14.30).
+   Only the current list counts: a complete list is passed over when
+   another complete candidate of the same issuer, issuingDistributionPoint
+   and authorityKeyIdentifier has a greater cRLNumber and is verified by
+   the same key. RFC 5280 checks against the current CRL, and without this
+   a certificateHold that a newer list lifted would still revoke from the
+   older one whenever both were offered, which with a store is every check
+   until the older one is superseded. A newer list under another key
+   displaces nothing (a forged number must not hide a genuine entry), and
+   both count. Deltas keep step 8's rules.
 5. **Fresh** (a), as for OCSP: thisUpdate within the skew, nextUpdate
    not passed, or the age limit without one. A stale complete list is kept
    (a)(1)(i) when deltas are in use, the certificate or the list carries
@@ -340,7 +349,7 @@ has none), every complete list is taken through the steps in order:
    complete list revokes, certificateHold included. Not revoked, the
    list's reasons are covered (k).
 
-Revoked on any list is revoked: of several revoking entries, the earliest
+Revoked on any list that counts is revoked: of several revoking entries, the earliest
 revocation date, then the lesser reason code, then the earlier invalidity
 date. Good needs every reason covered (all-reasons is bits 1 to 8 of
 ReasonFlags). Otherwise the reason is the highest-ranked of the lists'

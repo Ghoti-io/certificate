@@ -769,6 +769,35 @@ static const GCERT_Crl * find_delta(Ctx * c, size_t i, const GCERT_X509 * signer
   return best;
 }
 
+/* Is candidate @p i not the current list of its issuer and scope: is there a
+ * complete list of the same issuer, issuingDistributionPoint and
+ * authorityKeyIdentifier, with a greater cRLNumber, that @p signer's key
+ * also signed? Then only that one counts (RFC 5280 uses the current CRL):
+ * a hold the newer list lifted must not revoke from the older. A list
+ * signed by another key never displaces it. */
+static int superseded(Ctx * c, size_t i, const GCERT_X509 * signer) {
+  const GCERT_Crl * l = c->crls[i].crl;
+  size_t j;
+  if (!l->crl_number_set) {
+    return 0;
+  }
+  for (j = 0; j < c->count; j++) {
+    const GCERT_Crl * n = c->crls[j].crl;
+    if (j == i || n->delta || !n->crl_number_set ||
+        gcert_crl_number_cmp(n->crl_number, n->crl_number_len, l->crl_number,
+            l->crl_number_len) <= 0 ||
+        !same_bytes(n->idp_value, n->idp_value_len, l->idp_value, l->idp_value_len) ||
+        !same_bytes(n->aki, n->aki_len, l->aki, l->aki_len) ||
+        !gcert_dn_same(n->issuer, n->issuer_len, l->issuer, l->issuer_len)) {
+      continue;
+    }
+    if (signed_by(c, j, signer)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int is_ca(const GCERT_X509 * x) {
   return x->basic_constraints && x->ca;
 }
@@ -868,6 +897,11 @@ static void consider(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer
   }
   if (why != GCERT_REVOCATION_NONE) {
     failed(g, why, NULL, &c->p, NULL, 0);
+    return;
+  }
+  /* Only the current list of this issuer, scope and key counts; an older
+   * one is passed over, neither deciding nor failing. */
+  if (superseded(c, i, signer)) {
     return;
   }
   /* 5. Fresh. A stale complete list stands when a fresh delta updates it

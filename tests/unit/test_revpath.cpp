@@ -1024,6 +1024,52 @@ TEST(RevPath, AForgedNewerListDoesNotDisplaceTheGenuine) {
   EXPECT_EQ(f.entries(), 3u);
 }
 
+TEST(RevPath, OnlyTheCurrentListCounts) {
+  World w;
+  /* ca's list 1 holds the leaf; list 2, same scope and key, lifts it. */
+  crlb::Crl older = list_of("ca", kCaKey);
+  older.extensions = {crlb::number_ext(1)};
+  older.entries = {crlb::entry(5, 6)};
+  crlb::Crl newer = list_of("ca", kCaKey);
+  newer.extensions = {crlb::number_ext(2)};
+  newer.this_update = kNow - 600;
+  Bytes od = crlb::build(older);
+  Bytes nd = crlb::build(newer);
+  for (int flip = 0; flip < 2; flip++) {
+    /* Through the store, in the check where the newer list first arrives. */
+    PathRun r;
+    r.path = {w.leaf, w.ca, w.root};
+    r.load_crl(flip ? nd : od);
+    r.load_crl(flip ? od : nd);
+    r.load_crl(root_list());
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED) << flip;
+    EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD) << flip;
+    /* Fetched, with no store. */
+    PathRun f;
+    f.path = {w.leaf, w.ca, w.root};
+    f.fetched = flip ? std::vector<Answer>{fetched_crl(0, nd), fetched_crl(0, od)}
+                     : std::vector<Answer>{fetched_crl(0, od), fetched_crl(0, nd)};
+    f.fetched.push_back(fetched_crl(1, root_list()));
+    EXPECT_EQ(f.go().verdict, GCERT_PATH_CHECKED) << flip;
+    EXPECT_EQ(f.at(0).status, GCERT_OUTCOME_GOOD) << flip;
+  }
+  /* A newer list signed by another of ca's keys displaces nothing: both
+   * count, and the hold stands. */
+  const pki::Key kOtherKey = pki::key(0x49);
+  Bytes other_ca = pki::raw_cert(pki::name("ca"), pki::name("root"), kOtherKey, kRootKey,
+      {crlb::ku_extension(crlb::kKuCrlSign)}, 9);
+  crlb::Crl by_other = list_of("ca", kOtherKey);
+  by_other.extensions = {crlb::number_ext(9)};
+  PathRun k;
+  k.path = {w.leaf, w.ca, w.root};
+  k.pool = {other_ca};
+  k.load_crl(od);
+  k.load_crl(crlb::build(by_other));
+  k.load_crl(root_list());
+  EXPECT_EQ(k.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(k.at(0).reason_code, 6);
+}
+
 TEST(RevPath, WhatIsStoredDoesNotDependOnTheOrderOfTheAnswers) {
   World w;
   crlb::Crl a = list_of("root", kRootKey);
@@ -1284,16 +1330,37 @@ TEST(RevPath, Arguments) {
   in.pool_count = static_cast<size_t>(UINT32_MAX) - 1;
   expect(GCERT_ERR_LIMIT, "a pool that fills the bound beside the path");
   in.pool_count = 1;
-  in.staples = two;
-  in.staple_count = SIZE_MAX;
-  expect(GCERT_ERR_LIMIT, "a huge staple count");
-  in.staples = nullptr;
-  in.staple_count = 0;
-  in.fetched = &f;
-  in.fetched_count = SIZE_MAX;
-  expect(GCERT_ERR_LIMIT, "a huge fetched count");
-  in.fetched = nullptr;
-  in.fetched_count = 0;
+  in.limits = nullptr;
+  in.pool = nullptr;
+  in.pool_lens = nullptr;
+  in.pool_count = 0;
+  {
+    /* A count past the bound is refused before any element is read. Every
+     * element is malformed (a position past the path, kind 0, a NULL
+     * pointer with a length), so a check that looked at even the first
+     * before the bound answers GCERT_ERR_INVALID, not GCERT_ERR_LIMIT; with
+     * SIZE_MAX it would otherwise go on to run off the array. */
+    std::vector<GCERT_RevocationAnswer> arr(GCERT_REVOCATION_ANSWERS_MAX + 2);
+    std::memset(arr.data(), 0, arr.size() * sizeof arr[0]);
+    for (size_t i = 0; i < arr.size(); i++) {
+      arr[i].position = 99;
+      arr[i].len = 1;
+    }
+    in.staples = arr.data();
+    in.staple_count = arr.size();
+    expect(GCERT_ERR_LIMIT, "too many staples, the extra ones malformed");
+    in.staple_count = SIZE_MAX;
+    expect(GCERT_ERR_LIMIT, "a huge staple count");
+    in.staples = nullptr;
+    in.staple_count = 0;
+    in.fetched = arr.data();
+    in.fetched_count = arr.size();
+    expect(GCERT_ERR_LIMIT, "too many fetched answers, the extra ones malformed");
+    in.fetched_count = SIZE_MAX;
+    expect(GCERT_ERR_LIMIT, "a huge fetched count");
+    in.fetched = nullptr;
+    in.fetched_count = 0;
+  }
   gcert_revocation_result_free(nullptr);
 }
 

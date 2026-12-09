@@ -367,6 +367,15 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    that name certified as @p cert would vouch for its own status. Through
  *    a point that names a cRLIssuer, @p cert's issuer said where its status
  *    is kept, and @p cert may be that CRL issuer.
+ *    **Only the current list counts**: a complete list with a cRLNumber is
+ *    passed over, neither deciding nor failing, when another complete
+ *    candidate has the same issuer, the same issuingDistributionPoint and
+ *    authorityKeyIdentifier (byte for byte, or both absent), a greater
+ *    cRLNumber, and is verified by the signer's key, whatever its
+ *    freshness. So a certificateHold the newer list lifted does not revoke
+ *    from the older, in either order of the candidates. A newer list signed
+ *    by another key displaces nothing, and both count. Deltas are chosen
+ *    by step 8's own rules.
  * 5. **Fresh** at @p now, by the rules of ::gcert_ocsp_check
  *    (::GCERT_REVOCATION_STALE, ::GCERT_REVOCATION_NOT_YET_VALID). A stale
  *    complete list stays usable (a)(1)(i) when deltas are in use, @p cert or

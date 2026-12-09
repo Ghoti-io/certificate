@@ -1015,13 +1015,13 @@ TEST(CrlCheck, TwoDeltas) {
 TEST(CrlCheck, TheEarliestRevocationDecides) {
   World w;
   Check k;
+  /* Without cRLNumbers, so neither is the other's newer list and both
+   * count (a greater number under the same key would leave only it). */
   crlb::Crl one = ca_list();
-  one.extensions = {crlb::number_ext(1)};
   crlb::Entry early = crlb::entry(5, 3);
   early.revoked = kNow - 5 * kDay;
   one.entries = {early};
   crlb::Crl two = ca_list();
-  two.extensions = {crlb::number_ext(2)};
   two.next_update = kNow + 2 * kDay;
   crlb::Entry late = crlb::entry(5, 1);
   late.revoked = kNow - 2 * kDay;
