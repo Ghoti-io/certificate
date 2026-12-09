@@ -26,7 +26,8 @@
  * It does not depend on anything but the primitives in `security`. The time is a
  * Unix second the caller already decided, not a chron instant. A DNS
  * name is compared as stored: internationalized names are the caller's
- * to turn into A-labels. Revocation is not checked. A critical extension
+ * to turn into A-labels. The path check does not check revocation;
+ * revocation.h checks a validated path's. A critical extension
  * this parser does not understand is rejected. Certificate policies are
  * processed as RFC 5280 section 6.1 says, by ::gcert_x509_path_policy.
  * Matching a certificate to a name is names.h. PKCS#12 is not a
