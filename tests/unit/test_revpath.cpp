@@ -968,6 +968,7 @@ TEST(RevPath, TheStapleStatusSaysWhatTheStapleSaysAlone) {
   EXPECT_EQ(u.at(0).staple_status, GCERT_STAPLE_USABLE);
   EXPECT_EQ(u.at(1).staple_status, GCERT_STAPLE_USABLE);
   EXPECT_EQ(u.at(0).bad_staple, 0);
+  EXPECT_EQ(u.at(0).staple_reason, GCERT_REVOCATION_NONE);
   /* Waiting on its responder's status, while a stored answer decides. */
   PathRun pd;
   pd.path = {w.leaf, w.ca, w.root};
@@ -977,6 +978,7 @@ TEST(RevPath, TheStapleStatusSaysWhatTheStapleSaysAlone) {
   EXPECT_EQ(pd.go().verdict, GCERT_PATH_CHECKED);
   EXPECT_EQ(pd.at(0).source, GCERT_SOURCE_STORE);
   EXPECT_EQ(pd.at(0).staple_status, GCERT_STAPLE_PENDING);
+  EXPECT_EQ(pd.at(0).staple_reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
   EXPECT_EQ(pd.at(0).bad_staple, 0);
   /* Unsatisfactory, while a stored answer decides. */
   PathRun b;

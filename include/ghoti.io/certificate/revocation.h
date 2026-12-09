@@ -851,7 +851,7 @@ typedef enum GCERT_StapleStatus {
   GCERT_STAPLE_NONE = 0,  ///< No staple was offered for the certificate.
   GCERT_STAPLE_USABLE,    ///< The staple was read in full and would decide alone: good or revoked, its signer accepted, a delegated responder's own status included, from whatever evidence the check holds (the store's and the fetched CRLs among it).
   GCERT_STAPLE_BAD,       ///< Unsatisfactory: ::GCERT_RevocationOutcome::bad_staple, with ::GCERT_RevocationOutcome::staple_reason.
-  GCERT_STAPLE_PENDING,   ///< Usable once a fetch answers its signer's status: ::GCERT_REVOCATION_RESPONDER_UNCHECKED or ::GCERT_REVOCATION_SIGNER_UNCHECKED.
+  GCERT_STAPLE_PENDING,   ///< Usable once a fetch answers its signer's status: ::GCERT_RevocationOutcome::staple_reason is ::GCERT_REVOCATION_RESPONDER_UNCHECKED or ::GCERT_REVOCATION_SIGNER_UNCHECKED.
   GCERT_STAPLE_UNJUDGED   ///< Not judged: GCERT_RevocationCheck::max_revocation_checks cut its reading short or stopped the check before it, or the certificate is ::GCERT_OUTCOME_NOT_CHECKED.
 } GCERT_StapleStatus;
 
@@ -912,7 +912,7 @@ typedef struct GCERT_RevocationOutcome {
    * ::GCERT_STAPLE_BAD.
    */
   int bad_staple;
-  GCERT_RevocationReason staple_reason; ///< Why the staple is unsatisfactory, when @p bad_staple.
+  GCERT_RevocationReason staple_reason; ///< Why the staple does not decide: with ::GCERT_STAPLE_BAD (@p bad_staple) why it is unsatisfactory, with ::GCERT_STAPLE_PENDING which status it waits on (::GCERT_REVOCATION_RESPONDER_UNCHECKED or ::GCERT_REVOCATION_SIGNER_UNCHECKED); ::GCERT_REVOCATION_NONE otherwise.
   GCERT_StapleStatus staple_status;     ///< What the staple says on its own, set on every outcome whichever source decided; ::GCERT_STAPLE_NONE when none was offered.
   /**
    * With ::GCERT_REVOCATION_RESPONDER_UNCHECKED or

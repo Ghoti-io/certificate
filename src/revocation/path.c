@@ -766,6 +766,7 @@ static GCERT_Result decide(Ctx * c, const Items * items, int limited,
   } else if (staple->r.reason == GCERT_REVOCATION_RESPONDER_UNCHECKED ||
       staple->r.reason == GCERT_REVOCATION_SIGNER_UNCHECKED) {
     out->staple_status = GCERT_STAPLE_PENDING;
+    out->staple_reason = staple->r.reason;
   } else {
     out->staple_status = GCERT_STAPLE_BAD;
   }
