@@ -841,6 +841,20 @@ typedef enum GCERT_OutcomeStatus {
   GCERT_OUTCOME_NOT_CHECKED     ///< Outside the check: the anchor, or an intermediate under ::GCERT_SCOPE_LEAF.
 } GCERT_OutcomeStatus;
 
+/**
+ * @brief What the staple offered for one certificate says on its own,
+ * whichever source decided the certificate. A caller that requires a
+ * satisfactory staple (a must-staple certificate, RFC 7633) accepts only
+ * ::GCERT_STAPLE_USABLE.
+ */
+typedef enum GCERT_StapleStatus {
+  GCERT_STAPLE_NONE = 0,  ///< No staple was offered for the certificate.
+  GCERT_STAPLE_USABLE,    ///< The staple was read in full and would decide alone: good or revoked, its signer accepted, a delegated responder's own status included, from whatever evidence the check holds (the store's and the fetched CRLs among it).
+  GCERT_STAPLE_BAD,       ///< Unsatisfactory: ::GCERT_RevocationOutcome::bad_staple, with ::GCERT_RevocationOutcome::staple_reason.
+  GCERT_STAPLE_PENDING,   ///< Usable once a fetch answers its signer's status: ::GCERT_REVOCATION_RESPONDER_UNCHECKED or ::GCERT_REVOCATION_SIGNER_UNCHECKED.
+  GCERT_STAPLE_UNJUDGED   ///< Not judged: GCERT_RevocationCheck::max_revocation_checks cut its reading short or stopped the check before it, or the certificate is ::GCERT_OUTCOME_NOT_CHECKED.
+} GCERT_StapleStatus;
+
 /** @brief Where the deciding evidence came from. */
 typedef enum GCERT_EvidenceSource {
   GCERT_SOURCE_NONE = 0,        ///< No evidence decided.
@@ -894,10 +908,12 @@ typedef struct GCERT_RevocationOutcome {
    * staple usable, so it is reported as the certificate's reason with a
    * depth-1 target, not as unsatisfactory. A staple left unread because the
    * check passed GCERT_RevocationCheck::max_revocation_checks is not
-   * unsatisfactory either.
+   * unsatisfactory either. Always the same as @p staple_status being
+   * ::GCERT_STAPLE_BAD.
    */
   int bad_staple;
   GCERT_RevocationReason staple_reason; ///< Why the staple is unsatisfactory, when @p bad_staple.
+  GCERT_StapleStatus staple_status;     ///< What the staple says on its own, set on every outcome whichever source decided; ::GCERT_STAPLE_NONE when none was offered.
   /**
    * With ::GCERT_REVOCATION_RESPONDER_UNCHECKED or
    * ::GCERT_REVOCATION_SIGNER_UNCHECKED (and ::GCERT_REVOCATION_RESPONDER

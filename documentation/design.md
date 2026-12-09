@@ -137,6 +137,16 @@ allocator interface has none on free. A CRL's lookup index holds only
 positions in the list, and the check's working memory only views of the
 caller's buffers; neither is wiped.
 
+**What the staple says alone.** Each outcome carries `staple_status`,
+whichever source decided: none offered, usable (read in full, good or
+revoked, its signer accepted, a delegated responder's status taken from any
+evidence the check holds), bad (`bad_staple`), pending (its signer's
+status awaits a fetch), or unjudged (the budget cut it short or stopped
+the check first, or the certificate is outside the check). A caller that
+requires a satisfactory staple, for a must-staple certificate, reads this
+rather than running the staple again alone, which would drop the store's
+evidence about the staple's responder.
+
 **Fetch targets.** Each certificate left without a usable answer, whether
 unchecked or with nothing but a bad staple, gets a depth-0 target. One that
 another source decided good or revoked gets none, even beside a bad staple:

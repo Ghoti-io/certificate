@@ -940,6 +940,77 @@ TEST(RevPath, TheSignatureBudget) {
   EXPECT_EQ(d.go().verdict, GCERT_PATH_CHECKED);
 }
 
+TEST(RevPath, TheStapleStatusSaysWhatTheStapleSaysAlone) {
+  World w;
+  Bytes ca_staple = ocspb::build(by_issuer(w.root, kRootKey, w.ca));
+  /* None offered. */
+  PathRun n;
+  n.path = {w.leaf, w.ca, w.root};
+  n.load_crl(ca_list());
+  n.load_crl(root_list());
+  EXPECT_EQ(n.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(n.at(0).staple_status, GCERT_STAPLE_NONE);
+  EXPECT_EQ(n.at(1).staple_status, GCERT_STAPLE_NONE);
+  /* A delegated responder's staple whose responder's status comes from the
+   * store's list, while the store also decides the leaf: its answer expires
+   * after the staple's, so it is the one reported. */
+  ocspb::Response later = by_issuer(w.ca, kCaKey, w.leaf);
+  later.singles[0].next_update = kNow + 3 * pki::kDay;
+  PathRun u;
+  u.path = {w.leaf, w.ca, w.root};
+  u.staples = {staple(0, ocspb::build(delegated(w))), staple(1, ca_staple)};
+  u.load_crl(ca_list());
+  u.load_crl(root_list());
+  u.load_ocsp(ocspb::build(later));
+  EXPECT_EQ(u.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(u.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(u.at(0).source, GCERT_SOURCE_STORE);
+  EXPECT_EQ(u.at(0).staple_status, GCERT_STAPLE_USABLE);
+  EXPECT_EQ(u.at(1).staple_status, GCERT_STAPLE_USABLE);
+  EXPECT_EQ(u.at(0).bad_staple, 0);
+  /* Waiting on its responder's status, while a stored answer decides. */
+  PathRun pd;
+  pd.path = {w.leaf, w.ca, w.root};
+  pd.staples = {staple(0, ocspb::build(delegated(w)))};
+  pd.load_ocsp(good_staple(w));
+  pd.load_crl(root_list());
+  EXPECT_EQ(pd.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(pd.at(0).source, GCERT_SOURCE_STORE);
+  EXPECT_EQ(pd.at(0).staple_status, GCERT_STAPLE_PENDING);
+  EXPECT_EQ(pd.at(0).bad_staple, 0);
+  /* Unsatisfactory, while a stored answer decides. */
+  PathRun b;
+  b.path = {w.leaf, w.ca, w.root};
+  b.staples = {staple(0, Bytes{0x30, 0x00})};
+  b.load_ocsp(good_staple(w));
+  b.load_crl(root_list());
+  EXPECT_EQ(b.go().verdict, GCERT_PATH_BAD_STAPLE);
+  EXPECT_EQ(b.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(b.at(0).staple_status, GCERT_STAPLE_BAD);
+  EXPECT_EQ(b.at(0).bad_staple, 1);
+  /* Cut short by the budget, and the next certificate's never reached. */
+  PathRun c;
+  c.path = {w.leaf, w.ca, w.root};
+  c.staples = {staple(0, ocspb::build(delegated(w))), staple(1, ca_staple)};
+  c.load_crl(ca_list());
+  c.max_checks = 1;
+  c.go();
+  EXPECT_EQ(c.at(0).reason, GCERT_REVOCATION_LIMIT);
+  EXPECT_EQ(c.at(0).staple_status, GCERT_STAPLE_UNJUDGED);
+  EXPECT_EQ(c.at(1).reason, GCERT_REVOCATION_LIMIT);
+  EXPECT_EQ(c.at(1).staple_status, GCERT_STAPLE_UNJUDGED);
+  EXPECT_EQ(c.at(0).bad_staple, 0);
+  /* Outside the check. */
+  PathRun l;
+  l.path = {w.leaf, w.ca, w.root};
+  l.scope = GCERT_SCOPE_LEAF;
+  l.staples = {staple(0, good_staple(w)), staple(1, ca_staple)};
+  EXPECT_EQ(l.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(l.at(0).staple_status, GCERT_STAPLE_USABLE);
+  EXPECT_EQ(l.at(1).status, GCERT_OUTCOME_NOT_CHECKED);
+  EXPECT_EQ(l.at(1).staple_status, GCERT_STAPLE_UNJUDGED);
+}
+
 TEST(RevPath, AHoldTheBudgetCutShortIsNotARevocation) {
   World w;
   /* ca's list holds the leaf; its delta, which the leaf points at, lifts the

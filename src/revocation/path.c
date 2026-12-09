@@ -757,9 +757,19 @@ static GCERT_Result decide(Ctx * c, const Items * items, int limited,
   /* A staple a fetch can still make usable (its responder's status, or a
    * CRL issuer's, unchecked) is not unsatisfactory yet: the targets say what
    * to fetch, and the check run again with it decides. */
-  if (staple != NULL && !staple->limited && staple->r.status == GCERT_REVOCATION_UNUSABLE &&
-      staple->r.reason != GCERT_REVOCATION_RESPONDER_UNCHECKED &&
-      staple->r.reason != GCERT_REVOCATION_SIGNER_UNCHECKED) {
+  if (staple == NULL) {
+    out->staple_status = GCERT_STAPLE_NONE;
+  } else if (staple->limited) {
+    out->staple_status = GCERT_STAPLE_UNJUDGED;
+  } else if (staple->r.status != GCERT_REVOCATION_UNUSABLE) {
+    out->staple_status = GCERT_STAPLE_USABLE;
+  } else if (staple->r.reason == GCERT_REVOCATION_RESPONDER_UNCHECKED ||
+      staple->r.reason == GCERT_REVOCATION_SIGNER_UNCHECKED) {
+    out->staple_status = GCERT_STAPLE_PENDING;
+  } else {
+    out->staple_status = GCERT_STAPLE_BAD;
+  }
+  if (out->staple_status == GCERT_STAPLE_BAD) {
     out->bad_staple = 1;
     out->staple_reason = staple->r.reason;
     if (out->status == GCERT_OUTCOME_UNCHECKED && out->reason != GCERT_REVOCATION_LIMIT) {
@@ -1351,6 +1361,15 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
       GCERT_RevocationOutcome * o = &res->outcomes[i];
       memset(o, 0, sizeof *o);
       o->reason_code = GCERT_REVOCATION_NO_REASON;
+      if (i >= checked || stopped) {
+        /* Never read: a staple offered for it is unjudged. */
+        size_t k;
+        for (k = 0; k < in->staple_count; k++) {
+          if (in->staples[k].position == i) {
+            o->staple_status = GCERT_STAPLE_UNJUDGED;
+          }
+        }
+      }
       if (i >= checked) {
         o->status = GCERT_OUTCOME_NOT_CHECKED;
         continue;
