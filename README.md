@@ -256,6 +256,30 @@ harness `fuzz_revocation_signed` ran 60 seconds in each of its two modes
 without a trap. The other sanitizer, fuzz and coverage figures above were
 not measured again.
 
+The revocation code under the heavy gates, once over the final code
+(2026-12-09, GCC 16.2.0, clang 19.1.7 for the fuzzers): `make test` is
+461 tests in 26 binaries (one skipped: the writer of the CRL oracle's
+inputs, which runs under `make check-oracle`);
+`make test-asan` and `make test-valgrind` (all 26 binaries, no error and
+no leak) are clean, and `make test-tsan` was clean before the three fixes
+below, none of which touches the store's locking; every fuzz harness replayed its seeds
+and then ran 300 seconds, `fuzz_revocation_signed` 300 seconds in each mode
+as well (277 million inputs in all, the fewest 7,709 for signed OCSP
+responses), without a trap; and `make coverage` is 92.7% of 9,790 lines,
+97.8% to 99.8% for the revocation checks, the store, the CRL and the OCSP
+response, where every line left never executed is a defensive arm whose
+reason is in [documentation/design.md](documentation/design.md).
+The cross-architecture check described below gave the host's answers on all
+seven targets at this code, and caught each of its four plants.
+Under wine, 460 tests ran (the two that read a Unix bundle directory are
+not built there, and one for the Windows store is) and all passed but the
+same one skipped.
+The gates found three defects, each fixed with a test: a DER read that
+failed left the caller's view partly unwritten, which a caller testing a
+field beside the result read; a block allocated to be wiped carried what
+the stack held into its header; and a delegated responder's own CRL check
+allocated from the default allocator rather than the path check's.
+
 Across architectures, on the same day: the library and its dependencies
 compile under `-Werror` with GCC 16.2.0 for x86-64, i686, aarch64, s390x,
 powerpc64, powerpc and sparc64 (32-bit, big-endian and strict-alignment

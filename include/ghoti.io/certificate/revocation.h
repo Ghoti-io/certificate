@@ -489,7 +489,9 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509
  *    id-pkix-ocsp-nocheck it is trusted for its validity. Otherwise
  *    ::GCERT_OcspOptions::responder_crls are offered to one
  *    ::gcert_crl_check together (as its candidates, with @p issuer as the
- *    responder's issuer, the policy of this check, and no pool), so that a
+ *    responder's issuer, the policy of this check, no pool, and
+ *    ::gcert_allocator_default; under ::gcert_revocation_check_path, the
+ *    path check's ::GCERT_RevocationCheck::alloc), so that a
  *    delta or partitions by reason are read as for any certificate: revoked
  *    is ::GCERT_REVOCATION_RESPONDER, with
  *    ::GCERT_Revocation::responder set to the revoked responder; good

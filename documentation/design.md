@@ -323,6 +323,42 @@ comparison cannot decide, which again is only a false hit. A test holds
 the digest to the comparison over names that differ in case, spacing,
 string type, normalization, attribute order and length.
 
+
+#### What the tests do not reach
+
+Under `make coverage` (GCC 16.2.0, the whole unit-test run, 2026-12-09), the
+revocation code is 99.2% of `src/revocation/path.c`'s 855 lines, 98.6% of
+`store.c`'s 735, 97.8% of `revocation.c`'s 978 and of `src/x509/crl.c`'s 628,
+99.8% of `ocsp.c`'s 422 and 92.6% of `ocsp_request.c`'s 162; the library as a
+whole is 92.7% of 9,790 lines. Each of the 66 lines in those six files that
+no test executes is a defensive arm no input can reach, and each was read for
+why:
+
+- a hash of in-memory bytes that fails only for a NULL input or a length
+  past 2^61 bytes (the CertID and name hashes, the store's digests, the
+  revocation id, the request's CertID): 14 lines;
+- a second read of bytes the parser or a first walk has already accepted (a
+  distribution point, an RDN, a pool certificate, a CRL's extensions, entries
+  and serials, a response's entries), or a DER form the reader refuses before
+  the check is reached: 13 lines;
+- an argument or a state every internal caller guarantees first (a source to
+  copy, a staple that is always OCSP, a signer that is not an anchor, a
+  positive clock skew, a CRL index that was built, a cursor the walk
+  advances), and one release in an error path no allocation reaches: 15 lines;
+- a `switch` default or a bound over a value set from a closed list (a hash
+  id, a reason, a rank, the target count): 7 lines;
+- a size that overflows only past what an address space holds (a table
+  doubling past 2^63 entries; a CRL index, whose entries are counted in 32
+  bits, past `SIZE_MAX` bytes, which on a 32-bit host needs a list larger
+  than the address space), and a time sum that cannot pass `INT64_MAX` for a
+  year at most 9999: 8 lines;
+- the request writer's arms for a request longer than the 238 bytes the
+  largest one is, and the operating system's random source failing: 9 lines.
+
+Every allocation failure in the revocation code is reached by a failing
+allocator; the nested check of a delegated responder's own CRLs allocates
+from the path check's allocator.
+
 ### CRLs
 
 A certificate revocation list is the one form of revocation a publicly
