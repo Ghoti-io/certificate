@@ -13,6 +13,7 @@
 #include "pki.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -20,6 +21,17 @@
 #include <vector>
 
 namespace {
+
+/* Whether this process runs under Valgrind, which is twenty to fifty times
+ * slower and offers no compile-time macro to scale a budget by. A clock
+ * budget is not asserted there (the work it times still runs, which is what
+ * Valgrind is for); a budget large enough to hold under it would assert
+ * nothing elsewhere. Valgrind puts its own preload library in LD_PRELOAD,
+ * the one signal available without its header. */
+bool under_valgrind() {
+  const char * preload = std::getenv("LD_PRELOAD");
+  return preload != nullptr && std::strstr(preload, "vgpreload") != nullptr;
+}
 
 using pki::Bytes;
 using pki::cat;
@@ -711,7 +723,9 @@ TEST(Extensions, TheRepeatCheckIsBoundedByTheCap) {
     ASSERT_EQ(parse(der, &c), GCERT_OK);
   }
   double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-  EXPECT_LT(seconds, 2.0);
+  if (!under_valgrind()) {
+    EXPECT_LT(seconds, 2.0);
+  }
 }
 
 TEST(Extensions, ASecondCopyOfAnUnknownExtensionIsMalformed) {
