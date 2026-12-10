@@ -61,6 +61,9 @@ void * gcert_wiped_calloc(const GCERT_Allocator * alloc, size_t n, size_t size) 
   if (base == NULL) {
     return NULL;
   }
+  /* The whole header, not only its size: a union as wide as max_align_t
+   * would otherwise carry the stack's bytes past the size into the block. */
+  memset(&head, 0, sizeof head);
   head.total = sizeof head + body;
   p = (unsigned char *)base;
   memcpy(p, &head, sizeof head);

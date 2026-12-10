@@ -637,6 +637,44 @@ TEST(RevStore, AReferenceOutlivesEviction) {
   EXPECT_TRUE(live.blocks.empty());
 }
 
+namespace {
+
+/* Leaves 0xa5 in the stack below the caller, where the next call's frame
+ * will be, so that a local the library copies without setting shows. */
+__attribute__((noinline)) void dirty_the_stack() {
+  volatile unsigned char junk[8192];
+  for (size_t i = 0; i < sizeof junk; i++) {
+    junk[i] = 0xa5;
+  }
+}
+
+}  // namespace
+
+TEST(RevStore, AWipedBlockHeaderHoldsNothingButItsSize) {
+  /* A block the store wipes when it frees it carries a header with its size,
+   * the first size_t of a header as wide as max_align_t. The rest of the
+   * header is the zeroes calloc gave, not bytes of the stack: those could be
+   * anything a caller left there, a key among them. */
+  Live live;
+  GCERT_Allocator a = live_alloc(&live);
+  GCERT_RevocationStore * s = nullptr;
+  dirty_the_stack();
+  ASSERT_EQ(gcert_revstore_new(nullptr, &a, &s), GCERT_OK);
+  const unsigned char * body = reinterpret_cast<const unsigned char *>(s);
+  auto it = live.blocks.upper_bound(body);
+  ASSERT_NE(it, live.blocks.begin());
+  --it;
+  const unsigned char * base = static_cast<const unsigned char *>(it->first);
+  size_t head = static_cast<size_t>(body - base);
+  ASSERT_GT(head, sizeof(size_t));
+  ASSERT_LT(head, it->second);
+  for (size_t i = sizeof(size_t); i < head; i++) {
+    EXPECT_EQ(base[i], 0) << "header byte " << i;
+  }
+  gcert_revstore_free(s);
+  EXPECT_TRUE(live.blocks.empty());
+}
+
 TEST(RevStore, EveryAllocationMayFail) {
   Ocsp w;
   Bytes crl = crlb::build(ca_list(2));
