@@ -256,6 +256,8 @@ TEST(RevocationCrl, Arguments) {
   /* No candidates is no list in scope, not an error. */
   EXPECT_EQ(gcert_crl_check(&f.revoked, &f.ca, nullptr, 0, nullptr, 0, &r), GCERT_OK);
   EXPECT_EQ(r.reason, GCERT_REVOCATION_SCOPE);
+  /* The policy's defaults into nothing do nothing. */
+  gcert_revocation_policy_default(nullptr);
 }
 
 /* --- OCSP ------------------------------------------------------------------ */
@@ -836,6 +838,56 @@ TEST(Ocsp6960, LocalResponders) {
   EXPECT_EQ(check(w, r, &opt).signer, GCERT_OCSP_SIGNER_LOCAL);
 }
 
+TEST(Ocsp6960, ALocalResponderTheResponderIdDoesNotName) {
+  /* A local responder is a candidate only when the ResponderID names it
+   * (RFC 6960 4.2.2.2); one it does not name, or one without a key to hash
+   * for a byKey ResponderID, is passed over, and the issuer still signs. */
+  World w;
+  GCERT_OcspLocalResponder lr = {&w.local.x, &w.ca.x};
+  GCERT_OcspOptions opt = options();
+  opt.local_responders = &lr;
+  opt.local_count = 1;
+  for (bool by_key : {false, true}) {
+    ocspb::Response r = w.by_ca();
+    if (by_key) {
+      r.responder_id = ocspb::by_key(w.ca.x);
+    }
+    GCERT_Revocation alone = check(w, r);
+    EXPECT_EQ(alone.status, GCERT_REVOCATION_GOOD) << by_key;
+    EXPECT_EQ(alone.signer, GCERT_OCSP_SIGNER_ISSUER) << by_key;
+    lr.responder = &w.local.x;
+    GCERT_Revocation out = check(w, r, &opt);
+    EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD) << by_key;
+    EXPECT_EQ(out.signer, GCERT_OCSP_SIGNER_ISSUER) << by_key;
+    EXPECT_EQ(out.expires, alone.expires) << by_key;
+    /* A certificate the caller filled in without a key: never named byKey. */
+    GCERT_X509 keyless;
+    std::memset(&keyless, 0, sizeof keyless);
+    lr.responder = &keyless;
+    out = check(w, r, &opt);
+    EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD) << by_key;
+    EXPECT_EQ(out.signer, GCERT_OCSP_SIGNER_ISSUER) << by_key;
+  }
+}
+
+TEST(Ocsp6960, AResponderCrlThatIsNoList) {
+  /* The delegated responder's own status is checked against
+   * GCERT_OcspOptions::responder_crls, which must be parsed lists: a
+   * GCERT_Crl gcert_crl_parse never filled is refused, not read. */
+  World w;
+  GCERT_Crl blank;
+  std::memset(&blank, 0, sizeof blank);
+  const GCERT_Crl * one[1] = {&blank};
+  GCERT_OcspOptions opt = options();
+  opt.responder_crls = one;
+  opt.responder_crl_count = 1;
+  GCERT_Revocation out = check(w, w.by_responder(w.checked), &opt, kNow, GCERT_ERR_INVALID);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
+  EXPECT_EQ(out.reason, GCERT_REVOCATION_MALFORMED);
+  /* A responder with nocheck is never checked, so the list is never read. */
+  EXPECT_EQ(check(w, w.by_responder(w.nocheck), &opt).status, GCERT_REVOCATION_GOOD);
+}
+
 TEST(Ocsp6960, EveryCertIdHash) {
   World w;
   for (uint32_t hash : {GSEC_HMAC_SHA1, GSEC_HMAC_SHA256, GSEC_HMAC_SHA384,
@@ -1138,6 +1190,16 @@ TEST(Ocsp6960, Arguments) {
   opt.local_count = 1;
   EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, &out),
       GCERT_ERR_INVALID);
+  /* A responder CRL that is not there. */
+  const GCERT_Crl * no_crl[1] = {nullptr};
+  opt = options();
+  opt.responder_crls = no_crl;
+  opt.responder_crl_count = 1;
+  out.status = GCERT_REVOCATION_GOOD;
+  EXPECT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, &out),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
+  EXPECT_EQ(out.reason, GCERT_REVOCATION_MALFORMED);
   EXPECT_EQ(gcert_ocsp_check(nullptr, &w.ca.x, &w.leaf.x, kNow, nullptr, &out),
       GCERT_ERR_INVALID);
   EXPECT_EQ(gcert_ocsp_check(&b.ocsp, nullptr, &w.leaf.x, kNow, nullptr, &out),

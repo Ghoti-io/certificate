@@ -18,6 +18,7 @@
 
 #include "../../src/revocation/store_int.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -796,6 +797,335 @@ TEST(RevStore, EveryAllocationMayFail) {
     gcert_revstore_free(s);
     EXPECT_TRUE(live.blocks.empty()) << at;
   }
+}
+
+TEST(RevStore, AFailedGrowthKeepsTheSmallerTable) {
+  /* A table's growth is the one allocation an add survives: the doubled
+   * table is not made, the smaller one is kept with every entry in it, and
+   * only lookups get longer. Each allocation of the add that grows the
+   * tables fails in turn: the 65th list from the 65th issuer grows the name
+   * and digest tables, and one response with 65 SingleResponses the serial
+   * table. Either the add fails whole with GCERT_ERR_OOM, or it succeeds,
+   * and everything added is found. */
+  Ocsp w;
+  const int lists = 65;
+  std::vector<Bytes> ders;
+  for (int i = 0; i < lists + 1; i++) {
+    crlb::Crl c = ca_list(1);
+    c.issuer = pki::name("ca" + std::to_string(i));
+    ders.push_back(crlb::build(c));
+  }
+  size_t survived = 0;
+  bool done = false;
+  for (size_t at = 1; !done; at++) {
+    Live live;
+    GCERT_Allocator a = live_alloc(&live);
+    do {
+      Store st(nullptr, &a);
+      int stored = -1;
+      for (int i = 0; i + 1 < lists; i++) {
+        ASSERT_EQ(st.add_crl(ders[i], GCERT_STORE_FETCHED, &stored), GCERT_OK) << i;
+      }
+      live.fail_at = live.calls + at;
+      GCERT_Result r = st.add_crl(ders[lists - 1], GCERT_STORE_FETCHED, &stored);
+      const bool failed = live.calls >= live.fail_at;
+      live.fail_at = 0;
+      if (r == GCERT_ERR_OOM) {
+        EXPECT_EQ(stored, 0) << at;
+        EXPECT_EQ(st.stats().entries, static_cast<size_t>(lists - 1)) << at;
+        continue;
+      }
+      ASSERT_EQ(r, GCERT_OK) << at;
+      EXPECT_EQ(stored, 1) << at;
+      if (failed) {
+        survived++;
+      }
+      /* The 66th list grows what failed to grow; then each is found. */
+      ASSERT_EQ(st.add_crl(ders[lists], GCERT_STORE_FETCHED, &stored), GCERT_OK) << at;
+      for (int i = 0; i <= lists; i++) {
+        std::vector<Bytes> found = st.crls("ca" + std::to_string(i));
+        ASSERT_EQ(found.size(), 1u) << at << " " << i;
+        EXPECT_EQ(found[0], ders[i]) << at << " " << i;
+        ASSERT_EQ(st.add_crl(ders[i], GCERT_STORE_FETCHED, &stored), GCERT_OK) << at;
+        EXPECT_EQ(stored, 0) << at << " " << i;
+      }
+      EXPECT_EQ(st.stats().entries, static_cast<size_t>(lists + 1)) << at;
+      done = !failed;  /* every allocation of the add has been failed once */
+    } while (false);
+    EXPECT_TRUE(live.blocks.empty()) << at;
+  }
+  EXPECT_EQ(survived, 2u) << "the name table's growth and the digest table's";
+
+  /* The serial table: 65 SingleResponses in one response. */
+  ocspb::Response resp = w.about(w.leaf.x);
+  const ocspb::Single model = resp.singles[0];
+  resp.singles.clear();
+  for (unsigned i = 1; i <= 65; i++) {
+    ocspb::Single one = model;
+    one.serial = Bytes{0x10, static_cast<unsigned char>(i)};
+    resp.singles.push_back(one);
+  }
+  const Bytes many = ocspb::build(resp);
+  GCERT_RevCertId id;
+  ASSERT_EQ(gcert_revstore_cert_id(&w.leaf.x, &w.ca.x, &id), 1);
+  survived = 0;
+  done = false;
+  for (size_t at = 1; !done; at++) {
+    Live live;
+    GCERT_Allocator a = live_alloc(&live);
+    do {
+      Store st(nullptr, &a);
+      int stored = -1;
+      live.fail_at = live.calls + at;
+      GCERT_Result r = st.add_ocsp(many, GCERT_STORE_FETCHED, &stored);
+      const bool failed = live.calls >= live.fail_at;
+      live.fail_at = 0;
+      if (r == GCERT_ERR_OOM) {
+        EXPECT_EQ(stored, 0) << at;
+        EXPECT_EQ(st.stats().entries, 0u) << at;
+        continue;
+      }
+      ASSERT_EQ(r, GCERT_OK) << at;
+      EXPECT_EQ(stored, 1) << at;
+      if (failed) {
+        survived++;
+      }
+      for (unsigned i = 0; i <= 66; i++) {
+        unsigned char serial[2] = {0x10, static_cast<unsigned char>(i)};
+        id.serial = serial;
+        id.serial_len = sizeof serial;
+        GCERT_RevEntry ** e = nullptr;
+        size_t n = 0;
+        ASSERT_EQ(gcert_revstore_find_ocsp(st.s, &id, kNow, &e, &n), GCERT_OK) << at;
+        EXPECT_EQ(n, (i == 0 || i > 65) ? 0u : 1u) << at << " " << i;
+        gcert_revstore_release(st.s, e, n);
+      }
+      done = !failed;
+    } while (false);
+    EXPECT_TRUE(live.blocks.empty()) << at;
+  }
+  EXPECT_EQ(survived, 1u) << "the serial table's growth";
+}
+
+TEST(RevStore, ListsOfOneIdpOrOneKeySupersede) {
+  /* Two lists of one issuer supersede by cRLNumber only within one scope:
+   * the same issuingDistributionPoint and the same authorityKeyIdentifier,
+   * compared by their bytes. Equal, the lesser number leaves; different,
+   * both stay. */
+  unsigned char k[32];
+  std::memset(k, 1, sizeof k);
+  crlb::Idp part1;
+  part1.name = crlb::full({pki::gn_uri("http://ca.example/part1")});
+  crlb::Idp part2;
+  part2.name = crlb::full({pki::gn_uri("http://ca.example/part2")});
+  const Bytes key_a(4, 0xaa);
+  const Bytes key_b(4, 0xbb);
+  struct Case {
+    Bytes ext1, ext2;
+    size_t left;
+    const char * what;
+  } cases[] = {
+    {crlb::idp_ext(part1), crlb::idp_ext(part1), 1, "one IDP"},
+    {crlb::idp_ext(part1), crlb::idp_ext(part2), 2, "two IDPs"},
+    {crlb::aki_ext(key_a), crlb::aki_ext(key_a), 1, "one AKI"},
+    {crlb::aki_ext(key_a), crlb::aki_ext(key_b), 2, "two AKIs"},
+  };
+  for (const Case & c : cases) {
+    Store st;
+    std::vector<GCERT_RevEntry *> held;
+    crlb::Crl one = ca_list(1);
+    one.extensions.push_back(c.ext1);
+    crlb::Crl two = ca_list(2);
+    two.extensions.push_back(c.ext2);
+    const Bytes n2 = crlb::build(two);
+    GCERT_RevEntry * e1 = add_held(st.s, crlb::build(one), GCERT_STORE_FETCHED, held);
+    GCERT_RevEntry * e2 = add_held(st.s, n2, GCERT_STORE_FETCHED, held);
+    gcert_revstore_memo_put(st.s, e1, k, 1);
+    gcert_revstore_memo_put(st.s, e2, k, 1);
+    EXPECT_EQ(st.stats().entries, c.left) << c.what;
+    std::vector<Bytes> found = st.crls("ca");
+    EXPECT_EQ(found.size(), c.left) << c.what;
+    if (c.left == 1) {
+      EXPECT_EQ(found, std::vector<Bytes>{n2}) << c.what;
+    }
+    gcert_revstore_unref(st.s, held.data(), held.size());
+  }
+}
+
+TEST(RevStore, AMalformedSingleResponseIsRefused) {
+  /* gcert_ocsp_parse reads the responses SEQUENCE without walking it; the
+   * store reads each SingleResponse (RFC 6960 4.2.1) to index it, and one
+   * that is not well formed refuses the whole response, with nothing kept
+   * and nothing left allocated. */
+  Ocsp w;
+  Live live;
+  GCERT_Allocator a = live_alloc(&live);
+  {
+    Store st(nullptr, &a);
+    const size_t base = live.blocks.size();
+    int stored = -1;
+    /* nextUpdate before thisUpdate. */
+    ocspb::Response backwards = w.about(w.leaf.x);
+    backwards.singles[0].this_update = kNow;
+    backwards.singles[0].next_update = kNow - 3600;
+    /* An INTEGER where the second SingleResponse should be: the same bytes
+     * under another tag. */
+    ocspb::Response two = w.about(w.leaf.x);
+    two.singles.push_back(ocspb::single_for(w.ca.x, w.leaf2.x));
+    Bytes integer = ocspb::build(two);
+    const Bytes second = ocspb::single(two.singles[1]);
+    auto at = std::search(integer.begin(), integer.end(), second.begin(), second.end());
+    ASSERT_NE(at, integer.end());
+    *at = 0x02;
+    for (const Bytes & der : {ocspb::build(backwards), integer}) {
+      GCERT_Ocsp parsed;
+      ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &parsed), GCERT_OK);
+      stored = -1;
+      EXPECT_EQ(st.add_ocsp(der, GCERT_STORE_FETCHED, &stored), GCERT_ERR_CORRUPT);
+      EXPECT_EQ(stored, 0);
+      EXPECT_EQ(st.stats().entries, 0u);
+      EXPECT_EQ(live.blocks.size(), base);
+    }
+    /* The control: both answers well formed. */
+    ASSERT_EQ(st.add_ocsp(ocspb::build(two), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+    EXPECT_EQ(stored, 1);
+    EXPECT_EQ(w.find(st.s, w.leaf2.x), 1u);
+  }
+  EXPECT_TRUE(live.blocks.empty());
+}
+
+TEST(RevStore, NineAnswersForOneCertificate) {
+  /* A lookup's result starts with room for eight and grows: nine unexpired
+   * lists of one issuer, and nine responses about one certificate, are each
+   * returned once. When the result's allocation fails, first or on growth,
+   * the lookup is GCERT_ERR_OOM with nothing returned and every reference it
+   * took handed back, so that an expired entry is still freed. */
+  Ocsp w;
+  Live live;
+  GCERT_Allocator a = live_alloc(&live);
+  {
+    Store st(nullptr, &a);
+    int stored = -1;
+    std::vector<Bytes> lists;
+    std::vector<Bytes> answers;
+    for (uint64_t i = 1; i <= 9; i++) {
+      lists.push_back(crlb::build(ca_list(i)));
+      ASSERT_EQ(st.add_crl(lists.back(), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+      ASSERT_EQ(stored, 1);
+      ocspb::Response r = w.about(w.leaf.x);
+      r.produced_at = kNow - 60 - static_cast<int64_t>(i);
+      answers.push_back(ocspb::build(r));
+      ASSERT_EQ(st.add_ocsp(answers.back(), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+      ASSERT_EQ(stored, 1);
+    }
+    std::vector<Bytes> found = st.crls("ca");
+    ASSERT_EQ(found.size(), 9u);
+    for (const Bytes & l : lists) {
+      EXPECT_EQ(std::count(found.begin(), found.end(), l), 1);
+    }
+    GCERT_RevCertId id;
+    ASSERT_EQ(gcert_revstore_cert_id(&w.leaf.x, &w.ca.x, &id), 1);
+    GCERT_RevEntry ** e = nullptr;
+    size_t n = 0;
+    ASSERT_EQ(gcert_revstore_find_ocsp(st.s, &id, kNow, &e, &n), GCERT_OK);
+    ASSERT_EQ(n, 9u);
+    std::vector<const unsigned char *> blocks;
+    for (size_t i = 0; i < n; i++) {
+      size_t len = 0;
+      const unsigned char * d = gcert_reventry_der(e[i], &len);
+      EXPECT_EQ(std::count(answers.begin(), answers.end(), Bytes(d, d + len)), 1);
+      blocks.push_back(d);
+    }
+    gcert_revstore_release(st.s, e, n);
+    Bytes name = pki::name("ca");
+    const unsigned char * names[1] = {name.data()};
+    size_t lens[1] = {name.size()};
+    ASSERT_EQ(gcert_revstore_find_crls(st.s, names, lens, 1, kNow, &e, &n), GCERT_OK);
+    for (size_t i = 0; i < n; i++) {
+      size_t len = 0;
+      blocks.push_back(gcert_reventry_der(e[i], &len));
+    }
+    gcert_revstore_release(st.s, e, n);
+    /* The first allocation, then the growth. */
+    for (size_t at = 1; at <= 2; at++) {
+      live.fail_at = live.calls + at;
+      e = reinterpret_cast<GCERT_RevEntry **>(1);
+      n = 7;
+      EXPECT_EQ(gcert_revstore_find_crls(st.s, names, lens, 1, kNow, &e, &n), GCERT_ERR_OOM)
+          << at;
+      EXPECT_EQ(e, nullptr);
+      EXPECT_EQ(n, 0u);
+      live.fail_at = live.calls + at;
+      e = reinterpret_cast<GCERT_RevEntry **>(1);
+      n = 7;
+      EXPECT_EQ(gcert_revstore_find_ocsp(st.s, &id, kNow, &e, &n), GCERT_ERR_OOM) << at;
+      EXPECT_EQ(e, nullptr);
+      EXPECT_EQ(n, 0u);
+      live.fail_at = 0;
+    }
+    /* Nothing is still referenced: expired, every entry is freed at once. */
+    EXPECT_EQ(gcert_revstore_expire(st.s, kNow + 30 * kDay), 18u);
+    EXPECT_EQ(st.stats().entries, 0u);
+    for (const unsigned char * d : blocks) {
+      EXPECT_EQ(live.holds(d), 0u);
+    }
+  }
+  EXPECT_TRUE(live.blocks.empty());
+}
+
+TEST(RevStore, AnAnswerAboutAnotherIssuerIsNotFound) {
+  /* An OCSP CertID names the certificate by its issuer's key and name
+   * hashes as well as its serial (RFC 6960 4.1.1): an answer for the same
+   * serial under another key, or another name, is not about it. */
+  Ocsp w;
+  Store st;
+  int stored = -1;
+  const pki::Key other_key = pki::key(0x33);
+  ocspb::Cert other{pki::root("other", other_key)};
+  ocspb::Response wrong_key = w.about(w.leaf.x);
+  wrong_key.singles[0].key_hash =
+      ocspb::digest(GSEC_HMAC_SHA1, other.x.key_bits, other.x.key_bits_len);
+  ocspb::Response wrong_name = w.about(w.leaf.x);
+  wrong_name.singles[0].name_hash =
+      ocspb::digest(GSEC_HMAC_SHA1, other.x.subject, other.x.subject_len);
+  ASSERT_EQ(st.add_ocsp(ocspb::build(wrong_key), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+  ASSERT_EQ(stored, 1);
+  EXPECT_EQ(w.find(st.s, w.leaf.x), 0u) << "another key";
+  ASSERT_EQ(st.add_ocsp(ocspb::build(wrong_name), GCERT_STORE_FETCHED, &stored), GCERT_OK);
+  ASSERT_EQ(stored, 1);
+  EXPECT_EQ(w.find(st.s, w.leaf.x), 0u) << "another name";
+  /* The control. */
+  ASSERT_EQ(st.add_ocsp(ocspb::build(w.about(w.leaf.x)), GCERT_STORE_FETCHED, &stored),
+      GCERT_OK);
+  EXPECT_EQ(w.find(st.s, w.leaf.x), 1u);
+}
+
+TEST(RevStore, ASupersededListNoOneHoldsIsFreedAtOnce) {
+  /* #2 verified and was handed back; then #3 of the same scope verifies by
+   * the same key. #2 leaves the store and, held by no one, is freed then,
+   * not at the next expiry or eviction. */
+  unsigned char k[32];
+  std::memset(k, 1, sizeof k);
+  Live live;
+  GCERT_Allocator a = live_alloc(&live);
+  {
+    Store st(nullptr, &a);
+    std::vector<GCERT_RevEntry *> held;
+    const Bytes n3 = crlb::build(ca_list(3));
+    GCERT_RevEntry * e2 = add_held(st.s, crlb::build(ca_list(2)), GCERT_STORE_FETCHED, held);
+    size_t len = 0;
+    const unsigned char * der2 = gcert_reventry_der(e2, &len);
+    gcert_revstore_memo_put(st.s, e2, k, 1);
+    gcert_revstore_unref(st.s, held.data(), 1);
+    EXPECT_EQ(live.holds(der2), 1u) << "still in the store";
+    GCERT_RevEntry * e3 = add_held(st.s, n3, GCERT_STORE_FETCHED, held);
+    gcert_revstore_memo_put(st.s, e3, k, 1);
+    EXPECT_EQ(live.holds(der2), 0u);
+    EXPECT_EQ(st.stats().entries, 1u);
+    EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{n3});
+    gcert_revstore_unref(st.s, held.data() + 1, 1);
+  }
+  EXPECT_TRUE(live.blocks.empty());
 }
 
 int main(int argc, char ** argv) {

@@ -13,6 +13,8 @@
 #include "test_helpers.h"
 #include "crl_build.h"
 
+#include "../../src/revocation/revocation_int.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -107,6 +109,11 @@ struct Check {
   std::vector<Bytes> pool;
   Bytes anchor;
   bool index = false;
+  /* When not empty, candidate i's index is built from list index_from[i]
+   * (-1 for none), which may be another list's: the caller's mistake the
+   * check must catch. */
+  std::vector<int> index_from;
+  const GCERT_RevHook * hook = nullptr;
   const GCERT_Limits * limits = nullptr;
   const GCERT_Allocator * alloc = nullptr;
   GCERT_RevocationPolicy policy;
@@ -127,9 +134,13 @@ struct Check {
           << "list " << i;
       cands[i].crl = &crls[i];
       cands[i].index = nullptr;
-      if (index) {
+    }
+    for (size_t i = 0; i < lists.size(); i++) {
+      int from = index_from.empty() ? (index ? static_cast<int>(i) : -1) : index_from[i];
+      if (from >= 0) {
         GCERT_CrlIndex * ix = nullptr;
-        EXPECT_EQ(gcert_crl_index_build(&crls[i], nullptr, nullptr, &ix), GCERT_OK);
+        EXPECT_EQ(gcert_crl_index_build(&crls[static_cast<size_t>(from)], nullptr, nullptr, &ix),
+            GCERT_OK);
         cands[i].index = ix;
       }
     }
@@ -147,8 +158,8 @@ struct Check {
     opt.pool = pool_p.empty() ? nullptr : pool_p.data();
     opt.pool_lens = pool_l.empty() ? nullptr : pool_l.data();
     opt.pool_count = pool_p.size();
-    result = gcert_crl_check(&cert, &issuer, cands.empty() ? nullptr : cands.data(),
-        cands.size(), &opt, kNow, &out);
+    result = gcert_crl_check_hook(&cert, &issuer, cands.empty() ? nullptr : cands.data(),
+        cands.size(), &opt, kNow, hook, &out);
     for (GCERT_CrlCandidate & c : cands) {
       gcert_crl_index_free(const_cast<GCERT_CrlIndex *>(c.index));
     }
@@ -1200,6 +1211,363 @@ TEST(CrlCheck, ABoundPassedStaysWithItsList) {
   lim.max_chain_pool = 3;
   k.lists = {crlb::build(ca_list())};
   expect_good(k.run(w.leaf, w.ca), "a pool at the bound");
+}
+
+TEST(CrlCheck, AnAgeLimitAtTheTopOfTheRange) {
+  /* A list without nextUpdate is fresh for max_age after its thisUpdate, and
+   * that sum is its expiry. A caller's max_age of INT64_MAX saturates there
+   * rather than wrapping into the past. */
+  World w;
+  Check k;
+  crlb::Crl c = ca_list();
+  c.next_update = 0;
+  k.lists = {crlb::build(c)};
+  k.policy.max_age = INT64_MAX;
+  GCERT_Revocation r = k.run(w.leaf, w.ca);
+  expect_good(r, "max_age INT64_MAX");
+  EXPECT_EQ(r.this_update, c.this_update);
+  EXPECT_EQ(r.next_update, 0);
+  EXPECT_EQ(r.expires, INT64_MAX);
+}
+
+TEST(CrlCheck, OfTwoSignerFailuresTheOneWithTimesIsReported) {
+  /* Two lists from ica fail at the CRL issuer: one signed by a key no pool
+   * certificate holds (no signer, so no times), one signed by ica, whose own
+   * certificate root's list revokes. The failure read as far as its times
+   * is the one reported, in either order. */
+  World w;
+  Check k;
+  k.anchor = w.root;
+  k.pool = {w.ca, w.ica};
+  crlb::Crl unsigned_list;
+  unsigned_list.issuer = pki::name("ica");
+  unsigned_list.signer = kStrangerKey;
+  crlb::Idp idp;
+  idp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+  idp.indirect = true;
+  unsigned_list.extensions = {crlb::idp_ext(idp)};
+  crlb::Crl revoked_signer = unsigned_list;
+  revoked_signer.signer = kIcaKey;
+  revoked_signer.this_update = kNow - 7200;
+  revoked_signer.next_update = kNow + 2 * kDay;
+  crlb::Crl rl = root_list();
+  rl.entries = {crlb::entry(3, 1)};
+  const Bytes x = crlb::build(unsigned_list);
+  const Bytes y = crlb::build(revoked_signer);
+  const Bytes root_revokes_ica = crlb::build(rl);
+  for (int order = 0; order < 2; order++) {
+    k.lists = order == 0 ? std::vector<Bytes>{x, y, root_revokes_ica}
+                         : std::vector<Bytes>{y, x, root_revokes_ica};
+    GCERT_Revocation r = k.run(indirect_leaf(), w.ca);
+    expect_unusable(r, GCERT_REVOCATION_SIGNER, order == 0 ? "no signer first" : "no signer last");
+    EXPECT_EQ(r.this_update, revoked_signer.this_update) << order;
+    EXPECT_EQ(r.next_update, revoked_signer.next_update) << order;
+    EXPECT_EQ(r.expires, revoked_signer.next_update + k.policy.clock_skew) << order;
+  }
+}
+
+TEST(CrlCheck, ARelativeNameMadeFullPastOneHundredTwentySevenBytes) {
+  /* A nameRelativeToCRLIssuer is appended to the issuer's name (RFC 5280
+   * 4.2.1.13). Past 127 bytes of content, the DER lengths of the new Name
+   * and of the new RDN's SET take the long form; written wrong, the two sides
+   * would not match and the list would be out of scope. */
+  World w;
+  Check k;
+  const std::string long_cn(130, 'n');
+  const Bytes long_name = pki::name(long_cn);
+  Bytes long_ca = pki::raw_cert(long_name, pki::name("root"), kCaKey, kRootKey,
+      {pki::ca_extension()}, 2);
+  crlb::Dp rel;
+  rel.name = crlb::relative_cn("shard3");
+  Bytes leaf = pki::raw_cert(pki::name("leaf"), long_name, kLeafKey, kCaKey,
+      {crlb::cdp_extension({rel})}, 5);
+  crlb::Crl c = ca_list();
+  c.issuer = long_name;
+  crlb::Idp idp;
+  idp.name = crlb::relative_cn("shard3");
+  c.extensions = {crlb::idp_ext(idp)};
+  k.lists = {crlb::build(c)};
+  expect_good(k.run(leaf, long_ca), "a long issuer name");
+  idp.name = crlb::relative_cn("shard4");
+  c.extensions = {crlb::idp_ext(idp)};
+  k.lists = {crlb::build(c)};
+  expect_unusable(k.run(leaf, long_ca), GCERT_REVOCATION_SCOPE,
+      "a long issuer name, another shard");
+  /* The relative name itself that long. */
+  rel.name = crlb::relative_cn(std::string(130, 'r'));
+  Bytes long_rel = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+      {crlb::cdp_extension({rel})}, 5);
+  c = ca_list();
+  idp.name = rel.name;
+  c.extensions = {crlb::idp_ext(idp)};
+  k.lists = {crlb::build(c)};
+  expect_good(k.run(long_rel, w.ca), "a long relative name");
+  idp.name = crlb::relative_cn(std::string(129, 'r') + "s");
+  c.extensions = {crlb::idp_ext(idp)};
+  k.lists = {crlb::build(c)};
+  expect_unusable(k.run(long_rel, w.ca), GCERT_REVOCATION_SCOPE, "another long relative name");
+}
+
+TEST(CrlCheck, ACrlIssuerWithNoDirectoryName) {
+  /* cRLIssuer names the CRL issuer (RFC 5280 4.2.1.13): one that holds only
+   * a URI names no list issuer, so no list is from it. A relative name then
+   * has nothing to be appended to, and names nothing. */
+  World w;
+  Check k;
+  k.lists = {crlb::build(ca_list())};
+  crlb::Dp rel;
+  rel.name = crlb::relative_cn("shard3");
+  rel.crl_issuer = crlb::names({pki::gn_uri("http://ca.example/issuer")});
+  Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+      {crlb::cdp_extension({rel})}, 5);
+  expect_unusable(k.run(leaf, w.ca), GCERT_REVOCATION_WRONG_ISSUER, "relative name");
+  crlb::Dp full = rel;
+  full.name = crlb::full({pki::gn_uri("http://ca.example/crl")});
+  leaf = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+      {crlb::cdp_extension({full})}, 5);
+  expect_unusable(k.run(leaf, w.ca), GCERT_REVOCATION_WRONG_ISSUER, "full name");
+  /* The control: no cRLIssuer, and ca's list is the point's. */
+  expect_good(k.run(w.leaf, w.ca), "no cRLIssuer");
+}
+
+TEST(CrlCheck, TheAnchorSignsAnIndirectList) {
+  /* root, the anchor, is in the pool and signs an indirect list for ca's
+   * certificates. Its path is itself, and its own status is not asked
+   * (RFC 5280 6.3.3 (f) ends at a trust anchor). */
+  World w;
+  Check k;
+  k.anchor = w.root;
+  k.pool = {w.root, w.ca};
+  crlb::Dp dp;
+  dp.name = crlb::full({pki::gn_uri("http://root.example/crl")});
+  dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("root"))});
+  Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+      {crlb::cdp_extension({dp})}, 5);
+  crlb::Crl c = root_list();
+  crlb::Idp idp;
+  idp.name = dp.name;
+  idp.indirect = true;
+  c.extensions = {crlb::idp_ext(idp)};
+  k.lists = {crlb::build(c)};
+  expect_good(k.run(leaf, w.ca), "signed by the anchor");
+  crlb::Entry e = crlb::entry(5, 1);
+  e.cert_issuer = crlb::names({pki::gn_dir(pki::name("ca"))});
+  c.entries = {e};
+  k.lists = {crlb::build(c)};
+  expect_revoked(k.run(leaf, w.ca), 1, "revoked by the anchor");
+  /* An anchor that does not parse gives the pool certificate no path. */
+  k.anchor = Bytes{0x30, 0x03, 0x02, 0x01, 0x00};
+  expect_unusable(k.run(leaf, w.ca), GCERT_REVOCATION_SIGNER, "an anchor that does not parse");
+}
+
+namespace {
+
+/* Counts every signature verification, and records the lists that decided. */
+struct Counted {
+  size_t crl_sigs = 0;
+  std::vector<int64_t> used;   /* thisUpdate of each list that decided */
+};
+
+GCERT_RevHook counted_hook(Counted * c) {
+  GCERT_RevHook h;
+  h.ctx = c;
+  h.crl_sig = [](void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer) -> int {
+    static_cast<Counted *>(ctx)->crl_sigs++;
+    return gcert_crl_signed_by(crl, signer) == GCERT_OK;
+  };
+  h.ocsp_sig = [](void *, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer) -> int {
+    return gcert_ocsp_signed_by(ocsp, signer) == GCERT_OK;
+  };
+  h.cert_sig = [](void *, const GCERT_X509 * cert, const GCERT_X509 * signer) -> int {
+    return gcert_x509_signed_by(cert, signer) == GCERT_OK;
+  };
+  h.crl_used = [](void * ctx, const GCERT_Crl * crl) {
+    static_cast<Counted *>(ctx)->used.push_back(crl->this_update);
+  };
+  return h;
+}
+
+}  // namespace
+
+TEST(CrlCheck, TwoDistributionPointsAndOneList) {
+  /* One list without an issuingDistributionPoint is in scope for both of the
+   * certificate's points; its signer is found once and its signature
+   * verified once. */
+  World w;
+  Check k;
+  crlb::Dp a;
+  a.name = crlb::full({pki::gn_uri("http://ca.example/a.crl")});
+  crlb::Dp b;
+  b.name = crlb::full({pki::gn_uri("http://ca.example/b.crl")});
+  Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+      {crlb::cdp_extension({a, b})}, 5);
+  Counted seen;
+  GCERT_RevHook hook = counted_hook(&seen);
+  k.hook = &hook;
+  k.lists = {crlb::build(ca_list())};
+  expect_good(k.run(leaf, w.ca), "two points, one list");
+  EXPECT_EQ(seen.crl_sigs, 1u);
+  EXPECT_EQ(seen.used.size(), 2u) << "it decides for each point";
+  crlb::Crl c = ca_list();
+  c.entries = {crlb::entry(5, 1)};
+  k.lists = {crlb::build(c)};
+  expect_revoked(k.run(leaf, w.ca), 1, "two points, one list that revokes");
+}
+
+TEST(CrlCheck, AStaleNewerListRescuedByADeltaSupersedes) {
+  /* #1 is fresh; #2 is stale, carries freshestCRL, and a fresh delta #3 on
+   * base #2 updates it (RFC 5280 6.3.3 (a)(1)(i)). #2 with #3 is then the
+   * current list, and #1 is passed over: it never decides. */
+  World w;
+  Check k;
+  Counted seen;
+  GCERT_RevHook hook = counted_hook(&seen);
+  k.hook = &hook;
+  crlb::Crl one = ca_list();
+  one.extensions = {crlb::number_ext(1)};
+  crlb::Dp fresh;
+  fresh.name = crlb::full({pki::gn_uri("http://ca.example/delta.crl")});
+  crlb::Crl two = ca_list();
+  two.this_update = kNow - 3 * kDay;
+  two.next_update = kNow - 2 * kDay;
+  two.extensions = {crlb::number_ext(2), crlb::freshest_ext({fresh})};
+  crlb::Crl delta = ca_list();
+  delta.this_update = kNow - 1800;
+  delta.next_update = kNow + 600;
+  delta.extensions = {crlb::number_ext(3), crlb::delta_ext(2)};
+  /* The control: without the delta, #2 cannot decide and #1 does. */
+  k.lists = {crlb::build(one), crlb::build(two)};
+  GCERT_Revocation r = k.run(w.leaf, w.ca);
+  expect_good(r, "#1 alone decides");
+  EXPECT_EQ(r.this_update, one.this_update);
+  for (int order = 0; order < 2; order++) {
+    seen.used.clear();
+    k.lists = order == 0
+        ? std::vector<Bytes>{crlb::build(one), crlb::build(two), crlb::build(delta)}
+        : std::vector<Bytes>{crlb::build(delta), crlb::build(two), crlb::build(one)};
+    r = k.run(w.leaf, w.ca);
+    expect_good(r, "#2 with #3");
+    EXPECT_EQ(r.this_update, delta.this_update) << order;
+    EXPECT_EQ(r.next_update, delta.next_update) << order;
+    EXPECT_EQ(r.expires, delta.next_update + k.policy.clock_skew) << order;
+    EXPECT_EQ(std::count(seen.used.begin(), seen.used.end(), one.this_update), 0) << order;
+    EXPECT_EQ(std::count(seen.used.begin(), seen.used.end(), delta.this_update), 1) << order;
+  }
+  delta.entries = {crlb::entry(5, 1)};
+  k.lists = {crlb::build(one), crlb::build(two), crlb::build(delta)};
+  expect_revoked(k.run(w.leaf, w.ca), 1, "revoked by #3");
+}
+
+TEST(CrlCheck, AnIndexFromAnotherListEndsTheCheck) {
+  /* A candidate's index must have been built from its own list
+   * (GCERT_CrlCandidate). Given one built from another, the lookup refuses
+   * it, and the check ends with GCERT_ERR_INVALID and MALFORMED, wherever
+   * that candidate is read: as a delta (step 8, and step 5 for a stale
+   * list), as the list that supersedes another, or as the list deciding a
+   * CRL issuer's own status (step 7). Each control gives every candidate its
+   * own index. */
+  World w;
+  Check k;
+  auto expect_invalid = [&](const char * what) {
+    GCERT_Revocation r = k.run(w.leaf, w.ca);
+    EXPECT_EQ(k.result, GCERT_ERR_INVALID) << what;
+    expect_unusable(r, GCERT_REVOCATION_MALFORMED, what);
+  };
+  crlb::Crl base = ca_list();
+  base.extensions = {crlb::number_ext(1)};
+  base.entries = {crlb::entry(4)};
+  crlb::Crl delta = ca_list();
+  delta.extensions = {crlb::number_ext(2), crlb::delta_ext(1)};
+  delta.entries = {crlb::entry(6)};
+  k.lists = {crlb::build(base), crlb::build(delta)};
+  k.index_from = {0, 1};
+  expect_good(k.run(w.leaf, w.ca), "a delta, its own index");
+  EXPECT_EQ(k.result, GCERT_OK);
+  k.index_from = {-1, 0};
+  expect_invalid("a delta, the complete list's index");
+  /* The same for a stale list the delta would rescue. */
+  crlb::Dp fresh;
+  fresh.name = crlb::full({pki::gn_uri("http://ca.example/delta.crl")});
+  crlb::Crl stale = base;
+  stale.this_update = kNow - 3 * kDay;
+  stale.next_update = kNow - 2 * kDay;
+  stale.extensions = {crlb::number_ext(1), crlb::freshest_ext({fresh})};
+  k.lists = {crlb::build(stale), crlb::build(delta)};
+  k.index_from = {0, 1};
+  expect_good(k.run(w.leaf, w.ca), "a stale list and a delta, their own indexes");
+  EXPECT_EQ(k.result, GCERT_OK);
+  k.index_from = {-1, 0};
+  expect_invalid("a stale list, the delta with its index");
+  /* Two complete lists: #2 supersedes #1, and its index is #1's. */
+  crlb::Crl newer = ca_list();
+  newer.extensions = {crlb::number_ext(2)};
+  newer.entries = {crlb::entry(6)};
+  k.lists = {crlb::build(base), crlb::build(newer)};
+  k.index_from = {0, 1};
+  expect_good(k.run(w.leaf, w.ca), "two lists, their own indexes");
+  EXPECT_EQ(k.result, GCERT_OK);
+  k.index_from = {-1, 0};
+  expect_invalid("the superseding list with #1's index");
+  /* The list that decides ica's own status, with ica's list's index. */
+  k.anchor = w.root;
+  k.pool = {w.ca, w.ica};
+  crlb::Crl rl = root_list();
+  rl.entries = {crlb::entry(77)};
+  k.lists = {indirect_list(false), crlb::build(rl)};
+  k.index_from = {0, 1};
+  expect_good(k.run(indirect_leaf(), w.ca), "ica's status, its own index");
+  EXPECT_EQ(k.result, GCERT_OK);
+  k.index_from = {-1, 0};
+  GCERT_Revocation r = k.run(indirect_leaf(), w.ca);
+  EXPECT_EQ(k.result, GCERT_ERR_INVALID);
+  expect_unusable(r, GCERT_REVOCATION_MALFORMED, "ica's status, ica's list's index");
+}
+
+TEST(CrlCheck, ACrlIssuerAndNoPointName) {
+  /* A distribution point may name only its cRLIssuer (RFC 5280 4.2.1.13).
+   * An indirect list whose issuingDistributionPoint carries a name is then
+   * in scope when that name is one of the cRLIssuer's (6.3.3 (b)(2)(i)). */
+  World w;
+  Check k;
+  k.anchor = w.root;
+  k.pool = {w.ca, w.ica};
+  crlb::Dp dp;
+  dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("ica"))});
+  Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+      {crlb::cdp_extension({dp})}, 5);
+  crlb::Crl c;
+  c.issuer = pki::name("ica");
+  c.signer = kIcaKey;
+  crlb::Idp idp;
+  idp.name = crlb::full({pki::gn_dir(pki::name("ica"))});
+  idp.indirect = true;
+  c.extensions = {crlb::idp_ext(idp)};
+  const Bytes root_ok = crlb::build(root_list());
+  k.lists = {crlb::build(c), root_ok};
+  expect_good(k.run(leaf, w.ca), "the IDP names the cRLIssuer");
+  idp.name = crlb::full({pki::gn_dir(pki::name("other"))});
+  c.extensions = {crlb::idp_ext(idp)};
+  k.lists = {crlb::build(c), root_ok};
+  expect_unusable(k.run(leaf, w.ca), GCERT_REVOCATION_SCOPE, "the IDP names another");
+}
+
+TEST(CrlCheck, AZeroPoolBoundIsTheDefault) {
+  /* GCERT_Limits::max_chain_pool of 0 is the default bound, as everywhere
+   * a limit is 0. */
+  World w;
+  Check k;
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  const uint32_t bound = lim.max_chain_pool;
+  lim.max_chain_pool = 0;
+  k.limits = &lim;
+  k.lists = {crlb::build(ca_list())};
+  k.pool.assign(bound, w.ca);
+  expect_good(k.run(w.leaf, w.ca), "a pool at the default bound");
+  EXPECT_EQ(k.result, GCERT_OK);
+  k.pool.push_back(w.ca);
+  expect_unusable(k.run(w.leaf, w.ca), GCERT_REVOCATION_MALFORMED, "a pool past it");
+  EXPECT_EQ(k.result, GCERT_ERR_LIMIT);
 }
 
 namespace {
