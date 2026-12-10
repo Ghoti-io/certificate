@@ -8,6 +8,8 @@
 
 #include "test_helpers.h"
 
+#include <cstring>
+
 TEST(Der, SequenceOfOne) {
   static const unsigned char der[] = {0x30, 0x03, 0x02, 0x01, 0x01};
   GCERT_Der view;
@@ -47,6 +49,35 @@ TEST(Der, RejectsALongFormThatIsShort) {
   EXPECT_EQ(gcert_der_tlv(der, sizeof der, &view), GCERT_ERR_CORRUPT);
   EXPECT_EQ(gcert_der_tlv(nullptr, 0, &view), GCERT_ERR_CORRUPT);
   EXPECT_EQ(gcert_der_tlv(der, sizeof der, nullptr), GCERT_ERR_INVALID);
+}
+
+TEST(Der, AFailedReadLeavesTheViewZeroed) {
+  /* Each way a read fails, from before the tag is read (an empty buffer) to
+   * after every field is filled (an unsorted SET OF): nothing of the
+   * caller's memory, or of the read, is left in the view. */
+  static const unsigned char truncated[] = {0x30, 0x05, 0x02, 0x01};
+  static const unsigned char bad_length[] = {0x02, 0x81, 0x01, 0x01};
+  static const unsigned char padded[] = {0x02, 0x02, 0x00, 0x01};
+  static const unsigned char unsorted[] = {
+    0x31, 0x06, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01
+  };
+  static const unsigned char one[] = {0x05};
+  struct Case {
+    const unsigned char * der;
+    size_t len;
+  };
+  const Case cases[] = {
+    {one, 0}, {one, 1}, {truncated, sizeof truncated}, {bad_length, sizeof bad_length},
+    {padded, sizeof padded}, {unsorted, sizeof unsorted},
+  };
+  GCERT_Der zero;
+  std::memset(&zero, 0, sizeof zero);
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+    GCERT_Der view;
+    std::memset(&view, 0xa5, sizeof view);
+    EXPECT_EQ(gcert_der_tlv(cases[i].der, cases[i].len, &view), GCERT_ERR_CORRUPT) << i;
+    EXPECT_EQ(std::memcmp(&view, &zero, sizeof view), 0) << i;
+  }
 }
 
 int main(int argc, char ** argv) {

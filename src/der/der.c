@@ -33,6 +33,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 int gcert_der_is(const GCERT_Der * v, unsigned tag_class, unsigned constructed,
     unsigned number) {
@@ -152,20 +153,15 @@ static int integer_minimal(const unsigned char * p, size_t n) {
 
 GCERT_Result gcert_der_set_sorted(const GCERT_Der * set);
 
-GCERT_Result gcert_der_tlv(const void * buf, size_t len, GCERT_Der * out) {
-  const unsigned char * p;
+static GCERT_Result tlv_read(const unsigned char * p, size_t len, GCERT_Der * out) {
   unsigned tag_used;
   unsigned len_used;
   size_t value_len;
   GCERT_Result result;
 
-  if (out == NULL || (buf == NULL && len != 0)) {
-    return GCERT_ERR_INVALID;
-  }
   if (len == 0) {
     return GCERT_ERR_CORRUPT;
   }
-  p = (const unsigned char *)buf;
   result = read_tag(p, len, &tag_used, &out->tag_class, &out->constructed,
       &out->number);
   if (result != GCERT_OK) {
@@ -198,6 +194,24 @@ GCERT_Result gcert_der_tlv(const void * buf, size_t len, GCERT_Der * out) {
     return gcert_der_set_sorted(out);
   }
   return GCERT_OK;
+}
+
+GCERT_Result gcert_der_tlv(const void * buf, size_t len, GCERT_Der * out) {
+  GCERT_Result result;
+
+  if (out == NULL || (buf == NULL && len != 0)) {
+    return GCERT_ERR_INVALID;
+  }
+  result = tlv_read((const unsigned char *)buf, len, out);
+  if (result != GCERT_OK) {
+    /* A failed read leaves no field of the view behind, from this call or
+     * from whatever the caller's memory held: a caller that tests a field
+     * beside the result, as `result != GCERT_OK || v.tag_class != ...`
+     * does, reads defined bytes even when the compiler tests the field
+     * first, which GCC 16 does and Valgrind reports. */
+    memset(out, 0, sizeof *out);
+  }
+  return result;
 }
 
 GCERT_Result gcert_der_next(const unsigned char ** p, size_t * left,

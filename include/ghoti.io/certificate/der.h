@@ -78,6 +78,7 @@ typedef struct GCERT_Der {
  * Bytes after the value are not an error. The caller advances by
  * @p out->total_len. An empty buffer, a truncated value, an indefinite
  * length, and a non-minimal length or tag are ::GCERT_ERR_CORRUPT.
+ * On ::GCERT_ERR_CORRUPT every field of @p out is zero.
  *
  * @param buf Buffer. NULL only when @p len is 0.
  * @param len Length of @p buf.
