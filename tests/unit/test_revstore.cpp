@@ -637,6 +637,90 @@ TEST(RevStore, AReferenceOutlivesEviction) {
   EXPECT_TRUE(live.blocks.empty());
 }
 
+TEST(RevStore, TheTablesGrowAndEveryEntryIsStillFound) {
+  /* Each of the store's three hash tables starts at 64 buckets and doubles
+   * when its count reaches the size: the entries by digest, the CRL issuers
+   * by name, and the OCSP SingleResponses by serial. 133 lists from as many
+   * issuers grow the first two twice, and two responses with 200
+   * SingleResponses each grow the third twice; every entry is then found by each
+   * index, so a rehash that loses or misfiles one fails here. An issuer's
+   * name is also found by comparing it with each group's (RFC 5280 7.1),
+   * so a misfiled name still finds its lists but gains a second alias with
+   * each list added under it: a second list for each issuer must add the
+   * same number of blocks for every issuer. */
+  Ocsp w;
+  Live live;
+  GCERT_Allocator alloc = live_alloc(&live);
+  Store st(nullptr, &alloc);
+  int stored = -1;
+  const int lists = 2 * 64 + 5;
+  std::vector<Bytes> ders;
+  for (int i = 0; i < lists; i++) {
+    crlb::Crl c = ca_list(1);
+    c.issuer = pki::name("ca" + std::to_string(i));
+    ders.push_back(crlb::build(c));
+    ASSERT_EQ(st.add_crl(ders.back(), GCERT_STORE_FETCHED, &stored), GCERT_OK) << i;
+    EXPECT_EQ(stored, 1) << i;
+  }
+  for (int i = 0; i < lists; i++) {
+    std::vector<Bytes> found = st.crls("ca" + std::to_string(i));
+    ASSERT_EQ(found.size(), 1u) << i;
+    EXPECT_EQ(found[0], ders[i]) << i;
+    /* The digest index finds each again: the same bytes store nothing. */
+    ASSERT_EQ(st.add_crl(ders[i], GCERT_STORE_FETCHED, &stored), GCERT_OK) << i;
+    EXPECT_EQ(stored, 0) << i;
+  }
+  EXPECT_EQ(st.crls("ca" + std::to_string(lists)).size(), 0u);
+  long first_delta = 0;
+  for (int i = 0; i < lists; i++) {
+    crlb::Crl c = ca_list(2);
+    c.issuer = pki::name("ca" + std::to_string(i));
+    const Bytes newer = crlb::build(c);
+    const long before = static_cast<long>(live.blocks.size());
+    ASSERT_EQ(st.add_crl(newer, GCERT_STORE_FETCHED, &stored), GCERT_OK) << i;
+    EXPECT_EQ(stored, 1) << i;
+    const long delta = static_cast<long>(live.blocks.size()) - before;
+    if (i == 0) {
+      first_delta = delta;
+    }
+    EXPECT_EQ(delta, first_delta) << "issuer " << i << " gained a block the first did not";
+    /* Both lists are kept (insertion supersedes nothing). */
+    std::vector<Bytes> found = st.crls("ca" + std::to_string(i));
+    ASSERT_EQ(found.size(), 2u) << i;
+    EXPECT_TRUE(found[0] == newer || found[1] == newer) << i;
+  }
+  /* Two responses of 200 SingleResponses each (the default cap is 256):
+   * serials 0x10nn and 0x20nn. */
+  const size_t serials = 200;
+  ocspb::Response r = w.about(w.leaf.x);
+  const ocspb::Single model = r.singles[0];
+  for (unsigned high : {0x10u, 0x20u}) {
+    r.singles.clear();
+    for (size_t i = 1; i <= serials; i++) {
+      ocspb::Single one = model;
+      one.serial = Bytes{static_cast<unsigned char>(high), static_cast<unsigned char>(i)};
+      r.singles.push_back(one);
+    }
+    ASSERT_EQ(st.add_ocsp(ocspb::build(r), GCERT_STORE_FETCHED, &stored), GCERT_OK) << high;
+    EXPECT_EQ(stored, 1) << high;
+  }
+  GCERT_RevCertId id;
+  ASSERT_EQ(gcert_revstore_cert_id(&w.leaf.x, &w.ca.x, &id), 1);
+  for (unsigned high : {0x10u, 0x20u, 0x30u}) {
+    for (size_t i = 0; i <= serials + 1; i++) {
+      unsigned char serial[2] = {static_cast<unsigned char>(high), static_cast<unsigned char>(i)};
+      id.serial = serial;
+      id.serial_len = sizeof serial;
+      GCERT_RevEntry ** e = nullptr;
+      size_t n = 0;
+      ASSERT_EQ(gcert_revstore_find_ocsp(st.s, &id, kNow, &e, &n), GCERT_OK) << i;
+      EXPECT_EQ(n, (high == 0x30u || i == 0 || i > serials) ? 0u : 1u) << high << " " << i;
+      gcert_revstore_release(st.s, e, n);
+    }
+  }
+  EXPECT_EQ(st.stats().entries, 2 * static_cast<size_t>(lists) + 2);
+}
+
 namespace {
 
 /* Leaves 0xa5 in the stack below the caller, where the next call's frame
