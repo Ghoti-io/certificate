@@ -460,6 +460,308 @@ TEST(CrlEntries, TheEntryRules) {
   EXPECT_EQ(index_of(der), GCERT_OK);
 }
 
+/* --- Malformed lists, one field at a time ----------------------------------- */
+
+namespace {
+
+const Bytes kEdAlg = pki::tlv(0x30, pki::tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
+
+/* A CertificateList's three parts, the TBSCertList holding @p tbs_body and
+ * signed by ca's key. The parse never checks the signature; signing keeps
+ * every refusal below about the one field changed. */
+struct Parts {
+  Bytes tbs;
+  Bytes alg = kEdAlg;
+  Bytes sig;
+};
+
+Parts parts_of(const Bytes & tbs_body) {
+  Parts p;
+  p.tbs = pki::tlv(0x30, tbs_body);
+  unsigned char s[64];
+  EXPECT_EQ(gsec_ed25519_sign(kCaKey.seed, p.tbs.data(), p.tbs.size(), s), GSEC_OK);
+  Bytes bits{0x00};
+  bits.insert(bits.end(), s, s + 64);
+  p.sig = pki::tlv(0x03, bits);
+  return p;
+}
+
+Bytes raw_list(const Bytes & tbs_body) {
+  Parts p = parts_of(tbs_body);
+  return pki::tlv(0x30, pki::cat({p.tbs, p.alg, p.sig}));
+}
+
+/* ca_list()'s TBSCertList fields, so that each case below is that list with
+ * one field changed. */
+const Bytes kV2{0x02, 0x01, 0x01};
+Bytes this_update() { return pki::utc_time(kNow - 3600); }
+Bytes next_update() { return pki::utc_time(kNow + kDay); }
+Bytes head() { return pki::cat({kV2, kEdAlg, pki::name("ca"), this_update(), next_update()}); }
+
+/* A v2 list whose revokedCertificates holds exactly @p entries, the
+ * entries' TLVs as written. */
+Bytes list_with_entries(const Bytes & entries) {
+  return raw_list(pki::cat({head(), pki::tlv(0x30, entries)}));
+}
+
+/* A v2 list whose crlExtensions [0] holds exactly @p wrapped. */
+Bytes list_with_wrapper(const Bytes & wrapper) {
+  return raw_list(pki::cat({head(), wrapper}));
+}
+
+const Bytes kUnknownOid{0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x01};
+
+}  // namespace
+
+TEST(CrlParse, Arguments) {
+  Bytes der = crlb::build(ca_list());
+  GCERT_Crl crl;
+  EXPECT_EQ(gcert_crl_parse(der.data(), der.size(), nullptr, nullptr), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_parse(nullptr, 5, nullptr, &crl), GCERT_ERR_INVALID);
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+
+  /* signed_by needs a parsed list. */
+  World w;
+  GCERT_X509 ca = x509(w.ca);
+  EXPECT_EQ(gcert_crl_signed_by(&crl, &ca), GCERT_OK);
+  EXPECT_EQ(gcert_crl_signed_by(nullptr, &ca), GCERT_ERR_INVALID);
+  GCERT_Crl zero;
+  std::memset(&zero, 0, sizeof zero);
+  EXPECT_EQ(gcert_crl_signed_by(&zero, &ca), GCERT_ERR_INVALID);
+
+  /* A list without freshestCRL or authorityInfoAccess has nothing to walk,
+   * which is not an error in the list. */
+  size_t cursor = 0;
+  GCERT_DistPoint dp;
+  GCERT_AccessDescription ad;
+  EXPECT_EQ(gcert_crl_freshest_next(&crl, &cursor, &dp), GCERT_ERR_FORMAT);
+  EXPECT_EQ(gcert_crl_aia_next(&crl, &cursor, &ad), GCERT_ERR_FORMAT);
+  EXPECT_EQ(gcert_crl_freshest_next(nullptr, &cursor, &dp), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_freshest_next(&crl, nullptr, &dp), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_freshest_next(&crl, &cursor, nullptr), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_aia_next(nullptr, &cursor, &ad), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_aia_next(&crl, nullptr, &ad), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_aia_next(&crl, &cursor, nullptr), GCERT_ERR_INVALID);
+
+  /* The index needs somewhere to go and a parsed list, and leaves nothing
+   * behind when refused. */
+  char sentinel = 0;
+  GCERT_CrlIndex * ix = reinterpret_cast<GCERT_CrlIndex *>(&sentinel);
+  EXPECT_EQ(gcert_crl_index_build(&crl, nullptr, nullptr, nullptr), GCERT_ERR_INVALID);
+  EXPECT_EQ(gcert_crl_index_build(nullptr, nullptr, nullptr, &ix), GCERT_ERR_INVALID);
+  EXPECT_EQ(ix, nullptr);
+  ix = reinterpret_cast<GCERT_CrlIndex *>(&sentinel);
+  EXPECT_EQ(gcert_crl_index_build(&zero, nullptr, nullptr, &ix), GCERT_ERR_INVALID);
+  EXPECT_EQ(ix, nullptr);
+}
+
+TEST(CrlParse, TheCertificateListShape) {
+  GCERT_Crl crl;
+  /* The control: the fields written by hand read as crlb::build's do. */
+  ASSERT_EQ(parse(raw_list(head()), &crl), GCERT_OK);
+  EXPECT_TRUE(crl.next_set);
+  Parts p = parts_of(head());
+  ASSERT_EQ(parse(pki::tlv(0x30, pki::cat({p.tbs, p.alg, p.sig})), &crl), GCERT_OK);
+  /* RFC 5280 5.1: SEQUENCE { tbsCertList, signatureAlgorithm,
+   * signatureValue }, exactly. */
+  EXPECT_EQ(parse(pki::tlv(0x30, pki::cat({Bytes{0x02, 0x01, 0x01}, p.alg, p.sig})), &crl),
+      GCERT_ERR_CORRUPT) << "a tbsCertList that is not a SEQUENCE";
+  EXPECT_EQ(parse(pki::tlv(0x30, pki::cat({p.tbs, p.alg})), &crl), GCERT_ERR_CORRUPT)
+      << "no signatureValue";
+  EXPECT_EQ(parse(pki::tlv(0x30, pki::cat({p.tbs, p.alg, p.sig, Bytes{0x05, 0x00}})), &crl),
+      GCERT_ERR_CORRUPT) << "a fourth element";
+  /* RFC 5280 5.1.2: the TBSCertList's fields. */
+  EXPECT_EQ(parse(raw_list(Bytes{}), &crl), GCERT_ERR_CORRUPT) << "an empty TBSCertList";
+  EXPECT_EQ(parse(raw_list(pki::cat({Bytes{0x02, 0x01, 0x02}, kEdAlg, pki::name("ca"),
+      this_update(), next_update()})), &crl), GCERT_ERR_CORRUPT) << "version 3 (v2 is 1)";
+  EXPECT_EQ(parse(raw_list(kV2), &crl), GCERT_ERR_CORRUPT) << "a version and nothing else";
+  EXPECT_EQ(parse(raw_list(pki::cat({kV2, kEdAlg, Bytes{0x02, 0x01, 0x01}, this_update(),
+      next_update()})), &crl), GCERT_ERR_CORRUPT) << "an issuer that is not a Name";
+  EXPECT_EQ(parse(raw_list(pki::cat({kV2, kEdAlg, pki::name("ca")})), &crl), GCERT_ERR_CORRUPT)
+      << "no thisUpdate";
+  /* A field after thisUpdate, after nextUpdate, and after the entries that
+   * is not a whole TLV: one lone SEQUENCE tag, inside the TBSCertList's
+   * length. */
+  const Bytes lone{0x30};
+  const Bytes entries = pki::tlv(0x30, crlb::entry_der(crlb::entry(5)));
+  EXPECT_EQ(parse(raw_list(pki::cat({kV2, kEdAlg, pki::name("ca"), this_update(), lone})), &crl),
+      GCERT_ERR_CORRUPT) << "after thisUpdate";
+  EXPECT_EQ(parse(raw_list(pki::cat({head(), lone})), &crl), GCERT_ERR_CORRUPT)
+      << "after nextUpdate";
+  ASSERT_EQ(parse(raw_list(pki::cat({head(), entries})), &crl), GCERT_OK);
+  EXPECT_EQ(parse(raw_list(pki::cat({head(), entries, lone})), &crl), GCERT_ERR_CORRUPT)
+      << "after revokedCertificates";
+}
+
+TEST(CrlParse, TheExtensionsField) {
+  GCERT_Crl crl;
+  const Bytes number = crlb::number_ext(1);
+  /* The control: [0] EXPLICIT Extensions written by hand. */
+  ASSERT_EQ(parse(list_with_wrapper(pki::tlv(0xa0, pki::tlv(0x30, number))), &crl), GCERT_OK);
+  EXPECT_TRUE(crl.crl_number_set);
+  /* RFC 5280 5.1.2.7: [0] EXPLICIT, so constructed, holding one SEQUENCE
+   * SIZE (1..MAX). */
+  EXPECT_EQ(parse(list_with_wrapper(pki::tlv(0x80, pki::tlv(0x30, number))), &crl),
+      GCERT_ERR_CORRUPT) << "a primitive [0]";
+  EXPECT_EQ(parse(list_with_wrapper(pki::tlv(0xa0, Bytes{0x02, 0x01, 0x01})), &crl),
+      GCERT_ERR_CORRUPT) << "an INTEGER in the [0]";
+  EXPECT_EQ(parse(list_with_wrapper(pki::tlv(0xa0, Bytes{0x30, 0x00})), &crl),
+      GCERT_ERR_CORRUPT) << "no extensions";
+  EXPECT_EQ(parse(list_with_wrapper(pki::tlv(0xa0, pki::tlv(0x30, pki::cat({number,
+      Bytes{0x30}})))), &crl), GCERT_ERR_CORRUPT) << "a lone tag after the last extension";
+  /* At most GCERT_X509_EXTENSIONS_MAX, as a certificate's; the count is
+   * taken before any two are compared, so the bound is LIMIT even where
+   * the extensions repeat. */
+  crlb::Crl c = ca_list();
+  for (unsigned i = 0; i < GCERT_X509_EXTENSIONS_MAX; i++) {
+    unsigned arc = 128 + i;
+    Bytes oid{0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37,
+        static_cast<unsigned char>(0x80 | (arc >> 7)), static_cast<unsigned char>(arc & 0x7f)};
+    c.extensions.push_back(pki::extension(oid, false, Bytes{0x05, 0x00}));
+  }
+  ASSERT_EQ(parse(crlb::build(c), &crl), GCERT_OK);
+  c.extensions.push_back(crlb::unknown_ext(false));
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_LIMIT);
+  c.extensions.assign(GCERT_X509_EXTENSIONS_MAX + 1, crlb::unknown_ext(false));
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_LIMIT) << "repeated";
+}
+
+TEST(CrlParse, OneExtensionsShape) {
+  /* RFC 5280 4.1: Extension ::= SEQUENCE { extnID, critical BOOLEAN DEFAULT
+   * FALSE, extnValue OCTET STRING }. Each case is the control with one part
+   * changed. */
+  crlb::Crl c = ca_list();
+  GCERT_Crl crl;
+  const Bytes oid = pki::tlv(0x06, kUnknownOid);
+  const Bytes value = pki::tlv(0x04, Bytes{0x05, 0x00});
+  c.extensions = {pki::tlv(0x30, pki::cat({oid, Bytes{0x01, 0x01, 0xff}, value}))};
+  ASSERT_EQ(parse(crlb::build(c), &crl), GCERT_OK);
+  EXPECT_TRUE(crl.unusable_critical);
+  c.extensions = {Bytes{0x02, 0x01, 0x01}};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "not a SEQUENCE";
+  c.extensions = {pki::tlv(0x30, pki::cat({oid, Bytes{0x01, 0x01, 0xff}}))};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "critical, and no extnValue";
+  c.extensions = {pki::tlv(0x30, pki::cat({oid, Bytes{0x02, 0x01, 0x01}}))};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "an extnValue that is an INTEGER";
+  c.extensions = {pki::tlv(0x30, pki::cat({oid, value, Bytes{0x05, 0x00}}))};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "a field after extnValue";
+
+  /* The same in an entry's crlEntryExtensions: the list parses, since its
+   * entries are read only when asked about, and the walk refuses it. */
+  unsigned char five = 5;
+  crlb::Entry e = crlb::entry(5);
+  e.extra = {pki::tlv(0x30, pki::cat({oid, value}))};
+  c.extensions.clear();
+  c.entries = {e};
+  Bytes der = crlb::build(c);
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_OK);
+  e.extra = {Bytes{0x02, 0x01, 0x01}};
+  c.entries = {e};
+  der = crlb::build(c);
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_ERR_CORRUPT);
+}
+
+TEST(CrlParse, KnownExtensionValues) {
+  crlb::Crl c = ca_list();
+  GCERT_Crl crl;
+  /* authorityKeyIdentifier (RFC 5280 4.2.1.1): one SEQUENCE, its
+   * keyIdentifier [0] IMPLICIT OCTET STRING, so primitive. */
+  const Bytes aki_oid{0x55, 0x1d, 0x23};
+  c.extensions = {pki::extension(aki_oid, false, Bytes{0x02, 0x01, 0x01})};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "an INTEGER";
+  c.extensions = {pki::extension(aki_oid, false,
+      pki::cat({pki::tlv(0x30, pki::tlv(0x80, kCaSki)), Bytes{0x00}}))};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "a byte after the SEQUENCE";
+  c.extensions = {pki::extension(aki_oid, false,
+      pki::tlv(0x30, pki::tlv(0xa0, pki::tlv(0x04, kCaSki))))};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "a constructed keyIdentifier";
+  /* cRLNumber and BaseCRLNumber (5.2.3, 5.2.4): one non-negative INTEGER. */
+  c.extensions = {pki::extension(Bytes{0x55, 0x1d, 0x14}, false, Bytes{0x02, 0x01, 0x80})};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "a negative cRLNumber";
+  c.extensions = {crlb::number_ext(2),
+      pki::extension(Bytes{0x55, 0x1d, 0x1b}, true, Bytes{0x02, 0x01, 0x01, 0x00})};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "a byte after BaseCRLNumber";
+  /* issuingDistributionPoint (5.2.5): distributionPoint [0] holds fullName
+   * [0] or nameRelativeToCRLIssuer [1], nothing else; onlySomeReasons [3]
+   * IMPLICIT BIT STRING, so primitive. */
+  const Bytes idp_oid{0x55, 0x1d, 0x1c};
+  c.extensions = {pki::extension(idp_oid, true,
+      pki::tlv(0x30, pki::tlv(0xa0, pki::tlv(0xa2, pki::gn_uri("http://ca.example/a.crl")))))};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "a [2] choice";
+  c.extensions = {pki::extension(idp_oid, true,
+      pki::tlv(0x30, pki::tlv(0xa3, pki::tlv(0x03, crlb::reason_bits(crlb::kKeyCompromise)))))};
+  EXPECT_EQ(parse(crlb::build(c), &crl), GCERT_ERR_CORRUPT) << "a constructed onlySomeReasons";
+  c.extensions = {pki::extension(idp_oid, true,
+      pki::tlv(0x30, pki::tlv(0x83, crlb::reason_bits(crlb::kKeyCompromise))))};
+  ASSERT_EQ(parse(crlb::build(c), &crl), GCERT_OK) << "the control";
+  EXPECT_EQ(crl.idp.only_some_reasons, crlb::kKeyCompromise);
+}
+
+TEST(CrlEntries, TheEntryShape) {
+  GCERT_Crl crl;
+  unsigned char five = 5;
+  /* The control: one entry for serial 5, written by hand. */
+  const Bytes serial{0x02, 0x01, 0x05};
+  const Bytes when = pki::utc_time(kNow - kDay);
+  const Bytes reason = pki::extension(Bytes{0x55, 0x1d, 0x15}, false, Bytes{0x0a, 0x01, 0x01});
+  Bytes der = list_with_entries(pki::tlv(0x30, pki::cat({serial, when, pki::tlv(0x30, reason)})));
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_OK);
+  EXPECT_EQ(index_of(der), GCERT_OK);
+  /* RFC 5280 5.1.2.6: each entry a SEQUENCE { userCertificate
+   * CertificateSerialNumber, revocationDate, crlEntryExtensions OPTIONAL }. */
+  der = list_with_entries(serial);
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_ERR_CORRUPT) << "an entry that is an INTEGER";
+  der = list_with_entries(pki::tlv(0x30, pki::cat({pki::tlv(0x04, Bytes{0x05}), when})));
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_ERR_CORRUPT) << "an OCTET STRING serial";
+  EXPECT_EQ(index_of(der), GCERT_ERR_CORRUPT);
+  der = list_with_entries(pki::tlv(0x30, pki::cat({serial, when, Bytes{0x02, 0x01, 0x01}})));
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_ERR_CORRUPT) << "an INTEGER for extensions";
+  der = list_with_entries(pki::tlv(0x30, pki::cat({serial, when, Bytes{0x30, 0x00}})));
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_ERR_CORRUPT) << "no extensions";
+  der = list_with_entries(pki::tlv(0x30, pki::cat({serial, when,
+      pki::tlv(0x30, pki::cat({reason, Bytes{0x30}}))})));
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_ERR_CORRUPT) << "a lone tag after them";
+  /* certificateIssuer (5.3.3): GeneralNames, one SEQUENCE of them. */
+  const Bytes ci_oid{0x55, 0x1d, 0x1d};
+  for (const Bytes & bad : {Bytes{0x02, 0x01, 0x01}, pki::tlv(0x30, Bytes{0x05, 0x00})}) {
+    crlb::Entry e = crlb::entry(5);
+    e.extra = {pki::extension(ci_oid, true, bad)};
+    crlb::Crl c = ca_list();
+    c.entries = {e};
+    der = crlb::build(c);
+    ASSERT_EQ(parse(der, &crl), GCERT_OK);
+    EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_ERR_CORRUPT);
+    EXPECT_EQ(index_of(der), GCERT_ERR_CORRUPT);
+  }
+}
+
+TEST(CrlEntries, ASerialAskedWithLeadingZeros) {
+  /* gcert_crl_contains takes the serial's octets as the caller has them; a
+   * leading zero octet, as an INTEGER's contents carry before a high bit or
+   * as a fixed-width field pads, is not part of the number. */
+  crlb::Crl c = ca_list();
+  c.entries = {crlb::entry(5), crlb::entry(0x81)};
+  Bytes der = crlb::build(c);
+  GCERT_Crl crl;
+  ASSERT_EQ(parse(der, &crl), GCERT_OK);
+  const unsigned char five[] = {0x00, 0x05};
+  const unsigned char five_wide[] = {0x00, 0x00, 0x00, 0x05};
+  const unsigned char six[] = {0x00, 0x06};
+  const unsigned char high[] = {0x00, 0x81};
+  EXPECT_EQ(gcert_crl_contains(&crl, five, sizeof five), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, five_wide, sizeof five_wide), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, high, sizeof high), GCERT_OK);
+  EXPECT_EQ(gcert_crl_contains(&crl, six, sizeof six), GCERT_ERR_MISMATCH);
+}
+
 TEST(CrlCheck, RevokedWithItsReasonAndDates) {
   World w;
   Check k;

@@ -2625,6 +2625,30 @@ TEST(RevId, AnyStoredListNamingTheSerialIsAHit) {
   }
 }
 
+TEST(RevId, TheSearchFindsEverySerialOfAGroup) {
+  /* The store answers by a binary search over each certificateIssuer group
+   * of a list, sorted by serial. With three entries in one group the search
+   * steps left, steps right, and on a match checks both neighbors for a
+   * second entry of the same serial; each serial is still found, and one
+   * between or past them is not. */
+  World w;
+  Probe p;
+  p.crl(ca_list({crlb::entry(3), crlb::entry(1), crlb::entry(2), crlb::entry(9, 8)}));
+  GCERT_RevocationId id = id_of(w);
+  for (unsigned char serial : {1, 2, 3}) {
+    id.serial[0] = serial;
+    EXPECT_EQ(p.hit(id), 1) << int(serial);
+  }
+  for (unsigned char serial : {4, 0x7f}) {
+    id.serial[0] = serial;
+    EXPECT_EQ(p.hit(id), 0) << int(serial);
+  }
+  /* removeFromCRL, reached by a step right: its neighbor, another serial,
+   * does not make it a hit. */
+  id.serial[0] = 9;
+  EXPECT_EQ(p.hit(id), 0);
+}
+
 TEST(RevId, RemoveFromCrlIsNeitherAHitNorALift) {
   World w;
   GCERT_RevocationId id = id_of(w);
