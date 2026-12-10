@@ -1434,13 +1434,13 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
 GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
     const GCERT_X509 * cert, int64_t now, const GCERT_OcspOptions * opt,
     GCERT_Revocation * out) {
-  return gcert_ocsp_check_hook(ocsp, issuer, cert, now, opt, NULL, 0, NULL, out);
+  return gcert_ocsp_check_hook(ocsp, issuer, cert, now, opt, NULL, 0, NULL, NULL, out);
 }
 
 GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
     const GCERT_X509 * cert, int64_t now, const GCERT_OcspOptions * opt,
     const GCERT_CrlCandidate * responder_cands, size_t responder_cand_count,
-    const GCERT_RevHook * hook, GCERT_Revocation * out) {
+    const GCERT_RevHook * hook, const GCERT_Allocator * alloc, GCERT_Revocation * out) {
   GCERT_RevocationPolicy p;
   GCERT_Limits lim;
   GCERT_RevocationReason why;
@@ -1538,7 +1538,7 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     size_t ncands = responder_cands != NULL ? responder_cand_count
                   : opt != NULL ? opt->responder_crl_count : 0;
     if (ncands != 0) {
-      const GCERT_Allocator * a = gcert_allocator_default();
+      const GCERT_Allocator * a = alloc != NULL ? alloc : gcert_allocator_default();
       GCERT_CrlCandidate * cands = NULL;
       GCERT_Revocation verdict;
       GCERT_CrlOptions copt;
@@ -1562,6 +1562,7 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
       }
       memset(&copt, 0, sizeof copt);
       copt.policy = &p;
+      copt.alloc = a;
       result = gcert_crl_check_hook(signer, issuer, cands != NULL ? cands : responder_cands,
           ncands, &copt, now, hook, &verdict);
       if (cands != NULL) {

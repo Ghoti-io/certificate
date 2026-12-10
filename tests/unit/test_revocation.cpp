@@ -22,7 +22,10 @@
 #include "ocsp_build.h"
 #include "crl_build.h"
 
+#include "../../src/revocation/revocation_int.h"
+
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -775,6 +778,79 @@ TEST(Ocsp6960, TheResponderOwnRevocation) {
   EXPECT_EQ(out.signer, GCERT_OCSP_SIGNER_DELEGATED);
   /* nocheck needs none of it. */
   EXPECT_EQ(check(w, w.by_responder(w.nocheck)).status, GCERT_REVOCATION_GOOD);
+}
+
+/* A delegated responder's own CRL check takes the allocator it is given:
+ * a path check hands down its caller's (GCERT_RevocationCheck::alloc),
+ * which is where its working memory comes from. The candidate list made
+ * from GCERT_OcspOptions::responder_crls, and the CRL check's own memory,
+ * came from the default allocator whatever the caller passed. Every
+ * allocation is counted, each in turn fails with OOM and nothing left
+ * allocated, and the answer is the one given with no allocator. */
+TEST(Ocsp6960, TheResponderOwnCrlCheckUsesTheGivenAllocator) {
+  World w;
+  Bytes ca_name(w.ca.x.subject, w.ca.x.subject + w.ca.x.subject_len);
+  Bytes clean = ocspb::crl(ca_name, w.k.ca, {Bytes{0x7f}});
+  GCERT_Crl clean_crl;
+  ASSERT_EQ(gcert_crl_parse(clean.data(), clean.size(), nullptr, &clean_crl), GCERT_OK);
+  const GCERT_Crl * one[1] = {&clean_crl};
+  GCERT_OcspOptions opt = options();
+  opt.responder_crls = one;
+  opt.responder_crl_count = 1;
+  Built b(w.by_responder(w.checked));
+  struct Count {
+    size_t calls = 0, fail_at = 0, live = 0;
+  };
+  GCERT_Allocator a;
+  a.malloc_fn = [](void * ctx, size_t n) -> void * {
+    auto * c = static_cast<Count *>(ctx);
+    if (++c->calls == c->fail_at) return nullptr;
+    void * q = std::malloc(n == 0 ? 1 : n);
+    c->live += q != nullptr;
+    return q;
+  };
+  a.calloc_fn = [](void * ctx, size_t m, size_t n) -> void * {
+    auto * c = static_cast<Count *>(ctx);
+    if (++c->calls == c->fail_at) return nullptr;
+    void * q = std::calloc(m == 0 ? 1 : m, n == 0 ? 1 : n);
+    c->live += q != nullptr;
+    return q;
+  };
+  a.realloc_fn = [](void * ctx, void * old, size_t n) -> void * {
+    auto * c = static_cast<Count *>(ctx);
+    if (++c->calls == c->fail_at) return nullptr;
+    void * q = std::realloc(old, n == 0 ? 1 : n);
+    c->live += q != nullptr && old == nullptr;
+    return q;
+  };
+  a.free_fn = [](void * ctx, void * q) {
+    auto * c = static_cast<Count *>(ctx);
+    c->live -= q != nullptr;
+    std::free(q);
+  };
+
+  GCERT_Revocation plain;
+  ASSERT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, &plain), GCERT_OK);
+  ASSERT_EQ(plain.status, GCERT_REVOCATION_GOOD);
+  Count c;
+  a.ctx = &c;
+  GCERT_Revocation out;
+  ASSERT_EQ(gcert_ocsp_check_hook(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, nullptr, 0, nullptr,
+      &a, &out), GCERT_OK);
+  EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(out.expires, plain.expires);
+  const size_t calls = c.calls;
+  EXPECT_GE(calls, 2u) << "the candidate list and the CRL check's own memory";
+  EXPECT_EQ(c.live, 0u);
+  for (size_t at = 1; at <= calls; at++) {
+    Count f;
+    f.fail_at = at;
+    a.ctx = &f;
+    EXPECT_EQ(gcert_ocsp_check_hook(&b.ocsp, &w.ca.x, &w.leaf.x, kNow, &opt, nullptr, 0, nullptr,
+        &a, &out), GCERT_ERR_OOM) << at;
+    EXPECT_NE(out.status, GCERT_REVOCATION_GOOD) << at;
+    EXPECT_EQ(f.live, 0u) << at;
+  }
 }
 
 TEST(Ocsp6960, TheResponderOnADelta) {

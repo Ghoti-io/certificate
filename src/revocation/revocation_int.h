@@ -70,14 +70,16 @@ GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * is
     const GCERT_CrlCandidate * crls, size_t count, const GCERT_CrlOptions * opt,
     int64_t now, const GCERT_RevHook * hook, GCERT_Revocation * out);
 
-/* gcert_ocsp_check, with @p hook (NULL: verify directly). When
+/* gcert_ocsp_check, with @p hook (NULL: verify directly) and @p alloc (NULL:
+ * gcert_allocator_default), which a delegated responder's own CRL check
+ * allocates from: a path check passes its caller's. When
  * @p responder_cands is not NULL, a delegated responder's own revocation is
  * judged over those candidates (indexed where they have an index) instead of
  * GCERT_OcspOptions::responder_crls. */
 GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
     const GCERT_X509 * cert, int64_t now, const GCERT_OcspOptions * opt,
     const GCERT_CrlCandidate * responder_cands, size_t responder_cand_count,
-    const GCERT_RevHook * hook, GCERT_Revocation * out);
+    const GCERT_RevHook * hook, const GCERT_Allocator * alloc, GCERT_Revocation * out);
 
 #ifdef __cplusplus
 }

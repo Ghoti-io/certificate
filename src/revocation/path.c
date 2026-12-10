@@ -644,7 +644,7 @@ static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X50
   }
   c->item_limited = 0;
   r = gcert_ocsp_check_hook(&rec->ocsp, issuer, cert, c->now, &opt, cands, ncands, &c->hook,
-      &it->r);
+      c->alloc, &it->r);
   it->limited = c->item_limited;
   it->source = source_of(&it->r, channel);
   /* Usable for this path, so worth keeping if it was fetched: a response
