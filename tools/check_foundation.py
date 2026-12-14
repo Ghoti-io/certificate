@@ -38,6 +38,7 @@ CONTAINERFILE = ROOT / "tools" / "oracle" / "containers" / "openssl" / "Containe
 DEBIAN_DIGEST = (
     "sha256:7792b1f7702a86946cd518db72b6a407302c3e9bc1635634368b878189e8221c")
 OPENSSL_APT = "openssl=3.5.7-1~deb13u2"
+SNAPSHOT = "ARG SNAPSHOT=20260918T000000Z"
 IMAGE = "localhost/ghoti-certificate-oracle-openssl:3.5.7"
 
 FOUNDATION = {
@@ -289,7 +290,7 @@ def main():
             fail("%s is not in the vector MANIFEST" % row["vectors"])
 
     text = CONTAINERFILE.read_text(encoding="utf-8")
-    for needle in (DEBIAN_DIGEST, OPENSSL_APT, "LANG=C.UTF-8",
+    for needle in (DEBIAN_DIGEST, OPENSSL_APT, SNAPSHOT, "LANG=C.UTF-8",
             "trixie-security"):
         if needle not in text:
             fail("Containerfile does not pin %s" % needle)

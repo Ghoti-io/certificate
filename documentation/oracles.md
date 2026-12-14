@@ -54,14 +54,14 @@ container or on the host (`GHOTI_ORACLE_MODE=host`).
 | What | Pin |
 | --- | --- |
 | Base | `docker.io/library/debian:13-slim` at `sha256:7792b1f7702a86946cd518db72b6a407302c3e9bc1635634368b878189e8221c` |
-| Package | `openssl=3.5.7-1~deb13u2`, from the `trixie-security` suite the base image already lists. Main may still be on an older openssl, and an unpinned install would take it. |
+| Archive | `snapshot.debian.org` at `20260918T000000Z`: `trixie`, `trixie-updates` and `trixie-security`. A snapshot does not move, so the package pin goes on resolving. |
+| Package | `openssl=3.5.7-1~deb13u2`, a `trixie-security` revision. Main may still be on an older openssl, and an unpinned install would take it. |
 | Reported version | `OpenSSL 3.5.7` followed by a space. `OpenSSL 3.5.70` does not match. |
 
 This is the same OpenSSL as `security`'s image, on purpose: two libraries that
-each judge a parser by it should be asking one reference. The apt pin stops
-resolving when the archive drops that revision. That failure is the pin
-working: the alternative is an oracle that moved and a diff that changed
-meaning with it.
+each judge a parser by it should be asking one reference. Raising the pin is
+deliberate, and moves the snapshot with it: an oracle that moved on its own
+would change the meaning of a difference.
 
 ## What `check-oracle` runs
 
