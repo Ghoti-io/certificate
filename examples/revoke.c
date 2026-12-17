@@ -157,6 +157,9 @@ static const char * why(GCERT_RevocationReason r) {
       return "signer";
     case GCERT_REVOCATION_SIGNER_UNCHECKED:
       return "signer-unchecked";
+    case GCERT_REVOCATION_LIMIT:
+      /* The path check's reason only; named so that the switch is whole. */
+      return "limit";
   }
   return "?";
 }
