@@ -32,12 +32,17 @@ import shutil
 import subprocess
 import sys
 
+import lifetime
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 IMAGES = os.path.join(HERE, "containers", "IMAGES")
 
 MODE = os.environ.get("GHOTI_ORACLE_MODE", "container")
 ENGINE = os.environ.get("GHOTI_CONTAINER_ENGINE", "docker")
+# The most a reference's container lives, enforced inside it (lifetime.py): far
+# past any gate's use of one, so it ends only a container nothing else will.
+LIFETIME = 3600
 
 
 class OracleUnavailable(Exception):
@@ -153,12 +158,12 @@ def command(name, argv=None, scratch=None):
     if MODE == "host":
         return list(inner)
     image = pins()[name][0]
-    argv_out = [ENGINE, "run", "--rm", "-i",
+    opts = ["-i",
             "--network", "none",
             "--volume", "%s:%s:ro" % (ROOT, ROOT)]
     for path in ([scratch] if isinstance(scratch, str) else (scratch or [])):
-        argv_out += ["--volume", "%s:%s:rw" % (path, path)]
-    return argv_out + ["--workdir", ROOT, image] + list(inner)
+        opts += ["--volume", "%s:%s:rw" % (path, path)]
+    return lifetime.command(ENGINE, image, inner, LIFETIME, opts + ["--workdir", ROOT])
 
 
 def version(name):

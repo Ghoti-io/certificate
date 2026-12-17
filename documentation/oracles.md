@@ -63,6 +63,15 @@ each judge a parser by it should be asking one reference. Raising the pin is
 deliberate, and moves the snapshot with it: an oracle that moved on its own
 would change the meaning of a difference.
 
+The container engine, not the gate, owns a running reference, so a gate that is
+killed would leave it running. Each container therefore runs with `--init`,
+its command under `timeout --signal=KILL`, and `tools/oracle/lifetime.py`
+removes by name the ones a gate registered when it exits or gets SIGTERM or
+SIGINT. `make test` checks without an engine that the two safeguards' plants
+still apply; `make check-container-lifetime` kills a harness holding a
+container, requires the container to go, and removes each safeguard in turn to
+see that control fail.
+
 ## What `check-oracle` runs
 
 `GHOTI_ORACLE_REQUIRED=1`, so a missing runtime, a missing image, or a probe
