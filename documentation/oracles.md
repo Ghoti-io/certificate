@@ -42,6 +42,12 @@ make oracle-build
 make check-oracle
 ```
 
+The gate runs under a rootful engine or a rootless one. The reference writes
+keys into a scratch directory that the gate then reads, and OpenSSL makes a
+private key readable by its owner only, so `oracle_env.py` first has the
+container write one file and looks at its owner: when it is not the caller,
+every later run is given `--user` with the caller's ids.
+
 `oracle-build` uses `docker build`. The tag is local. `oracle_env.py` does
 not pull an image whose name starts with `localhost/`; a missing image is
 an error that names `make oracle-build`.

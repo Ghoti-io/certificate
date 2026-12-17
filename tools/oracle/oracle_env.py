@@ -31,6 +31,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import lifetime
 
@@ -145,6 +146,44 @@ ALIAS = dict(
     if "=" in pair)
 
 
+def _as_caller(image):
+    """The `--user` arguments, if any, that make a container's files ours.
+
+    A rootful engine runs the image as root, so a file the reference writes
+    into a scratch directory is root's: the gate cannot write it again, and a
+    private key written there, which OpenSSL makes readable by its owner only,
+    cannot be read. `--user` fixes that. A rootless engine already maps the
+    container's root to the caller, and there the same `--user` would name a
+    subordinate uid that cannot write the scratch directory at all. Neither
+    the engine's name nor its command line says which it is, so it is asked:
+    write a file and see whose it is.
+    """
+    if not hasattr(os, "getuid"):
+        return []
+    key = ("user", image)
+    if key in _cache:
+        return _cache[key]
+    scratch = tempfile.mkdtemp(prefix="gcert-owner-")
+    try:
+        made = os.path.join(scratch, "owner")
+        finished = subprocess.run(lifetime.command(ENGINE, image,
+            ["touch", made], LIFETIME, ["--network", "none",
+                "--volume", "%s:%s:rw" % (scratch, scratch)]),
+            capture_output=True, text=True)
+        if finished.returncode != 0 or not os.path.exists(made):
+            raise OracleUnavailable(
+                "%s cannot write a file into a mounted directory (exit %s)\n%s"
+                % (ENGINE, finished.returncode, finished.stderr.strip()))
+        if os.stat(made).st_uid == os.getuid():
+            flags = []
+        else:
+            flags = ["--user", "%d:%d" % (os.getuid(), os.getgid())]
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    _cache[key] = flags
+    return flags
+
+
 def command(name, argv=None, scratch=None):
     """The argv prefix that runs `name`'s reference.
 
@@ -158,7 +197,7 @@ def command(name, argv=None, scratch=None):
     if MODE == "host":
         return list(inner)
     image = pins()[name][0]
-    opts = ["-i",
+    opts = ["-i"] + _as_caller(image) + [
             "--network", "none",
             "--volume", "%s:%s:ro" % (ROOT, ROOT)]
     for path in ([scratch] if isinstance(scratch, str) else (scratch or [])):
