@@ -14,3 +14,9 @@ docs
 
 # The PKITS suite, downloaded and checked by tools/pkits/fetch.sh
 tools/pkits/data
+
+# What tools/make-revocation-fixtures.sh --keep-keys and --keep-index add to
+# its output directory: private keys, their certificates and the CA's database.
+# The tracked fixtures there are the .der files only.
+tests/data/certs/rev-*.pem
+tests/data/certs/rev-index.txt

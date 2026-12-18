@@ -29,7 +29,7 @@
 #                    be asked for the list
 #   --client-auth    give the leaves extendedKeyUsage = clientAuth, for use
 #                    as client certificates
-#   --keep-keys      also write each certificate as rev-NAME.pem and its
+#   --keep-keys      also write (never counted in the fixtures reported) each certificate as rev-NAME.pem and its
 #                    private key as rev-NAME.key.pem (unencrypted), for ca,
 #                    good, revoked, unknown, responder, nocheck, plain and
 #                    foreign: what a live responder is run with
@@ -57,9 +57,18 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-case "$OCSP_URL$CRL_URL" in
-  *[[:space:]]*) echo "a URL may not contain whitespace" >&2; exit 2 ;;
-esac
+# A URL goes into an OpenSSL configuration file, where $ expands a variable,
+# a comma ends a value and a semicolon, quote, backslash or # means something
+# else again. Only what a URL needs and the file leaves alone is accepted.
+for u in "$OCSP_URL" "$CRL_URL"; do
+  case "$u" in
+    *[[:space:]]*) echo "a URL may not contain whitespace" >&2; exit 2 ;;
+  esac
+  if printf '%s' "$u" | grep -q '[^]A-Za-z0-9._~:/?&=%+@[-]'; then
+    echo "a URL may contain only letters, digits and these: . _ ~ : / ? & = % + @ [ ] -" >&2
+    exit 2
+  fi
+done
 
 OUT="${1:-tests/data/certs}"
 TMP="$(mktemp -d)"
@@ -68,7 +77,8 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 cd "$TMP"
 
-der() { openssl x509 -in "$1" -outform der -out "$OUT/$2"; }
+FIXTURES=0
+der() { openssl x509 -in "$1" -outform der -out "$OUT/$2"; FIXTURES=$((FIXTURES + 1)); }
 q() { "$@" >/dev/null 2>&1; }
 
 # What the options add to the leaves' extensions: nothing unless asked.
@@ -193,11 +203,16 @@ der plain.pem rev-plain-responder.der
 der foreign.pem rev-foreign-responder.der
 der unknown.pem rev-unknown.der
 openssl crl -in ca.crl.pem -outform der -out "$OUT/rev-ca.crl"
+FIXTURES=$((FIXTURES + 1))
 for r in ocsp-good ocsp-revoked ocsp-delegated ocsp-plain-delegate ocsp-other-signed ocsp-good-sha1 \
     ocsp-foreign ocsp-unknown ocsp-delegated-certs ocsp-nocheck ocsp-good-sha384 ocsp-good-no-nonce; do
   cp "$r.resp" "$OUT/rev-$r.der"
+  FIXTURES=$((FIXTURES + 1))
 done
 if [ "$KEEP_KEYS" = 1 ]; then
+  # Nothing private is ever written with another user's access: the mask
+  # is closed before the first key is copied, not the mode fixed after.
+  umask 077
   for n in good revoked unknown responder nocheck plain foreign; do
     cp "$n.pem" "$OUT/rev-$n.pem"
     cp "$n.key" "$OUT/rev-$n.key.pem"
@@ -209,4 +224,4 @@ fi
 if [ "$KEEP_INDEX" = 1 ]; then
   cp demoCA/index.txt "$OUT/rev-index.txt"
 fi
-echo "wrote $(ls "$OUT"/rev-* | wc -l) revocation fixtures to $OUT"
+echo "wrote $FIXTURES revocation fixtures to $OUT"
