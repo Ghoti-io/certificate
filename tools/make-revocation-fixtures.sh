@@ -19,8 +19,47 @@
 # dates from what they parse and choose the instant from those, so nothing
 # here expires and a rerun does not break them. Lifetimes are a century.
 #
-# Usage: tools/make-revocation-fixtures.sh [outdir]   (default tests/data/certs)
+# Options, all off by default (the output without them is what the tests
+# read, and does not change), each additive:
+#   --ocsp-url URL   give the leaves an authorityInfoAccess with an OCSP URI
+#                    of URL (RFC 5280 section 4.2.2.1), so that a live
+#                    responder at URL can be asked about them
+#   --crl-url URL    give the leaves a crlDistributionPoints with a URI of
+#                    URL (section 4.2.1.13), so that a live server at URL can
+#                    be asked for the list
+#   --client-auth    give the leaves extendedKeyUsage = clientAuth, for use
+#                    as client certificates
+#   --keep-keys      also write each certificate as rev-NAME.pem and its
+#                    private key as rev-NAME.key.pem (unencrypted), for ca,
+#                    good, revoked, unknown, responder, nocheck, plain and
+#                    foreign: what a live responder is run with
+#   --keep-index     also write the CA's database as rev-index.txt, with
+#                    `rev-revoked` revoked in it, for `openssl ocsp -index`
+#
+# Usage: tools/make-revocation-fixtures.sh [options] [outdir]
+#        (default outdir tests/data/certs)
 set -eu
+
+OCSP_URL=
+CRL_URL=
+CLIENT_AUTH=0
+KEEP_KEYS=0
+KEEP_INDEX=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ocsp-url) [ $# -ge 2 ] || { echo "--ocsp-url needs a URL" >&2; exit 2; }; OCSP_URL=$2; shift 2 ;;
+    --crl-url) [ $# -ge 2 ] || { echo "--crl-url needs a URL" >&2; exit 2; }; CRL_URL=$2; shift 2 ;;
+    --client-auth) CLIENT_AUTH=1; shift ;;
+    --keep-keys) KEEP_KEYS=1; shift ;;
+    --keep-index) KEEP_INDEX=1; shift ;;
+    --) shift; break ;;
+    -*) echo "unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+case "$OCSP_URL$CRL_URL" in
+  *[[:space:]]*) echo "a URL may not contain whitespace" >&2; exit 2 ;;
+esac
 
 OUT="${1:-tests/data/certs}"
 TMP="$(mktemp -d)"
@@ -31,6 +70,15 @@ cd "$TMP"
 
 der() { openssl x509 -in "$1" -outform der -out "$OUT/$2"; }
 q() { "$@" >/dev/null 2>&1; }
+
+# What the options add to the leaves' extensions: nothing unless asked.
+LEAF_EXT=
+[ -z "$OCSP_URL" ] || LEAF_EXT="${LEAF_EXT}authorityInfoAccess = OCSP;URI:$OCSP_URL
+"
+[ -z "$CRL_URL" ] || LEAF_EXT="${LEAF_EXT}crlDistributionPoints = URI:$CRL_URL
+"
+[ "$CLIENT_AUTH" = 0 ] || LEAF_EXT="${LEAF_EXT}extendedKeyUsage = clientAuth
+"
 
 mkdir demoCA
 : > demoCA/index.txt
@@ -56,6 +104,7 @@ unique_subject = no
 commonName = supplied
 [v3_leaf]
 basicConstraints = CA:FALSE
+$LEAF_EXT
 [v3_responder]
 basicConstraints = CA:FALSE
 extendedKeyUsage = OCSPSigning
@@ -148,4 +197,16 @@ for r in ocsp-good ocsp-revoked ocsp-delegated ocsp-plain-delegate ocsp-other-si
     ocsp-foreign ocsp-unknown ocsp-delegated-certs ocsp-nocheck ocsp-good-sha384 ocsp-good-no-nonce; do
   cp "$r.resp" "$OUT/rev-$r.der"
 done
+if [ "$KEEP_KEYS" = 1 ]; then
+  for n in good revoked unknown responder nocheck plain foreign; do
+    cp "$n.pem" "$OUT/rev-$n.pem"
+    cp "$n.key" "$OUT/rev-$n.key.pem"
+  done
+  cp ca.pem "$OUT/rev-ca.pem"
+  cp ca.key "$OUT/rev-ca.key.pem"
+  chmod 600 "$OUT"/rev-*.key.pem
+fi
+if [ "$KEEP_INDEX" = 1 ]; then
+  cp demoCA/index.txt "$OUT/rev-index.txt"
+fi
 echo "wrote $(ls "$OUT"/rev-* | wc -l) revocation fixtures to $OUT"
