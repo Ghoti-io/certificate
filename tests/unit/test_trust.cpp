@@ -222,6 +222,43 @@ TEST(Trust, FilesPemAndDer) {
   std::remove(der_path.c_str());
 }
 
+/* OpenSSL writes a certificate with trust settings of its own, which may
+ * reject it for every use, under the label TRUSTED CERTIFICATE. This library
+ * does not read those settings, so it must not take the certificate as an
+ * anchor without them. */
+TEST(Trust, ATrustedCertificateBlockIsNotAnAnchor) {
+  Bytes a = pki::root("a", pki::key(11));
+  Bytes b = pki::root("b", pki::key(12));
+  Bytes between = pki::root("between", pki::key(13));
+  const std::string pem = pem_of(a) + pem_of(between, "TRUSTED CERTIFICATE") + pem_of(b);
+  const std::string path = write_file("trusted", pem.data(), pem.size());
+  auto anchor = [](GCERT_TrustStore * s, const Bytes & der) {
+    GCERT_X509 x;
+    size_t n = 0;
+    EXPECT_EQ(gcert_x509_parse(der.data(), der.size(), &x), GCERT_OK);
+    /* A root is its own issuer. */
+    EXPECT_EQ(gcert_trust_find_issuers(s, &x, nullptr, 0, &n), GCERT_OK);
+    return n;
+  };
+  for (int from_file = 0; from_file < 2; from_file++) {
+    Store st;
+    size_t added = 99;
+    size_t skipped = 99;
+    if (from_file) {
+      ASSERT_EQ(gcert_trust_add_file(st.s, path.c_str(), &added, &skipped), GCERT_OK);
+    } else {
+      ASSERT_EQ(gcert_trust_add_pem(st.s, pem.data(), pem.size(), &added, &skipped), GCERT_OK);
+    }
+    EXPECT_EQ(added, 2u) << from_file;
+    EXPECT_EQ(skipped, 0u) << "another label is passed over, not counted: " << from_file;
+    EXPECT_EQ(gcert_trust_count(st.s), 2u) << from_file;
+    EXPECT_EQ(anchor(st.s, a), 1u) << from_file;
+    EXPECT_EQ(anchor(st.s, b), 1u) << from_file;
+    EXPECT_EQ(anchor(st.s, between), 0u) << from_file;
+  }
+  std::remove(path.c_str());
+}
+
 /* A bundle of BEGIN lines without an END costs its own length, not that
  * times the number of lines. */
 TEST(Trust, ABundleOfUnendedBlocksIsReadInLinearTime) {
