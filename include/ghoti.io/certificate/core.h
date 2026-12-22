@@ -212,10 +212,11 @@ typedef struct GCERT_Limits {
   /**
    * Most bytes one ::GCERT_RevocationStore holds: each entry's DER, and a
    * CRL's index beside it. Default ::GCERT_STORE_BYTES_DEFAULT; 0 means the
-   * default. An entry that does not fit makes room by evicting fetched
-   * entries, least recently used first; an entry the caller loaded is never
-   * evicted, so adding one past the bound is ::GCERT_ERR_LIMIT, and so is
-   * any entry when only loaded entries are left to evict.
+   * default. An entry that does not fit makes room by evicting expired
+   * entries, then fetched ones, least recently used first; an entry the
+   * caller loaded is never evicted before it expires, so adding one past the
+   * bound is ::GCERT_ERR_LIMIT, and so is any entry when only loaded entries
+   * in force are left to evict.
    */
   uint32_t max_store_bytes;
   /**

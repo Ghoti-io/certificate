@@ -61,6 +61,14 @@ typedef struct GCERT_CrlEntry {
 GCERT_Result gcert_crl_entry_next(const GCERT_Crl * crl, size_t * cursor,
     const unsigned char ** carry, size_t * carry_len, GCERT_CrlEntry * out);
 
+/* Whether a revocation for @p reason (a CRLReason, or
+ * GCERT_REVOCATION_NO_REASON) is permanent, so that it still holds once the
+ * evidence for it is stale. RFC 5280 defines two reasons that are not:
+ * certificateHold, which a CA may lift, and removeFromCRL, which is the
+ * lifting. A CRL entry with no reasonCode is a revocation for an unspecified
+ * reason (5.3.1), which cannot be lifted. */
+int gcert_crl_reason_permanent(int reason);
+
 /** What a lookup found, and what the walk saw on the way. */
 typedef struct GCERT_CrlLookup {
   int found;                      /* an entry for the certificate */
@@ -83,10 +91,22 @@ GCERT_Result gcert_crl_lookup(const GCERT_Crl * crl, const GCERT_CrlIndex * inde
 /* Whether @p index (@p crl's) may list @p serial (a magnitude) as revoked,
  * for any issuer: 1 when an entry for that serial, with any reason but
  * removeFromCRL (8), is in a certificateIssuer group, or in the list's own
- * issuer's group when @p list_issuer. One binary search per group. Without a
- * usable index, 1. */
+ * issuer's group when @p list_issuer. With @p permanent_only (a stale list),
+ * only a gcert_crl_reason_permanent entry counts. One binary search per
+ * group. Without a usable index, 1. */
 int gcert_crl_index_may_list(const GCERT_Crl * crl, const GCERT_CrlIndex * index,
-    int list_issuer, const unsigned char * serial, size_t serial_len);
+    int list_issuer, int permanent_only, const unsigned char * serial, size_t serial_len);
+
+/* Whether any entry of the indexed list is a permanent revocation, and none
+ * carries a critical extension not understood, so that the list still says
+ * something once it is stale. 0 for NULL. */
+int gcert_crl_index_has_permanent(const GCERT_CrlIndex * index);
+
+/* Whether the delta @p d updates the complete list @p l as far as their
+ * extensions say (RFC 5280 6.3.3 (c)): the same issuingDistributionPoint and
+ * authorityKeyIdentifier, a base no newer than @p l, and a cRLNumber above
+ * @p l's. The issuers are the caller's to compare. */
+int gcert_crl_delta_fits(const GCERT_Crl * d, const GCERT_Crl * l);
 
 /* The memory @p index holds, in bytes; 0 for NULL. */
 size_t gcert_crl_index_bytes(const GCERT_CrlIndex * index);

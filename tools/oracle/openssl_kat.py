@@ -2077,8 +2077,18 @@ def diff_crls(binary, scratch, pki, declared):
         theirs, theirs_text = verdict_theirs(
             built_when, built_pem("root.der"), [built_pem(f) for f in path_f[:-1] + pool_f],
             [built_pem(f) for f in lists_f], built_pem(path_f[-1]))
+        # A list that is only expired: OpenSSL must be answering for the
+        # expiry, or its agreement says nothing about it.
+        if label in ("stale list, keyCompromise", "stale list, no reason", "stale list, hold",
+                     "stale list, another certificate") and \
+                "CRL has expired" not in theirs_text:
+            sys.stderr.write("crl built %s: OpenSSL does not call the list expired\n%s\n"
+                             % (label, theirs_text))
+            raise SystemExit(1)
         if ours == theirs:
             declared.agree()
+        elif label == "stale list, hold" and ours == "unusable" and theirs == "revoked":
+            declared.differ("stale-crl-hold", label)
         elif label == "delta, no freshestCRL" and theirs == "good":
             declared.differ("delta-without-freshest", label)
         else:
@@ -2180,6 +2190,12 @@ def diff_revocation():
             # reads one it is handed (GCERT_RevocationPolicy::use_deltas);
             # OpenSSL reads a delta only when freshestCRL points at deltas.
             "delta-without-freshest": "a delta offered without freshestCRL: read, or ignored",
+            # An expired list that has the certificate on hold. A CA may
+            # have lifted the hold since (RFC 5280 5.3.1), so this library
+            # calls the list no evidence. `openssl verify` reports both that
+            # the list has expired and that the certificate is revoked,
+            # whatever the reason.
+            "stale-crl-hold": "a hold on an expired list: unusable, or expired and revoked",
         })
 
         def crl_theirs(leaf, crl_pem):

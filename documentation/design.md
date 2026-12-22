@@ -90,8 +90,9 @@ together by one `gcert_crl_check`, and then again with the fetched lists.
 A fresh good staple therefore cannot hide a revocation the caller already
 loaded. Signature results are remembered, so the extra cost is at most one
 verification per piece of evidence. **Any usable revoked answer wins**
-over every good one. Among several revoked answers the earliest revocation
-wins, then the lesser reason code, then the earlier invalidity date. Among
+over every good one. Among several revoked answers a permanent one wins over
+a certificateHold, then one from fresh evidence over one from stale, then the
+earliest revocation, then the lesser reason code, then the earlier invalidity date. Among
 good ones the answer that expires last wins. Among unusable ones the most
 actionable reason wins: a responder or CRL issuer whose own status is
 unchecked first, since a fetch repairs it. Ties go to the source
@@ -108,6 +109,59 @@ never depends on the order the caller passed it in.
 - `GCERT_PATH_UNCHECKED_HARD`, or `GCERT_PATH_UNCHECKED_SOFT` under soft
   fail, when any certificate in scope has no usable answer;
 - `GCERT_PATH_CHECKED` otherwise.
+
+**A permanent revocation does not expire with the evidence that states it.**
+A list or a response past its nextUpdate is no evidence that a certificate is
+good: something may have happened since. But nothing that happens later undoes
+a permanent revocation. RFC 5280 3.3 says an entry MUST NOT be removed from
+the CRL until it appears on one regularly scheduled CRL issued beyond the
+revoked certificate's validity period, and 5.3.1 defines one state that is
+lifted, certificateHold. Passing a stale list over therefore turns a
+certificate its issuer has revoked into one merely unchecked, which a soft-fail
+policy accepts, and a list goes stale exactly when an attacker can keep its
+successor from arriving. So stale evidence that passes every other check
+(signature, the signer's authority and its own path and status, scope,
+critical extensions) refuses the certificate it revokes, and does nothing
+else. The rules:
+
+- **On a CRL, any entry but certificateHold and removeFromCRL is permanent**,
+  one without a reasonCode included: 5.3.1 makes absence mean unspecified.
+  A stale hold is no evidence, since it may have been lifted. A list that is
+  not yet valid stays unusable for everything.
+- **Deltas.** A stale complete list's entry is lifted by a fresh delta that
+  qualifies for it and says removeFromCRL. A stale delta's permanent
+  revocation counts beside the complete list it updates, unless a fresh delta
+  at least as new is there; its removeFromCRL lifts nothing, because leaving
+  a hold in place is the safe reading of a delta that may itself have been
+  overtaken. A delta with no complete list beside it answers nothing, fresh
+  or stale.
+- **An OCSP response must state the reason.** RFC 6960 2.2 lets revoked mean
+  either permanently revoked or on hold, 4.2.1 makes revocationReason
+  OPTIONAL, and nothing says what its absence means. RFC 6960 2.2 also has
+  responders answer revoked, with certificateHold, for certificates that were
+  never issued. So a stale response without a reason may be a hold since
+  lifted, and stays unusable; one that names a permanent reason counts.
+- **It never makes anything good.** Stale evidence covers no reason and is
+  never the reason a certificate is accepted.
+- **Beside fresh good evidence it still refuses.** The rule that any revoked
+  answer wins holds, for the same reason: good means only that no revocation
+  is known to that responder (RFC 6960 2.2), and a permanent revocation
+  cannot have been withdrawn. The one thing that replaces a list is a newer
+  one of the same issuer, scope and key that could decide itself, as step 4
+  under "CRLs" has it: an issuer that signs a current list without the entry
+  (a certificate past its validity, or an entry made in error) has spoken
+  later in the same place.
+- **A stale staple is still unsatisfactory** (RFC 6066 section 8), whatever
+  it says, with `GCERT_REVOCATION_STALE` as its reason. When it states a
+  permanent revocation the certificate is also revoked, which is the more
+  severe verdict.
+- **The same rule reads the lists about a signer.** A CRL issuer or a
+  delegated responder revoked for good on a stale list is revoked.
+
+`stale` on the result and on the outcome says that the revocation reported
+rests on such evidence, and `expires` is then in the past. When fresh and
+stale evidence both revoke, the fresh is reported and `stale` is 0. A caller
+that sees `stale` has let its evidence lapse.
 
 Each outcome carries its status, the reason when it is unusable, the source
 of the deciding answer, the revocation time, reason code and invalidity
@@ -210,7 +264,8 @@ Insertion does not authenticate. An entry is checked against an issuer the
 first time a check uses it, and the result is remembered for that entry and
 that issuer key (the SHA-256 of its SubjectPublicKeyInfo), at most eight
 keys an entry, so a list used by many checks is verified once. It is not
-stored, with no error, when it is already expired, or when the same bytes
+stored, with no error, when it is already expired and states no permanent
+revocation, or when the same bytes
 are held (a loaded add of a fetched entry makes it loaded).
 
 **Superseding waits for verification.** Because insertion does not
@@ -219,9 +274,12 @@ is kept beside the others of its issuer and scope, within the bounds. The
 scope is the issuer, the issuingDistributionPoint's bytes, the
 authorityKeyIdentifier, and for a delta its BaseCRLNumber. When a check has
 verified two lists of one issuer and scope against the same issuer key, the
-one with the lesser cRLNumber leaves the store, unless it is loaded and the
-other fetched: a fetched list never displaces a loaded one, and a list's
-origin is never handed to another. A forged list with a greater cRLNumber,
+one with the lesser cRLNumber leaves the store, once the other is in force
+and if no critical extension makes it unusable. Those are the lists the check
+takes for the current one; anything less would let a list that cannot decide
+remove one that can. A fetched list never displaces a loaded one that has not
+expired, and a list's origin is never handed to another. A complete list in
+force also displaces an expired delta it is at least as new as. A forged list with a greater cRLNumber,
 added directly, therefore never verifies and never displaces the genuine
 one, which goes on deciding. Lists without a cRLNumber never supersede one
 another, and responses never do: two responses for one certificate are both
@@ -230,7 +288,7 @@ kept and both read.
 **What the path check stores.** A fetched answer goes into the store only
 when its own check made it usable for the path: good or revoked, signed by
 a signer that was accepted (with its own path built, for a CRL issuer), in
-scope, fresh, and, for OCSP, with a nonce that matched. One refused for
+scope, fresh or the source of a permanent revocation, and, for OCSP, with a nonce that matched. One refused for
 any of those is never stored, so a response refused for its nonce cannot be
 accepted from the store on the next call, where no nonce is compared.
 Answers are stored in an order sorted by their bytes, so the store's
@@ -258,18 +316,26 @@ store's mutex.
 An entry expires at its nextUpdate plus `GCERT_REVOCATION_SKEW_DEFAULT`,
 or, with no nextUpdate, at its thisUpdate plus
 `GCERT_REVOCATION_MAX_AGE_DEFAULT`; each response key expires at its own
-SingleResponse's time. A lookup never returns an expired entry, and
-`gcert_revstore_expire` drops them. A check still judges freshness by its
+SingleResponse's time. A lookup passes over an expired entry and
+`gcert_revstore_expire` drops it, unless it states a permanent revocation: a
+list with such an entry, a response key that says revoked with a permanent
+reason, or a complete list that a held delta needs to state one. Those stay
+until a newer list displaces them or they are evicted, so that a check reads
+from the store what it would read from the caller's hands. A check still judges freshness by its
 own policy. It never remembers that an answer was unavailable, so there is
 no negative caching: a failed fetch is the caller's to retry.
 
 **Bounds.** The bounds are `GCERT_Limits::max_store_bytes` (256 MiB, the
-DER plus each list's index) and `max_store_entries` (65,536). Fetched
-entries are evicted least recently used to make room; a lookup counts as a
-use. Loaded entries are never evicted. When loaded entries alone fill the
-store, adding anything is `GCERT_ERR_LIMIT`. Eviction runs only when
-evicting every fetched entry would make enough room, so a refused add
-evicts nothing.
+DER plus each list's index) and `max_store_entries` (65,536). Room is made
+from expired entries first, loaded or fetched (those with nothing left to
+say, then those kept for a permanent revocation), then from fetched ones,
+each least recently used first; a lookup counts as a use. So what has
+expired is held only in room nothing current wants, and never pins memory:
+an evicted list's revocation is forgotten, and the certificate is again
+unchecked. Loaded entries in force are never evicted, and an expired entry
+being added makes room only among the expired. When loaded entries in force
+alone fill the store, adding anything is `GCERT_ERR_LIMIT`. Eviction runs
+only when it can make enough room, so a refused add evicts nothing.
 
 **Threads.** One mutex from cutil guards everything that changes: the
 lists and tables, each entry's reference count, its place in the recency
@@ -294,7 +360,8 @@ such a certificate cannot be asked about this way).
 `gcert_revstore_may_be_revoked` answers one question with it: might the
 store's evidence revoke this certificate? **A hit means do a full check; no
 hit is not a verdict.** The answer must never miss, so nothing is
-authenticated and every stored entry not expired counts, verified by a
+authenticated and every stored entry not expired counts, as does a
+permanent revocation on an expired one, verified by a
 check or not: a list or response loaded after the id was made is seen at
 once. A CRL hits when it lists the serial with any reason but
 removeFromCRL (a certificateHold included; removeFromCRL neither hits nor
@@ -431,7 +498,9 @@ has none), every complete list is taken through the steps in order:
    not passed, or the age limit without one. A stale complete list is kept
    (a)(1)(i) when deltas are in use, the certificate or the list carries
    freshestCRL, and a delta qualifies for it by step 8 and is fresh; the
-   delta's times then bind, and the stale list's do not.
+   delta's times then bind, and the stale list's do not. Any other stale
+   list is read on for a permanent revocation alone (see "A permanent
+   revocation does not expire" above).
 6. **Entries usable**, read only after the signature has verified, so a
    list nobody signed costs no more than its signature check: no critical
    extension on an entry the library does not understand, no
@@ -458,8 +527,9 @@ has none), every complete list is taken through the steps in order:
    complete list revokes, certificateHold included. Not revoked, the
    list's reasons are covered (k).
 
-Revoked on any list that counts is revoked: of several revoking entries, the earliest
-revocation date, then the lesser reason code, then the earlier invalidity
+Revoked on any list that counts is revoked: of several revoking entries, a
+permanent one before a certificateHold, then a fresh one before a stale one,
+then the earliest revocation date, then the lesser reason code, then the earlier invalidity
 date. Good needs every reason covered (all-reasons is bits 1 to 8 of
 ReasonFlags). Otherwise the reason is the highest-ranked of the lists'
 failures, with partial coverage counted as `GCERT_REVOCATION_REASONS`; the

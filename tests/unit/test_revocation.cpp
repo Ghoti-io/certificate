@@ -187,7 +187,8 @@ TEST(RevocationCrl, FreshnessAtTheEdges) {
   Fx f;
   ASSERT_TRUE(f.crl.next_set);
   const int64_t skew = GCERT_REVOCATION_SKEW_DEFAULT;
-  /* thisUpdate: skew seconds ahead is tolerated, one more is not. */
+  /* thisUpdate: skew seconds ahead is tolerated, one more is not, whether or
+   * not the list names the certificate. */
   EXPECT_EQ(crl_check(f, f.crl, f.ca, f.revoked, f.crl.this_update - skew).status,
       GCERT_REVOCATION_REVOKED);
   GCERT_Revocation r = crl_check(f, f.crl, f.ca, f.revoked, f.crl.this_update - skew - 1);
@@ -197,26 +198,37 @@ TEST(RevocationCrl, FreshnessAtTheEdges) {
   EXPECT_EQ(r.this_update, f.crl.this_update);
   EXPECT_EQ(r.next_update, f.crl.next_update);
   /* nextUpdate: skew seconds past is tolerated, one more is stale. */
-  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.revoked, f.crl.next_update + skew).status,
-      GCERT_REVOCATION_REVOKED);
-  r = crl_check(f, f.crl, f.ca, f.revoked, f.crl.next_update + skew + 1);
+  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.good, f.crl.next_update + skew).status,
+      GCERT_REVOCATION_GOOD);
+  r = crl_check(f, f.crl, f.ca, f.good, f.crl.next_update + skew + 1);
   EXPECT_EQ(r.status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(r.reason, GCERT_REVOCATION_STALE);
+  EXPECT_EQ(r.stale, 0);
   EXPECT_EQ(r.this_update, f.crl.this_update);
   EXPECT_EQ(r.next_update, f.crl.next_update);
   EXPECT_EQ(r.expires, f.crl.next_update + skew);
+  /* The certificate the list names is revoked on either side of the edge;
+   * past it the result says that the list is stale. */
+  for (int64_t past : {int64_t{0}, int64_t{1}, 3650 * int64_t{86400}}) {
+    r = crl_check(f, f.crl, f.ca, f.revoked, f.crl.next_update + skew + past);
+    EXPECT_EQ(r.status, GCERT_REVOCATION_REVOKED) << past;
+    EXPECT_EQ(r.stale, past != 0) << past;
+    EXPECT_EQ(r.expires, f.crl.next_update + skew) << past;
+  }
 
   /* The skew is the policy's, and 0 means the default. */
   GCERT_RevocationPolicy p;
   gcert_revocation_policy_default(&p);
   p.clock_skew = 1;
-  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.revoked, f.crl.next_update + 1, &p).status,
-      GCERT_REVOCATION_REVOKED);
-  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.revoked, f.crl.next_update + 2, &p).reason,
+  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.good, f.crl.next_update + 1, &p).status,
+      GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.good, f.crl.next_update + 2, &p).reason,
       GCERT_REVOCATION_STALE);
+  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.revoked, f.crl.next_update + 1, &p).stale, 0);
+  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.revoked, f.crl.next_update + 2, &p).stale, 1);
   std::memset(&p, 0, sizeof p);
-  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.revoked, f.crl.next_update + skew, &p).status,
-      GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(crl_check(f, f.crl, f.ca, f.good, f.crl.next_update + skew, &p).status,
+      GCERT_REVOCATION_GOOD);
 }
 
 TEST(RevocationCrl, NoNextUpdateUsesTheAgeLimit) {
@@ -229,12 +241,16 @@ TEST(RevocationCrl, NoNextUpdateUsesTheAgeLimit) {
   EXPECT_EQ(r.this_update, crl.this_update);
   EXPECT_EQ(r.next_update, 0);
   EXPECT_EQ(r.expires, crl.this_update + age);
-  EXPECT_EQ(crl_check(f, crl, f.ca, f.revoked, crl.this_update + age + 1).reason,
+  EXPECT_EQ(r.stale, 0);
+  EXPECT_EQ(crl_check(f, crl, f.ca, f.revoked, crl.this_update + age + 1).stale, 1);
+  EXPECT_EQ(crl_check(f, crl, f.ca, f.good, crl.this_update + age).status,
+      GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(crl_check(f, crl, f.ca, f.good, crl.this_update + age + 1).reason,
       GCERT_REVOCATION_STALE);
   GCERT_RevocationPolicy p;
   gcert_revocation_policy_default(&p);
   p.max_age = 60;
-  EXPECT_EQ(crl_check(f, crl, f.ca, f.revoked, crl.this_update + 61, &p).reason,
+  EXPECT_EQ(crl_check(f, crl, f.ca, f.good, crl.this_update + 61, &p).reason,
       GCERT_REVOCATION_STALE);
 }
 
@@ -749,6 +765,20 @@ TEST(Ocsp6960, TheResponderOwnRevocation) {
     EXPECT_EQ(out.reason, GCERT_REVOCATION_RESPONDER);
     EXPECT_EQ(out.responder, nullptr);
   }
+  /* Revoked on a list that has expired since: revoked all the same. */
+  {
+    Bytes old = ocspb::crl(ca_name, w.k.ca, {serial}, kNow - 3 * kDay, kNow - 2 * kDay);
+    Bytes old_clean = ocspb::crl(ca_name, w.k.ca, {Bytes{0x7f}}, kNow - 3 * kDay,
+        kNow - 2 * kDay);
+    GCERT_Crl old_crl, old_clean_crl;
+    ASSERT_EQ(gcert_crl_parse(old.data(), old.size(), nullptr, &old_crl), GCERT_OK);
+    ASSERT_EQ(gcert_crl_parse(old_clean.data(), old_clean.size(), nullptr, &old_clean_crl),
+        GCERT_OK);
+    one[0] = &old_crl;
+    EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_RESPONDER);
+    one[0] = &old_clean_crl;
+    EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
+  }
   /* A CRL that cannot be used for it decides nothing. */
   one[0] = &foreign_crl;
   EXPECT_EQ(check(w, r, &opt).reason, GCERT_REVOCATION_RESPONDER_UNCHECKED);
@@ -1221,6 +1251,80 @@ TEST(Ocsp6960, TheReason) {
   }
 }
 
+TEST(Ocsp6960, AStaleAnswerRevokesOnlyForAStatedPermanentReason) {
+  World w;
+  ocspb::Response r = w.by_ca();
+  r.singles[0].status = GCERT_OCSP_REVOKED;
+  r.singles[0].this_update = kNow - 3 * kDay;
+  r.singles[0].next_update = kNow - 2 * kDay;
+  /* No reason may hide a hold: a responder need not send one (RFC 6960
+   * 4.2.1), and answers a certificate never issued with a hold (2.2). */
+  for (int code : {-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 10}) {
+    r.singles[0].reason = code;
+    GCERT_Revocation out = check(w, r);
+    if (code == -1 || code == 6 || code == 8) {
+      EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE) << code;
+      EXPECT_EQ(out.reason, GCERT_REVOCATION_STALE) << code;
+      EXPECT_EQ(out.stale, 0) << code;
+    } else {
+      EXPECT_EQ(out.status, GCERT_REVOCATION_REVOKED) << code;
+      EXPECT_EQ(out.reason, GCERT_REVOCATION_NONE) << code;
+      EXPECT_EQ(out.reason_code, code);
+      EXPECT_EQ(out.stale, 1) << code;
+      EXPECT_EQ(out.revoked_at, kNow - kDay) << code;
+      EXPECT_EQ(out.expires, kNow - 2 * kDay + kSkew) << code;
+    }
+  }
+  r.singles[0].reason = 1;
+  /* Every other rule holds: not yet valid, a bad signature, a critical
+   * extension not understood, another certificate, a responder without the
+   * right to answer, a responder certificate that has expired. */
+  ocspb::Response x = r;
+  x.singles[0].this_update = kNow + kDay;
+  x.singles[0].next_update = kNow + 2 * kDay;
+  EXPECT_EQ(check(w, x).reason, GCERT_REVOCATION_NOT_YET_VALID);
+  x = r;
+  x.signer = w.k.impostor;
+  EXPECT_EQ(check(w, x).reason, GCERT_REVOCATION_BAD_SIGNATURE);
+  x = r;
+  x.singles[0].extensions.push_back(
+      pki::extension(Bytes{0x2a, 0x03, 0x04}, true, Bytes{0x05, 0x00}));
+  EXPECT_EQ(check(w, x).reason, GCERT_REVOCATION_MALFORMED);
+  x = r;
+  x.singles[0].serial = Bytes{0x7e};
+  EXPECT_EQ(check(w, x).reason, GCERT_REVOCATION_UNKNOWN_CERT);
+  auto from = [&](const Cert & responder) {
+    ocspb::Response d = w.by_responder(responder);
+    d.singles = r.singles;
+    return check(w, d);
+  };
+  EXPECT_EQ(from(w.nocheck).stale, 1);
+  EXPECT_EQ(from(w.checked).status, GCERT_REVOCATION_REVOKED) << "unchecked can only refuse";
+  EXPECT_EQ(from(w.no_eku).reason, GCERT_REVOCATION_RESPONDER);
+  EXPECT_EQ(from(Cert{responder_cert(w.k, true, true, w.k.ca, 0x55, kNow - kDay)}).status,
+      GCERT_REVOCATION_UNUSABLE);
+  /* Good and unknown answers expire. */
+  for (auto status : {GCERT_OCSP_GOOD, GCERT_OCSP_UNKNOWN}) {
+    x = r;
+    x.singles[0].status = status;
+    x.singles[0].reason = -1;
+    EXPECT_EQ(check(w, x).status, GCERT_REVOCATION_UNUSABLE);
+  }
+  /* An answer without nextUpdate that the policy does not take as fresh. */
+  GCERT_RevocationPolicy p;
+  gcert_revocation_policy_default(&p);
+  p.require_next_update = 1;
+  GCERT_OcspOptions opt = options();
+  opt.policy = &p;
+  x = w.by_ca();
+  x.singles[0].status = GCERT_OCSP_REVOKED;
+  x.singles[0].has_next = false;
+  x.singles[0].reason = -1;
+  EXPECT_EQ(check(w, x, &opt).reason, GCERT_REVOCATION_STALE);
+  x.singles[0].reason = 1;
+  EXPECT_EQ(check(w, x, &opt).stale, 1);
+}
+
 TEST(Ocsp6960, CriticalSingleExtensionOnlyOnTheAnswer) {
   World w;
   Bytes unknown = pki::extension(Bytes{0x2a, 0x03, 0x04}, true, Bytes{0x05, 0x00});
@@ -1398,6 +1502,18 @@ TEST(RevocationVerdict, FixturesEndToEnd) {
   EXPECT_EQ(for_good[0].status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(for_good[1].status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(gcert_revocation_verdict(for_good, 2, nullptr), GCERT_ERR_MISMATCH);
+  /* Soft fail lets the good one through and still refuses the revoked one:
+   * the list that names it says so past its date, and a fresh good answer
+   * beside it does not outweigh it. */
+  GCERT_RevocationPolicy soft;
+  gcert_revocation_policy_default(&soft);
+  soft.soft_fail = 1;
+  EXPECT_EQ(gcert_revocation_verdict(for_good, 2, &soft), GCERT_OK);
+  for_revoked[0] = crl_check(f, f.crl, f.ca, f.revoked, late);
+  EXPECT_EQ(for_revoked[0].stale, 1);
+  EXPECT_EQ(gcert_revocation_verdict(for_revoked, 1, &soft), GCERT_ERR_MISMATCH);
+  for_revoked[1] = evidence(GCERT_REVOCATION_GOOD, GCERT_REVOCATION_NONE);
+  EXPECT_EQ(gcert_revocation_verdict(for_revoked, 2, &soft), GCERT_ERR_MISMATCH);
 }
 
 int main(int argc, char ** argv) {

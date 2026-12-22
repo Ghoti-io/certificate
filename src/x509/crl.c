@@ -734,7 +734,12 @@ struct GCERT_CrlIndex {
   size_t group_count;
   int critical_unknown;
   int cert_issuer_seen;
+  int has_permanent;              /* some entry is gcert_crl_reason_permanent */
 };
+
+int gcert_crl_reason_permanent(int reason) {
+  return reason != 6 /* certificateHold */ && reason != 8 /* removeFromCRL */;
+}
 
 #define bytes_cmp gcert_crl_bytes_cmp
 
@@ -868,6 +873,7 @@ GCERT_Result gcert_crl_index_build(const GCERT_Crl * crl, const GCERT_Limits * l
     if (e.negative) {
       continue;  /* checked, and matches no certificate */
     }
+    idx->has_permanent |= gcert_crl_reason_permanent(e.reason_code);
     if (idx->count == cap) {
       size_t next = cap == 0 ? 64 : cap * 2;
       IndexEntry * v;
@@ -1050,8 +1056,22 @@ GCERT_Result gcert_crl_lookup(const GCERT_Crl * crl, const GCERT_CrlIndex * inde
   }
 }
 
+int gcert_crl_index_has_permanent(const GCERT_CrlIndex * index) {
+  return index != NULL && index->has_permanent && !index->critical_unknown;
+}
+
+int gcert_crl_delta_fits(const GCERT_Crl * d, const GCERT_Crl * l) {
+  return d->delta && !l->delta && d->crl_number_set && l->crl_number_set &&
+      bytes_cmp(d->idp_value, d->idp_value_len, l->idp_value, l->idp_value_len) == 0 &&
+      bytes_cmp(d->aki, d->aki_len, l->aki, l->aki_len) == 0 &&
+      gcert_crl_number_cmp(d->base_crl_number, d->base_crl_number_len, l->crl_number,
+          l->crl_number_len) <= 0 &&
+      gcert_crl_number_cmp(d->crl_number, d->crl_number_len, l->crl_number,
+          l->crl_number_len) > 0;
+}
+
 int gcert_crl_index_may_list(const GCERT_Crl * crl, const GCERT_CrlIndex * index,
-    int list_issuer, const unsigned char * serial, size_t serial_len) {
+    int list_issuer, int permanent_only, const unsigned char * serial, size_t serial_len) {
   size_t g;
   if (index == NULL || index->revoked != crl->revoked ||
       index->revoked_len != crl->revoked_len) {
@@ -1080,7 +1100,8 @@ int gcert_crl_index_may_list(const GCERT_Crl * crl, const GCERT_CrlIndex * index
              serial_cmp(index->entries[mid + 1].serial, index->entries[mid + 1].serial_len,
                  serial, serial_len) == 0) ||
             entry_at(crl, e->at, grp->issuer, grp->issuer_len, &got) != GCERT_OK ||
-            got.reason_code != 8) {
+            (permanent_only ? gcert_crl_reason_permanent(got.reason_code)
+                            : got.reason_code != 8)) {
           return 1;
         }
         break;

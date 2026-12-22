@@ -42,8 +42,14 @@
  * Nothing is superseded on insertion, because insertion does not
  * authenticate: a list superseded by bytes nobody had verified would let a
  * forgery push a genuine list out. A list is superseded when a newer list of
- * its issuer and scope has verified against a key it verified against
- * (gcert_revstore_memo_put), and a fetched list never displaces a loaded one.
+ * its issuer and scope that is in force has verified against a key it
+ * verified against (supersede_locked), and a fetched list never displaces a
+ * loaded one that has not expired.
+ *
+ * An entry that states a permanent revocation ("lasting") stays past its
+ * expiry, because the check still reads it (keeps). It is the first to go when
+ * room is wanted, so what has expired never costs the store more than the
+ * bounds it had.
  */
 
 #include <ghoti.io/certificate/macros.h>
@@ -111,6 +117,7 @@ typedef struct OcspKey {
   size_t serial_len;
   int64_t expires;
   int revoked;                    /* its status is revoked */
+  int lasting;                    /* ... for a stated permanent reason: it outlives expires */
   uint64_t h;                     /* hash of the serial */
   struct OcspKey * next;          /* bucket chain */
 } OcspKey;
@@ -130,6 +137,7 @@ struct GCERT_RevEntry {
   OcspKey * keys;
   size_t key_count;
   int64_t expires;                /* the latest expiry among its answers */
+  int lasting;                    /* it states a permanent revocation, which outlives expires */
   size_t bytes;                   /* counted against max_store_bytes */
   /* Under the store's mutex. */
   unsigned origin;
@@ -536,6 +544,41 @@ static int same_scope(const GCERT_Crl * a, const GCERT_Crl * b) {
       gcert_dn_same(a->issuer, a->issuer_len, b->issuer, b->issuer_len);
 }
 
+/* Is there a delta in the store that states a permanent revocation and
+ * updates @p e, a complete list? A delta is read only beside its complete
+ * list, so the revocation needs both. Under the mutex. */
+static int needed_by_delta(GCERT_RevocationStore * s, const GCERT_RevEntry * e) {
+  const Issuer * g;
+  const GCERT_RevEntry * d;
+  if (e->kind != GCERT_EVIDENCE_CRL || e->crl.delta || !e->crl.crl_number_set) {
+    return 0;
+  }
+  g = e->issuer != NULL ? e->issuer : issuer_find(s, e->crl.issuer, e->crl.issuer_len);
+  for (d = g != NULL ? g->crls : NULL; d != NULL; d = d->gnext) {
+    if (d->lasting && gcert_crl_delta_fits(&d->crl, &e->crl)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* May @p e be used at @p now: it has not expired, or what it states outlives
+ * its expiry? Under the mutex. */
+static int keeps(GCERT_RevocationStore * s, const GCERT_RevEntry * e, int64_t now) {
+  return !expired(e->expires, now) || e->lasting || needed_by_delta(s, e);
+}
+
+/* The order entries make room in: expired with nothing left to say, expired,
+ * then, when what comes in is @p fresh, fetched. 3 for one that stays. Under
+ * the mutex. */
+static int room_class(GCERT_RevocationStore * s, const GCERT_RevEntry * e, int64_t now,
+    int fresh) {
+  if (expired(e->expires, now)) {
+    return keeps(s, e, now) ? 1 : 0;
+  }
+  return fresh && e->origin == GCERT_STORE_FETCHED ? 2 : 3;
+}
+
 /* Parse @p e's bytes (already copied in), and fill in its keys, expiry and
  * size. */
 static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64_t now,
@@ -552,7 +595,10 @@ static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64
       return r;
     }
     e->expires = expiry(e->crl.this_update, e->crl.next_set, e->crl.next_update);
-    if (expired(e->expires, now)) {
+    /* An expired list with no entries can state nothing: its index, and the
+     * rest of the work, are not worth it, unless a delta may need it. */
+    if (expired(e->expires, now) && e->crl.revoked_len == 0 &&
+        (e->crl.delta || !e->crl.crl_number_set)) {
       *keep = 0;
       return GCERT_OK;
     }
@@ -560,6 +606,7 @@ static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64
     if (r != GCERT_OK) {
       return r;
     }
+    e->lasting = !e->crl.unusable_critical && gcert_crl_index_has_permanent(e->index);
     e->name_digest_ok = gcert_dn_digest(e->crl.issuer, e->crl.issuer_len, e->name_digest) ==
         GCERT_OK;
     e->bytes = e->len + gcert_crl_index_bytes(e->index);
@@ -613,6 +660,9 @@ static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64
       k->expires = expiry(one.single.this_update, one.single.have_next_update,
           one.single.next_update);
       k->revoked = one.single.status == GCERT_OCSP_REVOKED;
+      k->lasting = k->revoked && one.single.reason_code != GCERT_REVOCATION_NO_REASON &&
+          gcert_crl_reason_permanent(one.single.reason_code);
+      e->lasting |= k->lasting;
       if (k->expires > e->expires) {
         e->expires = k->expires;
       }
@@ -621,7 +671,7 @@ static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64
       }
     }
     e->key_count = n;
-    if (!any) {
+    if (!any && !e->lasting) {
       *keep = 0;
       return GCERT_OK;
     }
@@ -792,9 +842,17 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
       }
     }
   }
+  if (!keeps(s, e, now)) {
+    GCU_MUTEX_UNLOCK(s->lock);
+    goto out;
+  }
   {
-    /* Room: evict fetched entries, least recently used first, but only when
-     * evicting all of them would be enough. */
+    /* Room: evict expired entries, then fetched ones, least recently used
+     * first, but only when evicting all of them would be enough. An expired
+     * entry makes room only among the expired, so that no old list pushes
+     * out one in force. */
+    int fresh = !expired(e->expires, now);
+    int class;
     size_t count_after = s->count + 1;
     size_t bytes_after = s->bytes + e->bytes;
     size_t free_count = 0;
@@ -807,7 +865,7 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
     }
     if (count_after > s->lim.max_store_entries || bytes_after > s->lim.max_store_bytes) {
       for (c = s->head; c != NULL; c = c->next) {
-        if (c->origin == GCERT_STORE_FETCHED) {
+        if (room_class(s, c, now, fresh) < 3) {
           free_count++;
           free_bytes += c->bytes;
         }
@@ -818,19 +876,23 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
         r = GCERT_ERR_LIMIT;
         goto out;
       }
-      c = s->head;
-      while (count_after > s->lim.max_store_entries || bytes_after > s->lim.max_store_bytes) {
-        GCERT_RevEntry * next = c->next;
-        if (c->origin == GCERT_STORE_FETCHED) {
-          count_after--;
-          bytes_after -= c->bytes;
-          s->evicted++;
-          if (leave(s, c)) {
-            c->dnext = dead;
-            dead = c;
+      /* A list's class only falls as others leave (the delta that needed
+       * it), so the passes in order reach every entry counted above. */
+      for (class = 0; class < 3; class++) {
+        for (c = s->head; c != NULL && (count_after > s->lim.max_store_entries ||
+                 bytes_after > s->lim.max_store_bytes);) {
+          GCERT_RevEntry * next = c->next;
+          if (room_class(s, c, now, fresh) <= class) {
+            count_after--;
+            bytes_after -= c->bytes;
+            s->evicted++;
+            if (leave(s, c)) {
+              c->dnext = dead;
+              dead = c;
+            }
           }
+          c = next;
         }
-        c = next;
       }
     }
   }
@@ -880,7 +942,7 @@ size_t gcert_revstore_expire(GCERT_RevocationStore * s, int64_t now) {
   e = s->head;
   while (e != NULL) {
     GCERT_RevEntry * next = e->next;
-    if (expired(e->expires, now)) {
+    if (!keeps(s, e, now)) {
       n++;
       if (leave(s, e)) {
         e->dnext = dead;
@@ -1017,7 +1079,7 @@ GCERT_Result gcert_revstore_may_be_revoked(GCERT_RevocationStore * s,
   GCU_MUTEX_LOCK(s->lock);
   /* OCSP: the SingleResponses for this serial, one bucket. */
   for (k = s->by_serial[h & (s->serial_cap - 1)]; k != NULL && !found; k = k->next) {
-    if (k->h != h || !k->revoked || expired(k->expires, now) ||
+    if (k->h != h || !k->revoked || (expired(k->expires, now) && !k->lasting) ||
         !gcert_der_eq(k->serial, k->serial_len, id->serial, id->serial_len)) {
       continue;
     }
@@ -1037,10 +1099,13 @@ GCERT_Result gcert_revstore_may_be_revoked(GCERT_RevocationStore * s,
       int own = !e->name_digest_ok ||
           gcert_der_eq(e->name_digest, sizeof e->name_digest, id->name_hash,
               sizeof id->name_hash);
-      if (expired(e->expires, now)) {
+      int stale = expired(e->expires, now);
+      if (stale && !e->lasting) {
         continue;
       }
-      found = gcert_crl_index_may_list(&e->crl, e->index, own, id->serial, id->serial_len);
+      /* Of an expired list only a permanent revocation is left. */
+      found = gcert_crl_index_may_list(&e->crl, e->index, own, stale, id->serial,
+          id->serial_len);
     }
   }
   GCU_MUTEX_UNLOCK(s->lock);
@@ -1106,7 +1171,7 @@ GCERT_Result gcert_revstore_find_crls(GCERT_RevocationStore * s,
     Issuer * g = issuer_find(s, names[i], name_lens[i]);
     GCERT_RevEntry * e;
     for (e = g != NULL ? g->crls : NULL; e != NULL; e = e->gnext) {
-      if (expired(e->expires, now)) {
+      if (!keeps(s, e, now)) {
         continue;
       }
       if (!collect(s, &arr, &got, &cap, e)) {
@@ -1141,7 +1206,7 @@ GCERT_Result gcert_revstore_find_ocsp(GCERT_RevocationStore * s, const GCERT_Rev
     size_t a;
     size_t i;
     int name_ok = 0;
-    if (k->h != h || expired(k->expires, now) ||
+    if (k->h != h || (expired(k->expires, now) && !k->lasting) ||
         !gcert_der_eq(k->serial, k->serial_len, id->serial, id->serial_len)) {
       continue;
     }
@@ -1220,22 +1285,6 @@ const GCERT_Ocsp * gcert_reventry_ocsp(const GCERT_RevEntry * e) {
   return e->kind == GCERT_EVIDENCE_OCSP ? &e->ocsp : NULL;
 }
 
-int gcert_revstore_memo_get(GCERT_RevocationStore * s, GCERT_RevEntry * e,
-    const unsigned char key[32], int * ok) {
-  size_t i;
-  int found = 0;
-  GCU_MUTEX_LOCK(s->lock);
-  for (i = 0; i < e->memo_count; i++) {
-    if (gcert_der_eq(e->memo[i].key, 32, key, 32)) {
-      *ok = e->memo[i].ok;
-      found = 1;
-      break;
-    }
-  }
-  GCU_MUTEX_UNLOCK(s->lock);
-  return found;
-}
-
 /* Has @p e verified against @p key? Under the mutex. */
 static int memo_ok_locked(const GCERT_RevEntry * e, const unsigned char key[32]) {
   size_t i;
@@ -1247,43 +1296,93 @@ static int memo_ok_locked(const GCERT_RevEntry * e, const unsigned char key[32])
   return 0;
 }
 
-/* @p e has just verified against @p key: of it and each list of its issuer
- * and scope that verified against the same key, the one with the lesser
- * cRLNumber leaves the store, unless that is a loaded list and the other a
- * fetched one. Under the mutex. */
+/* May @p e replace an older list at @p now: it verified, is in force, and has
+ * no critical extension that makes it unusable? The path check asks the same
+ * of the list it takes for the current one. */
+static int replaces(const GCERT_RevEntry * e, int64_t now) {
+  return !e->crl.unusable_critical && !expired(e->expires, now) &&
+      e->crl.this_update <= add_sat(now, GCERT_REVOCATION_SKEW_DEFAULT);
+}
+
+/* Does @p w, which verified against the key @p l verified against, take
+ * @p l's place at @p now: a newer list of the same scope, or, when @p l is an
+ * expired delta, a complete list at least as new? A fetched list never takes
+ * the place of a loaded one that has not expired. */
+static int displaces(const GCERT_RevEntry * w, const GCERT_RevEntry * l, int64_t now) {
+  int stale = expired(l->expires, now);
+  int cmp;
+  if (!w->crl.crl_number_set || !l->crl.crl_number_set || !replaces(w, now) ||
+      (l->origin == GCERT_STORE_LOADED && w->origin == GCERT_STORE_FETCHED && !stale)) {
+    return 0;
+  }
+  cmp = gcert_crl_number_cmp(w->crl.crl_number, w->crl.crl_number_len, l->crl.crl_number,
+      l->crl.crl_number_len);
+  if (same_scope(&l->crl, &w->crl)) {
+    return cmp > 0;
+  }
+  return stale && l->crl.delta && !w->crl.delta && cmp >= 0 &&
+      bytes_same(l->crl.idp_value, l->crl.idp_value_len, w->crl.idp_value,
+          w->crl.idp_value_len) &&
+      bytes_same(l->crl.aki, l->crl.aki_len, w->crl.aki, w->crl.aki_len);
+}
+
+/* @p e verified against @p key: of it and each list of its issuer that
+ * verified against the same key, the one the other displaces leaves the
+ * store. Under the mutex. */
 static void supersede_locked(GCERT_RevocationStore * s, GCERT_RevEntry * e,
-    const unsigned char key[32], GCERT_RevEntry ** dead) {
+    const unsigned char key[32], int64_t now, GCERT_RevEntry ** dead) {
   GCERT_RevEntry * c;
-  if (e->kind != GCERT_EVIDENCE_CRL || !e->in_store || e->issuer == NULL ||
-      !e->crl.crl_number_set) {
+  if (e->kind != GCERT_EVIDENCE_CRL || !e->in_store || e->issuer == NULL) {
     return;
   }
   c = e->issuer->crls;
   while (c != NULL) {
     GCERT_RevEntry * next = c->gnext;
-    if (c != e && c->crl.crl_number_set && memo_ok_locked(c, key) &&
-        same_scope(&c->crl, &e->crl)) {
-      int cmp = gcert_crl_number_cmp(c->crl.crl_number, c->crl.crl_number_len,
-          e->crl.crl_number, e->crl.crl_number_len);
-      GCERT_RevEntry * loser = cmp < 0 ? c : e;
-      GCERT_RevEntry * winner = cmp < 0 ? e : c;
-      if (cmp != 0 &&
-          !(loser->origin == GCERT_STORE_LOADED && winner->origin == GCERT_STORE_FETCHED)) {
-        if (leave(s, loser)) {
-          loser->dnext = *dead;
-          *dead = loser;
-        }
-        if (loser == e) {
-          return;
-        }
+    if (c != e && memo_ok_locked(c, key)) {
+      GCERT_RevEntry * loser = displaces(e, c, now) ? c : displaces(c, e, now) ? e : NULL;
+      if (loser != NULL && leave(s, loser)) {
+        loser->dnext = *dead;
+        *dead = loser;
+      }
+      if (loser == e) {
+        return;
       }
     }
     c = next;
   }
 }
 
+static void free_dead(GCERT_RevocationStore * s, GCERT_RevEntry * dead) {
+  while (dead != NULL) {
+    GCERT_RevEntry * next = dead->dnext;
+    entry_free(s, dead);
+    dead = next;
+  }
+}
+
+int gcert_revstore_memo_get(GCERT_RevocationStore * s, GCERT_RevEntry * e,
+    const unsigned char key[32], int64_t now, int * ok) {
+  GCERT_RevEntry * dead = NULL;
+  size_t i;
+  int found = 0;
+  GCU_MUTEX_LOCK(s->lock);
+  for (i = 0; i < e->memo_count; i++) {
+    if (gcert_der_eq(e->memo[i].key, 32, key, 32)) {
+      *ok = e->memo[i].ok;
+      found = 1;
+      break;
+    }
+  }
+  if (found && *ok) {
+    supersede_locked(s, e, key, now, &dead);
+  }
+  GCU_MUTEX_UNLOCK(s->lock);
+  free_dead(s, dead);
+  return found;
+}
+
 void gcert_revstore_memo_put(GCERT_RevocationStore * s, GCERT_RevEntry * e,
-    const unsigned char key[32], int ok) {
+    const unsigned char key[32], int ok, int64_t now) {
   GCERT_RevEntry * dead = NULL;
   size_t i;
   GCU_MUTEX_LOCK(s->lock);
@@ -1298,12 +1397,8 @@ void gcert_revstore_memo_put(GCERT_RevocationStore * s, GCERT_RevEntry * e,
   }
   e->memo[i].ok = ok;
   if (ok) {
-    supersede_locked(s, e, key, &dead);
+    supersede_locked(s, e, key, now, &dead);
   }
   GCU_MUTEX_UNLOCK(s->lock);
-  while (dead != NULL) {
-    GCERT_RevEntry * next = dead->dnext;
-    entry_free(s, dead);
-    dead = next;
-  }
+  free_dead(s, dead);
 }

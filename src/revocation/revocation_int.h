@@ -56,7 +56,8 @@ typedef struct GCERT_RevHook {
   /* A CRL (complete or delta) that passed every step before the status
    * (RFC 5280 6.3.3 (a) to (j): issuer, scope, a signer accepted with its own
    * path, fresh, its entries usable, its signer's own status good) and so
-   * decided for the certificate it was read about. NULL: not told. */
+   * decided for the certificate it was read about; or a stale one that
+   * revoked it for a permanent reason. NULL: not told. */
   void (*crl_used)(void * ctx, const GCERT_Crl * crl);
 } GCERT_RevHook;
 
@@ -64,6 +65,12 @@ typedef struct GCERT_RevHook {
  * is every default. The one reading of GCERT_Limits for the path check and
  * the store. */
 void gcert_revocation_limits(const GCERT_Limits * in, GCERT_Limits * out);
+
+/* The first part of the order in which revocations are reported: <0 when the
+ * one for @p reason_a, from evidence that is stale when @p stale_a, goes
+ * before the other. A permanent one goes before a hold, which a check that
+ * was cut short does not count; then a fresh one before a stale one. */
+int gcert_revocation_order(int reason_a, int stale_a, int reason_b, int stale_b);
 
 /* gcert_crl_check, with @p hook (NULL: verify directly). */
 GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * issuer,

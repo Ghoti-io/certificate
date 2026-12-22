@@ -235,6 +235,7 @@ typedef struct Ctx {
 typedef struct Gather {
   unsigned mask;              /* reasons_mask */
   int revoked;
+  int stale;                  /* the revoking entry is on a list past its freshness */
   GCERT_CrlEntry entry;       /* the revoking entry */
   int have_times;             /* a list decided: the times below are its */
   int64_t this_update;
@@ -337,11 +338,21 @@ static void decided_by(Gather * g, int64_t tu, int64_t nu, int64_t exp) {
   }
 }
 
-/* Order two revoking entries: the earlier revocationDate decides, then the
- * lesser reasonCode (none first), then the earlier invalidityDate, so that
- * which entry is reported does not depend on the order of the lists. */
-static int entry_cmp(const GCERT_CrlEntry * a, const GCERT_CrlEntry * b) {
-  int c = cmp_i64(a->revoked_at, b->revoked_at);
+int gcert_revocation_order(int reason_a, int stale_a, int reason_b, int stale_b) {
+  int c = gcert_crl_reason_permanent(reason_b) - gcert_crl_reason_permanent(reason_a);
+  return c != 0 ? c : (stale_a != 0) - (stale_b != 0);
+}
+
+/* Order two revoking entries: by gcert_revocation_order, then the earlier
+ * revocationDate decides, then the lesser reasonCode (none first), then the
+ * earlier invalidityDate, so that which entry is reported does not depend on
+ * the order of the lists. */
+static int entry_cmp(const GCERT_CrlEntry * a, int stale_a, const GCERT_CrlEntry * b,
+    int stale_b) {
+  int c = gcert_revocation_order(a->reason_code, stale_a, b->reason_code, stale_b);
+  if (c == 0) {
+    c = cmp_i64(a->revoked_at, b->revoked_at);
+  }
   if (c == 0) {
     c = a->reason_code < b->reason_code ? -1 : a->reason_code > b->reason_code ? 1 : 0;
   }
@@ -717,6 +728,14 @@ static int entries_usable(const GCERT_Crl * l, const GCERT_CrlLookup * look) {
       (!look->cert_issuer_seen || (l->idp_set && l->idp.indirect_crl));
 }
 
+/* Does the delta @p d update the complete list @p l (RFC 5280 6.3.3 (c)): the
+ * same issuer, scope and key, built on a list no newer than @p l, and itself
+ * newer? Its signature and its freshness are not looked at. */
+static int delta_fits(const GCERT_Crl * d, const GCERT_Crl * l) {
+  return !d->unusable_critical && gcert_crl_delta_fits(d, l) &&
+      gcert_dn_same(d->issuer, d->issuer_len, l->issuer, l->issuer_len);
+}
+
 /* Step 8: the delta that applies to candidate @p i, if any, and what it
  * says about @p cert. */
 static const GCERT_Crl * find_delta(Ctx * c, size_t i, const GCERT_X509 * signer,
@@ -732,14 +751,7 @@ static const GCERT_Crl * find_delta(Ctx * c, size_t i, const GCERT_X509 * signer
   for (j = 0; j < c->count; j++) {
     const GCERT_Crl * d = c->crls[j].crl;
     GCERT_CrlLookup look;
-    if (!d->delta || !d->crl_number_set || d->unusable_critical ||
-        !gcert_dn_same(d->issuer, d->issuer_len, l->issuer, l->issuer_len) ||
-        !same_bytes(d->idp_value, d->idp_value_len, l->idp_value, l->idp_value_len) ||
-        !same_bytes(d->aki, d->aki_len, l->aki, l->aki_len) ||
-        gcert_crl_number_cmp(d->base_crl_number, d->base_crl_number_len, l->crl_number,
-            l->crl_number_len) > 0 ||
-        gcert_crl_number_cmp(d->crl_number, d->crl_number_len, l->crl_number,
-            l->crl_number_len) <= 0) {
+    if (!delta_fits(d, l)) {
       continue;
     }
     if (best != NULL) {
@@ -833,6 +845,102 @@ static int superseded(Ctx * c, size_t i, const GCERT_X509 * signer, const GCERT_
   return 0;
 }
 
+/* Take @p hit, an entry that revokes, into @p g with the times it stands on:
+ * those of @p a, and of @p b when it is not NULL, bounded by @p floor. */
+static void revoke(Ctx * c, Gather * g, const GCERT_CrlEntry * hit, int stale,
+    const GCERT_Crl * a, const GCERT_Crl * b, int64_t floor) {
+  int cmp = g->revoked ? entry_cmp(hit, stale, &g->entry, g->stale) : -1;
+  int k;
+  if (cmp > 0) {
+    return;
+  }
+  if (cmp < 0) {
+    g->revoked = 1;
+    g->stale = stale;
+    g->entry = *hit;
+    g->have_times = 0;
+  }
+  /* Equal entries on two lists: the times fold, earliest binding. */
+  for (k = 0; k < 2; k++) {
+    const GCERT_Crl * l = k == 0 ? a : b;
+    if (l != NULL) {
+      int64_t tu, nu, exp;
+      list_times(l, &c->p, &tu, &nu, &exp);
+      decided_by(g, tu, nu, exp < floor ? exp : floor);
+    }
+  }
+}
+
+/* The stale deltas that update candidate @p i and name @p cert for a
+ * permanent reason: a revocation that does not expire with the delta. One
+ * that the fresh delta @p d (which may be NULL) is as new as is passed over,
+ * as an older complete list is. Nothing else a stale delta says counts: its
+ * removeFromCRL lifts nothing, and a certificate it does not name is not good
+ * by it. @p take is 0 to ask only whether there is one. */
+static int stale_deltas(Ctx * c, size_t i, const GCERT_X509 * signer, const GCERT_X509 * cert,
+    const GCERT_Crl * d, int64_t floor, Gather * g, int take) {
+  const GCERT_Crl * l = c->crls[i].crl;
+  int any = 0;
+  size_t j;
+
+  if (c->p.use_deltas < 0) {
+    return 0;
+  }
+  for (j = 0; j < c->count; j++) {
+    const GCERT_Crl * s = c->crls[j].crl;
+    GCERT_CrlLookup look;
+    GCERT_Result r;
+    if (!delta_fits(s, l) || list_fresh(c, j) != GCERT_REVOCATION_STALE ||
+        (d != NULL && gcert_crl_number_cmp(s->crl_number, s->crl_number_len, d->crl_number,
+                          d->crl_number_len) <= 0) ||
+        !signed_by(c, j, signer)) {
+      continue;
+    }
+    r = lookup(c, j, cert, &look);
+    if (r == GCERT_ERR_INVALID) {
+      c->error = r;
+      return any;
+    }
+    if (r != GCERT_OK || !entries_usable(s, &look) || !look.found ||
+        !gcert_crl_reason_permanent(look.entry.reason_code)) {
+      continue;
+    }
+    any = 1;
+    if (take) {
+      if (c->hook != NULL && c->hook->crl_used != NULL) {
+        c->hook->crl_used(c->hook->ctx, s);
+      }
+      revoke(c, g, &look.entry, 1, s, NULL, floor);
+    }
+  }
+  return any;
+}
+
+/* Step 9: the entry of a complete list, or of the fresh delta beside it
+ * (@p dlook, NULL without one), that revokes the certificate; NULL when none
+ * does. The delta is the later word: its removeFromCRL means not revoked,
+ * whatever the complete list says. Of a @p stale list only a permanent
+ * revocation is left, which a hold on the delta does not undo. */
+static const GCERT_CrlEntry * revoking_entry(const GCERT_CrlLookup * look,
+    const GCERT_CrlLookup * dlook, int stale) {
+  if (dlook != NULL && dlook->found) {
+    if (dlook->entry.reason_code == REASON_REMOVE_FROM_CRL) {
+      return NULL;
+    }
+    if (!stale || gcert_crl_reason_permanent(dlook->entry.reason_code)) {
+      return &dlook->entry;
+    }
+  }
+  if (!look->found) {
+    return NULL;
+  }
+  if (stale ? !gcert_crl_reason_permanent(look->entry.reason_code)
+            : look->entry.reason_code == REASON_REMOVE_FROM_CRL) {
+    return NULL;
+  }
+  return &look->entry;
+}
+
 static int is_ca(const GCERT_X509 * x) {
   return x->basic_constraints && x->ca;
 }
@@ -848,7 +956,11 @@ static void consider(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer
   GCERT_CrlLookup look;
   GCERT_CrlLookup dlook;
   const GCERT_Crl * d = NULL;
+  const GCERT_CrlEntry * hit = NULL;
   int rescued = 0;
+  int stale = 0;
+  int have_delta = 0;
+  int by_stale_delta;
   unsigned interim;
   int64_t tu, nu, exp;
   int64_t floor = INT64_MAX;
@@ -940,7 +1052,10 @@ static void consider(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer
     return;
   }
   /* 5. Fresh. A stale complete list stands when a fresh delta updates it
-   * and the certificate or the list points at deltas (6.3.3 (a)(1)(i)). */
+   * and the certificate or the list points at deltas (6.3.3 (a)(1)(i)). One
+   * that does not stand goes on only for a permanent revocation, which does
+   * not expire with the list that states it: it covers no reason, and what
+   * else it says is not evidence. */
   why = list_fresh(c, i);
   if (why == GCERT_REVOCATION_STALE && c->p.use_deltas >= 0 &&
       (cert->freshest_crl != NULL || l->freshest_crl != NULL)) {
@@ -951,10 +1066,12 @@ static void consider(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer
     }
     if (d != NULL) {
       rescued = 1;
+      have_delta = 1;
       why = GCERT_REVOCATION_NONE;
     }
   }
-  if (why != GCERT_REVOCATION_NONE) {
+  stale = why == GCERT_REVOCATION_STALE;
+  if (why != GCERT_REVOCATION_NONE && !stale) {
     failed(g, why, l, &c->p, NULL, 0);
     return;
   }
@@ -966,8 +1083,26 @@ static void consider(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer
     return;
   }
   if (r != GCERT_OK || !entries_usable(l, &look)) {
-    failed(g, GCERT_REVOCATION_MALFORMED, NULL, &c->p, NULL, 0);
+    failed(g, stale ? GCERT_REVOCATION_STALE : GCERT_REVOCATION_MALFORMED, stale ? l : NULL,
+        &c->p, NULL, 0);
     return;
+  }
+  if (stale) {
+    /* What a fresh delta says of it is current whether or not the list is:
+     * it may have lifted the entry, or hold the revocation itself. */
+    memset(&dlook, 0, sizeof dlook);
+    d = find_delta(c, i, signer, cert, &dlook);
+    have_delta = 1;
+    if (c->error != GCERT_OK) {
+      return;
+    }
+    if (revoking_entry(&look, d != NULL ? &dlook : NULL, 1) == NULL &&
+        !stale_deltas(c, i, signer, cert, d, floor, g, 0)) {
+      if (c->error == GCERT_OK) {
+        failed(g, GCERT_REVOCATION_STALE, l, &c->p, NULL, 0);
+      }
+      return;
+    }
   }
   /* 7. The CRL issuer's own revocation, one level down and no further. */
   if (pool_at >= 0 && depth == 0 && !c->pool[pool_at].is_anchor) {
@@ -986,63 +1121,46 @@ static void consider(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer
     }
     floor = st->expires;
   }
-  /* 8. A delta, unless step 5 found it already. */
-  if (!rescued) {
+  /* 8. A delta, unless it was looked for already. */
+  if (!have_delta) {
     memset(&dlook, 0, sizeof dlook);
     d = find_delta(c, i, signer, cert, &dlook);
     if (c->error != GCERT_OK) {
       return;
     }
   }
-  /* Every step before the status passed: the list, and its delta, decide. */
+  /* 9. The status. */
+  hit = revoking_entry(&look, d != NULL ? &dlook : NULL, stale);
+  by_stale_delta = stale_deltas(c, i, signer, cert, d, floor, g, 1);
+  /* Every step before the status passed: the list, and its delta, decide. A
+   * stale list does only when it, or a delta to it, revoked. */
   if (c->hook != NULL && c->hook->crl_used != NULL) {
-    if (!rescued) {
+    if ((!stale && !rescued) || hit != NULL || by_stale_delta) {
       c->hook->crl_used(c->hook->ctx, l);
     }
     if (d != NULL) {
       c->hook->crl_used(c->hook->ctx, d);
     }
   }
-  /* 9. The status. A rescued list's own times bind nothing: the delta's do. */
-  list_times(l, &c->p, &tu, &nu, &exp);
-  {
-    const GCERT_CrlEntry * hit = NULL;
-    if (d != NULL && dlook.found) {
-      if (dlook.entry.reason_code != REASON_REMOVE_FROM_CRL) {
-        hit = &dlook.entry;
-      }
-      /* removeFromCRL: not revoked, whatever the complete list says. */
-    } else if (look.found && look.entry.reason_code != REASON_REMOVE_FROM_CRL) {
-      hit = &look.entry;
+  if (hit != NULL) {
+    /* The list that revoked binds; a complete list also with its delta,
+     * which alone binds when the complete list was stale. A revocation that
+     * rests on a stale list alone has that list's times. */
+    if (hit == &look.entry && stale) {
+      revoke(c, g, hit, 1, l, NULL, floor);
+    } else {
+      revoke(c, g, hit, 0, hit == &look.entry && !rescued ? l : NULL, d, floor);
     }
-    if (hit != NULL) {
-      int cmp = g->revoked ? entry_cmp(hit, &g->entry) : -1;
-      if (cmp > 0) {
-        return;
-      }
-      if (cmp < 0) {
-        g->revoked = 1;
-        g->entry = *hit;
-        g->have_times = 0;
-      }
-      /* Equal entries on two lists: the times fold, earliest binding. The
-       * list that revoked decides; a complete list also with its delta,
-       * which alone binds when the complete list was stale. */
-      if (hit == &look.entry && !rescued) {
-        decided_by(g, tu, nu, exp < floor ? exp : floor);
-      }
-      if (d != NULL) {
-        int64_t dtu, dnu, dexp;
-        list_times(d, &c->p, &dtu, &dnu, &dexp);
-        decided_by(g, dtu, dnu, dexp < floor ? dexp : floor);
-      }
-      return;
-    }
+  }
+  if (hit != NULL || stale || c->error != GCERT_OK) {
+    return;
   }
   /* Not revoked on this list: its reasons are covered. */
   g->mask |= interim;
   if (!g->revoked) {
+    /* A rescued list's own times bind nothing: the delta's do. */
     if (!rescued) {
+      list_times(l, &c->p, &tu, &nu, &exp);
       decided_by(g, tu, nu, exp);
     }
     if (d != NULL) {
@@ -1117,6 +1235,7 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
   if (g.revoked) {
     unusable(out, GCERT_REVOCATION_NONE);
     out->status = GCERT_REVOCATION_REVOKED;
+    out->stale = g.stale;
     out->revoked_at = g.entry.revoked_at;
     out->invalidity_date = g.entry.invalidity_date;
     out->reason_code = g.entry.reason_code;
@@ -1450,6 +1569,7 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   const unsigned char * nonce = NULL;
   size_t nonce_len = 0;
   int responder_unchecked = 0;
+  int stale = 0;
   int64_t vouched_until = INT64_MAX;
   const unsigned char * names[2];
   size_t name_lens[2];
@@ -1700,6 +1820,15 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     }
     /* An unchecked responder holds back only a good answer: believing a
      * revocation from it can only refuse. */
+    if (why == GCERT_REVOCATION_STALE && answer.status == GCERT_OCSP_REVOKED &&
+        answer.reason_code != GCERT_REVOCATION_NO_REASON &&
+        gcert_crl_reason_permanent(answer.reason_code)) {
+      /* A revocation stated to be permanent does not expire with the answer
+       * that states it. One without a reason does: a responder need not send
+       * the reason, so it may be a hold that has since been lifted. */
+      why = GCERT_REVOCATION_NONE;
+      stale = 1;
+    }
     if (why == GCERT_REVOCATION_NONE && responder_unchecked &&
         answer.status == GCERT_OCSP_GOOD) {
       why = GCERT_REVOCATION_RESPONDER_UNCHECKED;
@@ -1722,6 +1851,7 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     out->status = GCERT_REVOCATION_GOOD;
   } else {
     out->status = GCERT_REVOCATION_REVOKED;
+    out->stale = stale;
     out->revoked_at = answer.revoked_at;
     out->reason_code = answer.reason_code;
   }

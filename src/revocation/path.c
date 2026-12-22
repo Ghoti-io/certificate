@@ -242,7 +242,7 @@ static int rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer, int (*verify)(
   size_t i;
   if (have_key) {
     if (rec->entry != NULL) {
-      if (gcert_revstore_memo_get(c->in->store, rec->entry, key, &ok)) {
+      if (gcert_revstore_memo_get(c->in->store, rec->entry, key, c->now, &ok)) {
         return ok;
       }
     } else {
@@ -259,7 +259,7 @@ static int rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer, int (*verify)(
   ok = verify(rec, signer);
   if (have_key) {
     if (rec->entry != NULL) {
-      gcert_revstore_memo_put(c->in->store, rec->entry, key, ok);
+      gcert_revstore_memo_put(c->in->store, rec->entry, key, ok, c->now);
     } else if (rec->memo_count < LOCAL_MEMO) {
       memcpy(rec->memo[rec->memo_count].key, key, 32);
       rec->memo[rec->memo_count].ok = ok;
@@ -468,7 +468,10 @@ static int report_rank(GCERT_RevocationReason r) {
 
 /* <0 when @p a should be reported over @p b. */
 static int rev_cmp(const Item * a, const Item * b) {
-  int c = cmp_i64(a->r.revoked_at, b->r.revoked_at);
+  int c = gcert_revocation_order(a->r.reason_code, a->r.stale, b->r.reason_code, b->r.stale);
+  if (c == 0) {
+    c = cmp_i64(a->r.revoked_at, b->r.revoked_at);
+  }
   if (c == 0) {
     c = a->r.reason_code < b->r.reason_code ? -1 : a->r.reason_code > b->r.reason_code ? 1 : 0;
   }
@@ -728,6 +731,7 @@ static GCERT_Result decide(Ctx * c, const Items * items, int limited,
   if (rev != NULL) {
     out->status = GCERT_OUTCOME_REVOKED;
     pick = rev;
+    out->stale = rev->r.stale;
     out->revoked_at = rev->r.revoked_at;
     out->reason_code = rev->r.reason_code;
     out->invalidity_date = rev->r.invalidity_date;
@@ -763,7 +767,7 @@ static GCERT_Result decide(Ctx * c, const Items * items, int limited,
     out->staple_status = GCERT_STAPLE_NONE;
   } else if (staple->limited) {
     out->staple_status = GCERT_STAPLE_UNJUDGED;
-  } else if (staple->r.status != GCERT_REVOCATION_UNUSABLE) {
+  } else if (staple->r.status != GCERT_REVOCATION_UNUSABLE && !staple->r.stale) {
     out->staple_status = GCERT_STAPLE_USABLE;
   } else if (staple->r.reason == GCERT_REVOCATION_RESPONDER_UNCHECKED ||
       staple->r.reason == GCERT_REVOCATION_SIGNER_UNCHECKED) {
@@ -777,11 +781,13 @@ static GCERT_Result decide(Ctx * c, const Items * items, int limited,
       c->pending_len = staple->r.responder_len;
     }
   } else {
+    /* A stale staple is unsatisfactory also when the revocation it states
+     * still counts. */
     out->staple_status = GCERT_STAPLE_BAD;
   }
   if (out->staple_status == GCERT_STAPLE_BAD) {
     out->bad_staple = 1;
-    out->staple_reason = staple->r.reason;
+    out->staple_reason = staple->r.stale ? GCERT_REVOCATION_STALE : staple->r.reason;
     if (out->status == GCERT_OUTCOME_UNCHECKED && out->reason != GCERT_REVOCATION_LIMIT) {
       out->status = GCERT_OUTCOME_BAD_STAPLE;
     }
@@ -1128,7 +1134,10 @@ static GCERT_Result check_one(Ctx * c, size_t i, GCERT_RevocationOutcome * out) 
       it->source = GCERT_SOURCE_FETCHED;
     }
   }
-  /* The CRLs: the store's alone, then with the fetched. */
+  /* The CRLs: the store's alone, then with the fetched. Only the current
+   * list of an issuer and scope counts, so a revocation the store's lists
+   * state and a fetched list has replaced goes; the evaluation of all of
+   * them says so, unless the budget cut it short. */
   if (ns != 0) {
     r = crl_item(c, &items, cert, issuer, cands, ns, GCERT_SOURCE_STORE);
     if (r != GCERT_OK) {
@@ -1139,6 +1148,14 @@ static GCERT_Result check_one(Ctx * c, size_t i, GCERT_RevocationOutcome * out) 
     r = crl_item(c, &items, cert, issuer, cands, ns + nf, GCERT_SOURCE_FETCHED);
     if (r != GCERT_OK) {
       goto done;
+    }
+    if (ns != 0) {
+      Item * all = &items.v[items.n - 1];
+      if (!all->limited && all->r.status != GCERT_REVOCATION_REVOKED &&
+          all[-1].r.status == GCERT_REVOCATION_REVOKED) {
+        all[-1] = *all;
+        items.n--;
+      }
     }
   }
   r = decide(c, &items, c->limit_hit, out);
@@ -1251,17 +1268,21 @@ static void ctx_free(Ctx * c) {
 }
 
 /* Add to the store what was fetched and made usable by its own check for
- * this path (a signer accepted, in scope, fresh, a nonce that matched), with
+ * this path (a signer accepted, in scope, fresh or a permanent revocation,
+ * a nonce that matched), with
  * what was learned of its signature, in the canonical order so that the
  * store's contents do not depend on the order of the answers. A refusal is
  * not an error. */
 static void store_fetched(Ctx * c) {
   size_t i;
-  for (i = 0; i < c->in->fetched_count; i++) {
-    Rec * f = c->fetched_sorted[i];
+  /* The deltas first: a stale complete list is kept for the delta it goes
+   * with, when that is there. */
+  for (i = 0; i < 2 * c->in->fetched_count; i++) {
+    Rec * f = c->fetched_sorted[i % c->in->fetched_count];
     GCERT_RevEntry * e = NULL;
     size_t m;
-    if (!f->parsed || !f->usable) {
+    if (!f->parsed || !f->usable ||
+        (i < c->in->fetched_count) != (f->kind == GCERT_EVIDENCE_CRL && f->crl.delta)) {
       continue;
     }
     if (gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,
@@ -1269,7 +1290,7 @@ static void store_fetched(Ctx * c) {
       continue;
     }
     for (m = 0; m < f->memo_count; m++) {
-      gcert_revstore_memo_put(c->in->store, e, f->memo[m].key, f->memo[m].ok);
+      gcert_revstore_memo_put(c->in->store, e, f->memo[m].key, f->memo[m].ok, c->now);
     }
     gcert_revstore_unref(c->in->store, &e, 1);
   }

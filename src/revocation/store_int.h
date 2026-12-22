@@ -61,7 +61,8 @@ typedef struct GCERT_RevCertId {
 int gcert_revstore_cert_id(const GCERT_X509 * cert, const GCERT_X509 * issuer,
     GCERT_RevCertId * id);
 
-/* The CRLs, not expired at @p now, whose issuer is one of the @p n names
+/* The CRLs, not expired at @p now or kept for a permanent revocation
+ * (revocation.h, "Expiry"), whose issuer is one of the @p n names
  * (compared as RFC 5280 7.1 compares them). *out receives an array of
  * referenced entries (NULL when *count is 0), to be handed back to
  * gcert_revstore_release. */
@@ -69,7 +70,8 @@ GCERT_Result gcert_revstore_find_crls(GCERT_RevocationStore * store,
     const unsigned char * const * names, const size_t * name_lens, size_t n, int64_t now,
     GCERT_RevEntry *** out, size_t * count);
 
-/* The OCSP responses carrying a SingleResponse, not expired at @p now, whose
+/* The OCSP responses carrying a SingleResponse, not expired at @p now or
+ * a revocation for a stated permanent reason, whose
  * CertID is @p id's under its own hash. As gcert_revstore_find_crls. */
 GCERT_Result gcert_revstore_find_ocsp(GCERT_RevocationStore * store,
     const GCERT_RevCertId * id, int64_t now, GCERT_RevEntry *** out, size_t * count);
@@ -99,13 +101,16 @@ const GCERT_CrlIndex * gcert_reventry_index(const GCERT_RevEntry * e);
 const GCERT_Ocsp * gcert_reventry_ocsp(const GCERT_RevEntry * e);
 
 /* What a verification of @p e's signature by the key whose SubjectPublicKeyInfo
- * hashes to @p key (SHA-256) found: 1 and *ok when remembered, 0 when not. */
+ * hashes to @p key (SHA-256) found: 1 and *ok when remembered, 0 when not. A
+ * list verified before it was in force displaces the older ones here, once it
+ * is (gcert_revstore_memo_put). */
 int gcert_revstore_memo_get(GCERT_RevocationStore * store, GCERT_RevEntry * e,
-    const unsigned char key[32], int * ok);
+    const unsigned char key[32], int64_t now, int * ok);
 
-/* Remember it. */
+/* Remember it. A CRL that verified, is in force at @p now and has no critical
+ * extension that makes it unusable removes the older lists it replaces. */
 void gcert_revstore_memo_put(GCERT_RevocationStore * store, GCERT_RevEntry * e,
-    const unsigned char key[32], int ok);
+    const unsigned char key[32], int ok, int64_t now);
 
 #ifdef __cplusplus
 }

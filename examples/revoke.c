@@ -30,8 +30,8 @@
  * `--responder-crl <list.der>` (a CRL that may cover the responder; up to
  * four), `--local <cert.der>` (a responder trusted for every CA; once),
  * `--nonce <64 hex digits>` (the nonce the request carried) and `--require-nonce`.
- * Prints `good`, `revoked` or `unusable <reason>` and exits 0, 1 or 2. These
- * read each file into a buffer of GCERT_X509_DER_MAX bytes; `revoke path`
+ * Prints `good`, `revoked` (`revoked stale` when the evidence has expired) or
+ * `unusable <reason>` and exits 0, 1 or 2. These read each file into a buffer of GCERT_X509_DER_MAX bytes; `revoke path`
  * reads a list of any size.
  *
  * `revoke path <now> <anchor.der> <cert.der>... [--crl <list.der>]... [--pool
@@ -42,7 +42,8 @@
  * does not parse is reported on stderr and left out; one larger than
  * GCERT_Limits::max_crl_bytes is refused as it is read. It prints
  * `good`, `revoked <reason code>` (for the first certificate from the
- * anchor's end that is not good; -1 for no reason given), `unusable
+ * anchor's end that is not good; -1 for no reason given; followed by `stale`
+ * when the evidence has expired), `unusable
  * <reason>` (likewise), or `invalid-path <result>`, and exits 0 for good, 1
  * for revoked and 2 otherwise. `--no-deltas` sets the policy's use_deltas to
  * ignore delta CRLs.
@@ -480,7 +481,7 @@ static int path(int argc, char ** argv) {
     if (out.status == GCERT_REVOCATION_REVOKED) {
       /* A revocation found before an error still stands. */
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
-      printf("revoked %d\n", out.reason_code);
+      printf("revoked %d%s\n", out.reason_code, out.stale ? " stale" : "");
       code = 1;
     } else if (r != GCERT_OK) {
       code = 3;
@@ -646,7 +647,7 @@ int main(int argc, char ** argv) {
   }
   if (out.status == GCERT_REVOCATION_REVOKED) {
     /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
-    printf("revoked\n");
+    printf("revoked%s\n", out.stale ? " stale" : "");
     return 1;
   }
   /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
