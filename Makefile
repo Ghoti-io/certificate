@@ -957,8 +957,11 @@ fuzz-clean: ## Remove the fuzz build
 ORACLE := tools/oracle
 ORACLE_RUN := python3 $(ORACLE)/oracle_run.py
 
+# The container engine oracle-build uses.
+ORACLE_ENGINE ?= $(or $(GHOTI_CONTAINER_ENGINE),docker)
+
 oracle-build: ## Build the pinned openssl image
-	docker build -t localhost/ghoti-certificate-oracle-openssl:3.5.7 		-f $(ORACLE)/containers/openssl/Containerfile 		$(ORACLE)/containers/openssl
+	$(ORACLE_ENGINE) build -t localhost/ghoti-certificate-oracle-openssl:3.5.7 		-f $(ORACLE)/containers/openssl/Containerfile 		$(ORACLE)/containers/openssl
 
 oracle-version: ## Print which reference would answer, and fail if none would
 	@GHOTI_ORACLE_REQUIRED=1 $(ORACLE_RUN) openssl -- true
