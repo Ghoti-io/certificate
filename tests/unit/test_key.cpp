@@ -8,6 +8,7 @@
  */
 
 #include "test_helpers.h"
+#include "work_ratio.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1003,6 +1004,21 @@ TEST(KeyTls12, SigningArgumentsAndBufferTooSmall) {
     EXPECT_EQ(m, 0u);
     EXPECT_EQ(gcert_key_sign_tls12(l.key, GCERT_SIG_ED25519, nullptr, 1, sig, sizeof sig, &m),
         GCERT_ERR_INVALID);
+  }
+}
+
+/* A file of BEGIN lines without an END costs its own length to refuse, not
+ * that times the number of lines, and a key after them is still found. */
+TEST(KeyLoad, AFileOfUnendedBlocksIsReadInLinearTime) {
+  for (const std::string & line : unended_pem_lines()) {
+    auto refuse = [&line](size_t n) {
+      const std::string text = repeat(line, n);
+      GCERT_Key * k = nullptr;
+      EXPECT_EQ(gcert_key_from_pem(nullptr, text.data(), text.size(), nullptr, 0, nullptr, &k),
+          GCERT_ERR_FORMAT);
+      EXPECT_EQ(k, nullptr);
+    };
+    EXPECT_LT(work_ratio(refuse, 1000), kLinearRatio) << line;
   }
 }
 

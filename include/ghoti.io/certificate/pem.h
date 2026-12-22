@@ -82,6 +82,12 @@ GCERT_API GCERT_Result gcert_pem_decode(const void * text, size_t text_len,
  * one. On the other results it is unchanged. Arguments are as
  * ::gcert_pem_decode's.
  *
+ * A BEGIN line that another BEGIN line follows before any END line is a
+ * block without an END (RFC 7468 3 allows only base64 between a block's two
+ * lines), and is ::GCERT_ERR_CORRUPT whatever its length. A call reads no
+ * further than that second line, so walking a text costs time in proportion
+ * to its length, whatever the text holds.
+ *
  * @return ::GCERT_OK, ::GCERT_ERR_FORMAT when no block remains,
  *   ::GCERT_ERR_CORRUPT, ::GCERT_ERR_LIMIT, or ::GCERT_ERR_INVALID.
  */

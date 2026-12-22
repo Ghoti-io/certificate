@@ -8,6 +8,7 @@
  */
 
 #include "pki.h"
+#include "work_ratio.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -219,6 +220,23 @@ TEST(Trust, FilesPemAndDer) {
   EXPECT_EQ(added, 2u);
   std::remove(pem_path.c_str());
   std::remove(der_path.c_str());
+}
+
+/* A bundle of BEGIN lines without an END costs its own length, not that
+ * times the number of lines. */
+TEST(Trust, ABundleOfUnendedBlocksIsReadInLinearTime) {
+  for (const std::string & line : unended_pem_lines()) {
+    auto load = [&line](size_t n) {
+      const std::string text = repeat(line, n);
+      Store st;
+      size_t added = 99;
+      size_t skipped = 99;
+      EXPECT_EQ(gcert_trust_add_pem(st.s, text.data(), text.size(), &added, &skipped), GCERT_OK);
+      EXPECT_EQ(added, 0u);
+      EXPECT_EQ(skipped, n) << line;
+    };
+    EXPECT_LT(work_ratio(load, 1000), kLinearRatio) << line;
+  }
 }
 
 TEST(Trust, FindIssuersOrdersByKeyIdentifier) {

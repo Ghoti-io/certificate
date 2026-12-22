@@ -166,8 +166,45 @@ void gcert_b64_group(const unsigned char * in, size_t n, char out[4]) {
   out[3] = n > 2 ? B64[v & 63u] : '=';
 }
 
+static const char BEGIN_MARK[] = "-----BEGIN ";
+static const char END_MARK[] = "-----END ";
+#define BEGIN_MARK_LEN (sizeof BEGIN_MARK - 1u)
+#define END_MARK_LEN (sizeof END_MARK - 1u)
+
+/* Whether the `n` bytes of `mark` are at offset `i` of the text. */
+static int mark_at(const unsigned char * p, size_t len, size_t i, const char * mark,
+    size_t n) {
+  size_t k;
+
+  if (i > len || n > len - i) {
+    return 0;
+  }
+  for (k = 0; k < n; k++) {
+    if (p[i + k] != (unsigned char)mark[k]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* The offset of the first BEGIN mark at or after `i`, or `len`. */
+static size_t find_begin(const unsigned char * p, size_t len, size_t i) {
+  while (i < len && !mark_at(p, len, i, BEGIN_MARK, BEGIN_MARK_LEN)) {
+    i++;
+  }
+  return i;
+}
+
 /* Decode the first block at or after `start`. `end_pos` receives the offset
- * just past its END line, `no_block` is what to return when there is none. */
+ * just past its END line, `no_block` is what to return when there is none.
+ *
+ * Nothing past the next mark after the BEGIN line is read. A block holds only
+ * base64 between its own two lines (RFC 7468 3), and '-' is not in that
+ * alphabet, so a BEGIN mark met before any END mark means this block has no
+ * END: looking further could only find another block's. gcert_pem_next
+ * depends on it, because it steps past one BEGIN line at a time: a search
+ * that went on to the end of the text would read the rest of the file again
+ * for every BEGIN line without an END. */
 static GCERT_Result decode_from(const void * text, size_t text_len, size_t start,
     void * out, size_t cap, size_t * out_len, char * label, size_t label_cap,
     size_t * end_pos, GCERT_Result no_block) {
@@ -177,35 +214,20 @@ static GCERT_Result decode_from(const void * text, size_t text_len, size_t start
   size_t i;
   size_t label_len;
   size_t body;
-  static const char begin_mark[] = "-----BEGIN ";
-  static const char end_mark[] = "-----END ";
 
   if (out_len == NULL || (text == NULL && text_len != 0) ||
       (out == NULL && cap != 0) || (label == NULL && label_cap != 0)) {
     return GCERT_ERR_INVALID;
   }
   p = (const unsigned char *)text;
-  begin = NULL;
   if (start > text_len) {
     return GCERT_ERR_INVALID;
   }
-  for (i = start; i + sizeof begin_mark - 1u <= text_len; i++) {
-    size_t k;
-    int match = 1;
-    for (k = 0; k < sizeof begin_mark - 1u; k++) {
-      if (p[i + k] != (unsigned char)begin_mark[k]) {
-        match = 0;
-        break;
-      }
-    }
-    if (match) {
-      begin = p + i + sizeof begin_mark - 1u;
-      break;
-    }
-  }
-  if (begin == NULL) {
+  i = find_begin(p, text_len, start);
+  if (i == text_len) {
     return no_block;
   }
+  begin = p + i + BEGIN_MARK_LEN;
   label_len = 0;
   while ((size_t)(begin + label_len - p) + 5u <= text_len &&
       !(begin[label_len] == '-' && begin[label_len + 1u] == '-' )) {
@@ -231,22 +253,18 @@ static GCERT_Result decode_from(const void * text, size_t text_len, size_t start
   }
   body++;
   end_banner = NULL;
-  for (i = body; i + sizeof end_mark - 1u + label_len + 5u <= text_len; i++) {
+  for (i = body; i + END_MARK_LEN + label_len + 5u <= text_len; i++) {
     size_t k;
-    int match = 1;
-    for (k = 0; k < sizeof end_mark - 1u; k++) {
-      if (p[i + k] != (unsigned char)end_mark[k]) {
-        match = 0;
-        break;
-      }
+    if (mark_at(p, text_len, i, BEGIN_MARK, BEGIN_MARK_LEN)) {
+      break;  /* the next block starts, and this one had no END */
     }
-    if (!match) {
+    if (!mark_at(p, text_len, i, END_MARK, END_MARK_LEN)) {
       continue;
     }
-    if (!label_eq(begin, label_len, p + i + sizeof end_mark - 1u, label_len)) {
+    if (!label_eq(begin, label_len, p + i + END_MARK_LEN, label_len)) {
       return GCERT_ERR_CORRUPT;
     }
-    k = i + sizeof end_mark - 1u + label_len;
+    k = i + END_MARK_LEN + label_len;
     if (k + 5u > text_len || p[k] != '-' || p[k + 1u] != '-' ||
         p[k + 2u] != '-' || p[k + 3u] != '-' || p[k + 4u] != '-') {
       return GCERT_ERR_CORRUPT;
@@ -273,7 +291,7 @@ static GCERT_Result decode_from(const void * text, size_t text_len, size_t start
       label[label_len] = '\0';
     }
     if (end_pos != NULL) {
-      *end_pos = (size_t)(end_banner - p) + sizeof end_mark - 1u + label_len + 5u;
+      *end_pos = (size_t)(end_banner - p) + END_MARK_LEN + label_len + 5u;
     }
     return GCERT_OK;
   }
@@ -299,18 +317,9 @@ GCERT_Result gcert_pem_next(const void * text, size_t text_len, size_t * pos,
   } else if (result == GCERT_ERR_CORRUPT || result == GCERT_ERR_LIMIT) {
     /* Step over the BEGIN line of the block that failed, so that calling
      * again finds the next one rather than the same one forever. */
-    static const char begin_mark[] = "-----BEGIN ";
-    const unsigned char * p = (const unsigned char *)text;
-    size_t i;
-    for (i = *pos; i + sizeof begin_mark - 1u <= text_len; i++) {
-      size_t k = 0;
-      while (k < sizeof begin_mark - 1u && p[i + k] == (unsigned char)begin_mark[k]) {
-        k++;
-      }
-      if (k == sizeof begin_mark - 1u) {
-        *pos = i + k;
-        break;
-      }
+    size_t i = find_begin((const unsigned char *)text, text_len, *pos);
+    if (i != text_len) {
+      *pos = i + BEGIN_MARK_LEN;
     }
   }
   return result;
