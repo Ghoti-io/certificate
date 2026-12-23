@@ -636,8 +636,9 @@ static int name_add(Ctx * c, Names * names, const unsigned char * v, size_t len)
 }
 
 /* The issuers whose CRLs may bear on @p cert: its issuer, the cRLIssuer
- * names of its distribution points, and the issuers of the pool's
- * certificates named there (for a CRL issuer's own revocation). */
+ * names of its distribution points, and the issuers of the certificates
+ * named there, in the pool or on the path (for a CRL issuer's own
+ * revocation). */
 static int crl_names(Ctx * c, const GCERT_X509 * cert, Names * names) {
   size_t cursor = 0;
   GCERT_DistPoint dp;
@@ -661,9 +662,10 @@ static int crl_names(Ctx * c, const GCERT_X509 * cert, Names * names) {
       if (!name_add(c, names, v, vlen)) {
         return 0;
       }
-      for (k = 0; k < c->in->pool_count; k++) {
-        const GCERT_X509 * px = &c->pool_x[k];
-        if (c->pool_ok[k] && gcert_dn_same(px->subject, px->subject_len, v, vlen) &&
+      for (k = 0; k < c->in->pool_count + c->in->path_len - 1; k++) {
+        const int pooled = k < c->in->pool_count;
+        const GCERT_X509 * px = pooled ? &c->pool_x[k] : &c->in->path[k - c->in->pool_count];
+        if ((!pooled || c->pool_ok[k]) && gcert_dn_same(px->subject, px->subject_len, v, vlen) &&
             !name_add(c, names, px->issuer, px->issuer_len)) {
           return 0;
         }

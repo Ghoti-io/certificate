@@ -4331,6 +4331,40 @@ TEST(RevPath, APermanentRevocationOutlivesItsRespondersCertificate) {
       GCERT_OUTCOME_UNCHECKED);
 }
 
+/* The CRL issuer is on the path, above the certificate's issuer: the store is
+ * asked for the list that says how it stands itself, as for one in the pool. */
+TEST(RevPath, TheStoreSaysHowACrlIssuerOnThePathStands) {
+  World w;
+  const pki::Key sub_key = pki::key(0x61);
+  const Bytes sub = pki::raw_cert(pki::name("sub"), pki::name("ca"), sub_key, kCaKey, {pki::ca_extension()}, 6);
+  crlb::Dp dp;
+  dp.name = crlb::full({pki::gn_uri("http://ca.example/sub.crl")});
+  dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("ca"))});
+  const Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("sub"), kLeafKey, sub_key,
+      {crlb::cdp_extension({dp})}, 5);
+  crlb::Crl c = list_of("ca", kCaKey);
+  crlb::Idp idp;
+  idp.name = dp.name;
+  idp.indirect = true;
+  c.extensions = {crlb::idp_ext(idp)};
+  for (int revoked = 0; revoked < 2; revoked++) {
+    SCOPED_TRACE(revoked);
+    c.entries.clear();
+    if (revoked) {
+      c.entries = {crlb::entry(5, 1)};
+      c.entries[0].cert_issuer = crlb::names({pki::gn_dir(pki::name("sub"))});
+    }
+    PathRun r;
+    r.path = {leaf, sub, w.ca, w.root};
+    r.load_crl(root_list());
+    r.load_crl(ca_list());
+    r.load_crl(crlb::build(c));
+    r.go();
+    EXPECT_EQ(r.at(0).status, revoked ? GCERT_OUTCOME_REVOKED : GCERT_OUTCOME_GOOD);
+    EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
+  }
+}
+
 /* --- Deltas ---------------------------------------------------------------- */
 
 /* A later lone delta takes the place of an earlier one only when it repeats
