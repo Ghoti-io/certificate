@@ -241,8 +241,9 @@ typedef struct GCERT_Revocation {
    * the certificate it revokes, and says nothing else: it never makes a
    * certificate good, nor covers a reason. RFC 5280 has two reasons that are
    * not permanent, certificateHold and removeFromCRL; for an absent one see
-   * @p permanent. 0 for any other result. A caller that sees 1 is reading
-   * evidence it should have replaced.
+   * @p permanent. Evidence whose signer's certificate has expired since it was
+   * issued is past its freshness too, whatever its own dates. 0 for any other
+   * result. A caller that sees 1 is reading evidence it should have replaced.
    */
   int stale;
   /**
@@ -399,7 +400,8 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    (and whose subjectKeyIdentifier is the list's authorityKeyIdentifier when
  *    both are present), that may sign lists, whose key verifies the list, and
  *    for which ::gcert_chain_build finds a path to GCERT_CrlOptions::anchor
- *    at @p now; a pool certificate identical to the anchor needs no path. A
+ *    at @p now (for a permanent revocation the list's thisUpdate also serves:
+ *    step 9); a pool certificate identical to the anchor needs no path. A
  *    path build that passes GCERT_Limits::max_chain_attempts is that pool
  *    certificate refused, as ::gcert_chain_build refuses an issuer, and the
  *    check goes on. When none is found: the failure of @p issuer when it
@@ -413,7 +415,8 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    passed over, neither deciding nor failing, when another complete
  *    candidate has the same issuer, the same issuingDistributionPoint and
  *    authorityKeyIdentifier (byte for byte, or both absent), is later, is
- *    verified by the signer's key, and could decide itself:
+ *    verified by the signer's key (whichever certificate it is read from),
+ *    and could decide itself:
  *    usable as a list (step 3), fresh or kept by a delta (step 5), and its
  *    entries usable (step 6). So a certificateHold the newer list lifted
  *    does not revoke from the older, in either order of the candidates. A
@@ -480,6 +483,15 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    hold is no evidence, a stale removeFromCRL lifts nothing, and a stale
  *    list covers no reason. The same rule reads the lists about a CRL
  *    issuer (step 7) and a delegated OCSP responder.
+ *    **Past its CRL issuer's certificate** a list revokes for the same
+ *    permanent reasons, also while it is fresh, and says nothing else. RFC
+ *    5280 6.3.3 (f) validates the CRL issuer's path as of the current time; a
+ *    pool certificate with no path at @p now is taken here when it had one at
+ *    the list's thisUpdate, or within GCERT_RevocationPolicy::clock_skew of it,
+ *    every certificate of the path and the anchor in force. The rest of steps
+ *    4 and 7 holds as ever: the same anchor, cRLSign, the signature, and the
+ *    CRL issuer's own revocation asked at @p now. The result is reported as
+ *    GCERT_Revocation::stale, whatever the list's own dates.
  *    **On a delta alone** (GCERT_Revocation::delta_only), fresh or stale, an
  *    entry revokes for the same permanent reasons, unless a complete list of
  *    the same issuer, scope and key that could decide has a cRLNumber no
@@ -737,8 +749,11 @@ GCERT_API GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidenc
  * the list; and so is one that a good OCSP answer vouches for and the later
  * answer revokes. What the older evidence revokes stays revoked. The same
  * holds when a verified entry is evicted and older evidence of its place (a
- * loaded list, say) stays. This is known of the store's own entries: the same
- * old bytes handed to a check that has no such entry are judged by their dates.
+ * loaded list, say) stays. This is known of the store's own entries: an old
+ * list, delta or response handed to a check from elsewhere (a staple, a
+ * fetched answer, ::gcert_crl_check's candidates) is judged by its own dates,
+ * and while those have it in force it may say good. That is what evidence in
+ * force means: nothing in it says that later evidence exists.
  *
  * **What it never holds.** An answer of "unavailable": a failed fetch is the
  * caller's to remember and retry. A certificateHold is kept until its own

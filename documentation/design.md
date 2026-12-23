@@ -191,6 +191,21 @@ else. The rules:
   severe verdict.
 - **The same rule reads the lists about a signer.** A CRL issuer or a
   delegated responder revoked for good on a stale list is revoked.
+- **It outlives its CRL issuer's certificate too.** A list signed by a
+  certificate other than the issuer's (an indirect list, a separate CRL key)
+  needs that certificate's path, and 6.3.3 (f) has it validated by section 6.1,
+  whose 6.1.3 (a)(2) asks that each validity period include the current time.
+  So the end of the CRL issuer's certificate used to take its permanent
+  revocations with it. For those alone the path is validated as of the list's
+  thisUpdate instead, within the clock skew: a signature made while the
+  certificate was good does not become untrue when it ends, and 3.3 leaves the
+  entry standing. Everything else (f) and (g) ask is asked: the same trust
+  anchor, cRLSign, the signature; and the CRL issuer's own revocation is still
+  asked as of now. A hold, an absent reason on a partition that includes holds,
+  and a list's silence stay subject to (f) as written. A list still fresh by
+  its own dates is read the same way, and reported as `stale`: otherwise a
+  revocation would vanish when the CRL issuer's certificate ended and come back
+  when the list did.
 
 **A delta alone proves a permanent revocation, and nothing else.** RFC 5280
 5.2.4 has a delta combined with a complete list, and a check that held only the
@@ -515,7 +530,8 @@ even so is refused, and then the older evidence is marked. It keeps what it
 revokes and loses its good: the store has seen later evidence verify, so
 silence on the older is not the issuer's current word. The certificate is
 unchecked, which hard fail refuses and either mode fetches for again. The mark is on
-the entry alone; there is no memory of lists the store never held. Evicting a
+the entry alone; there is no memory of lists the store never held, so an old
+list or delta handed to a check from elsewhere is judged by its own dates. Evicting a
 verified list while an older, loaded one of its place stays marks that one
 for the same reason.
 

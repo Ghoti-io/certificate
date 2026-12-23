@@ -4331,6 +4331,130 @@ TEST(RevPath, APermanentRevocationOutlivesItsRespondersCertificate) {
       GCERT_OUTCOME_UNCHECKED);
 }
 
+/* --- A CRL issuer whose certificate has expired --------------------------- */
+
+namespace {
+
+/* ica's indirect list about ca's certificates. */
+struct IndirectList {
+  std::vector<crlb::Entry> entries;
+  int64_t from = kNow - 3 * kDay;
+  int64_t to = kNow - 2 * kDay;
+  uint64_t number = 7;
+  uint64_t base = 0;                /* of a delta */
+  unsigned reasons = 0;             /* onlySomeReasons */
+  pki::Key signer = kIcaKey;
+
+  Bytes der() const {
+    crlb::Crl c = list_of("ica", signer);
+    crlb::Idp idp;
+    idp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+    idp.indirect = true;
+    idp.some_reasons_set = reasons != 0;
+    idp.some_reasons = reasons;
+    c.extensions = {crlb::idp_ext(idp), crlb::number_ext(number)};
+    if (base != 0) {
+      c.extensions.push_back(crlb::delta_ext(base));
+    }
+    c.this_update = from;
+    c.next_update = to;
+    c.entries = entries;
+    for (crlb::Entry & e : c.entries) {
+      e.cert_issuer = crlb::names({pki::gn_dir(pki::name("ca"))});
+    }
+    return crlb::build(c);
+  }
+};
+
+/* ica's certificate, in force between two times. */
+Bytes ica_cert(int64_t from, int64_t to, const std::string & issuer = "root",
+    const pki::Key & signer = kRootKey, unsigned usage = crlb::kKuCrlSign, unsigned serial = 3) {
+  return pki::raw_cert(pki::name("ica"), pki::name(issuer), kIcaKey, signer,
+      {crlb::ku_extension(usage), cdp({"http://root.example/ica.crl"})}, serial, from, to);
+}
+
+/* The indirect leaf under a soft policy: root's list in force, @p pool, @p lists fetched. */
+void indirect_run(PathRun & r, const std::vector<Bytes> & pool, const std::vector<Bytes> & lists) {
+  World w;
+  r.path = {w.indirect_leaf, w.ca, w.root};
+  r.policy.soft_fail = 1;
+  r.pool = pool;
+  for (const Bytes & l : lists) {
+    r.fetched.push_back(fetched_crl(0, l));
+  }
+  r.go();
+}
+
+}  // namespace
+
+/* A permanent revocation outlives the certificate of the CRL issuer that
+ * signed it, whose path was valid at the list's thisUpdate, whether the list
+ * itself has expired or not. */
+TEST(RevPath, APermanentRevocationOutlivesItsCrlIssuersCertificate) {
+  const Bytes ended = ica_cert(kNow - 30 * kDay, kNow - kDay);
+  const int64_t until[] = {kNow - 2 * kDay, kNow + 4 * kDay};
+  for (int64_t to : until) {
+    for (int reason : {1, -1}) {
+      for (uint64_t base : {0, 6}) {
+        SCOPED_TRACE(::testing::Message() << (to > kNow ? "fresh" : "expired") << " reason " << reason
+            << " base " << base);
+        IndirectList l;
+        l.to = to;
+        l.base = base;
+        l.entries = {crlb::entry(5, reason)};
+        PathRun r;
+        r.load_crl(root_list());
+        indirect_run(r, {ended}, {l.der()});
+        EXPECT_EQ(r.out->verdict, GCERT_PATH_REVOKED);
+        EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_REVOKED);
+        EXPECT_EQ(r.at(0).stale, 1);
+        EXPECT_EQ(r.at(0).delta_only, base != 0);
+        EXPECT_LE(r.at(0).expires, kNow);
+        EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
+        r.fetched.clear();   /* and from the store */
+        EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+        /* With a forged one, later, beside it. */
+        IndirectList forged = l;
+        forged.signer = kStrangerKey;
+        forged.from = kNow - 2 * kDay;
+        forged.number = 8;
+        r.fetched = {fetched_crl(0, forged.der())};
+        EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+        /* No verification to be had for it is said. */
+        r.fetched = {fetched_crl(0, l.der())};
+        gcert_revstore_free(r.store);
+        r.store = nullptr;
+        r.max_checks = 1;
+        EXPECT_EQ(r.go().verdict, GCERT_PATH_UNREAD_REVOCATION);
+      }
+    }
+  }
+  /* The certificate in force and one above it not, or no longer. */
+  const pki::Key mid_key = pki::key(0x60);
+  auto mid = [&](int64_t from, int64_t to) {
+    return pki::raw_cert(pki::name("mid"), pki::name("root"), mid_key, kRootKey, {pki::ca_extension()}, 20,
+        from, to);
+  };
+  const Bytes under = ica_cert(kNow - 30 * kDay, kNow + kDay, "mid", mid_key);
+  crlb::Crl of_mid = list_of("mid", mid_key);
+  IndirectList l;
+  l.entries = {crlb::entry(5, 1)};
+  for (int then = 0; then < 2; then++) {
+    SCOPED_TRACE(then);
+    PathRun r;
+    r.load_crl(root_list());
+    r.load_crl(crlb::build(of_mid));
+    indirect_run(r, {under, mid(kNow - 30 * kDay, then ? kNow - kDay : kNow - 4 * kDay)}, {l.der()});
+    EXPECT_EQ(r.at(0).status, then ? GCERT_OUTCOME_REVOKED : GCERT_OUTCOME_UNCHECKED);
+    if (then) {
+      gcert_revstore_free(r.store);
+      r.store = nullptr;
+      r.max_checks = 1;   /* the path alone takes two */
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_UNREAD_REVOCATION);
+    }
+  }
+}
+
 /* The CRL issuer is on the path, above the certificate's issuer: the store is
  * asked for the list that says how it stands itself, as for one in the pool. */
 TEST(RevPath, TheStoreSaysHowACrlIssuerOnThePathStands) {
@@ -4362,6 +4486,110 @@ TEST(RevPath, TheStoreSaysHowACrlIssuerOnThePathStands) {
     r.go();
     EXPECT_EQ(r.at(0).status, revoked ? GCERT_OUTCOME_REVOKED : GCERT_OUTCOME_GOOD);
     EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
+  }
+}
+
+/* Nothing else outlives it, and nothing else asked of the CRL issuer is let go. */
+TEST(RevPath, AnExpiredCrlIssuerSaysNothingElse) {
+  const Bytes ended = ica_cert(kNow - 30 * kDay, kNow - kDay);
+  const int64_t at = kNow - 3 * kDay;
+  for (int64_t to : {kNow - 2 * kDay, kNow + 4 * kDay}) {
+    SCOPED_TRACE(to > kNow ? "fresh" : "expired");
+    IndirectList revokes;
+    revokes.to = to;
+    revokes.entries = {crlb::entry(5, 1)};
+    IndirectList silent = revokes;
+    silent.entries = {crlb::entry(9, 1)};
+    IndirectList hold = revokes;
+    hold.entries = {crlb::entry(5, 6)};
+    IndirectList partition = revokes;
+    partition.entries = {crlb::entry(5, -1)};
+    partition.reasons = crlb::kHold | crlb::kKeyCompromise;
+    IndirectList stranger = revokes;
+    stranger.signer = kStrangerKey;
+    struct Case {
+      const char * what;
+      Bytes ica;
+      IndirectList list;
+      GCERT_OutcomeStatus says;
+    };
+    const Case cases[] = {
+        {"control", ended, revokes, GCERT_OUTCOME_REVOKED},
+        {"does not name it", ended, silent, GCERT_OUTCOME_UNCHECKED},
+        {"on hold", ended, hold, GCERT_OUTCOME_UNCHECKED},
+        {"no reason, on a partition with holds", ended, partition, GCERT_OUTCOME_UNCHECKED},
+        {"signed by another key", ended, stranger, GCERT_OUTCOME_UNCHECKED},
+        {"ended before it", ica_cert(kNow - 30 * kDay, at - kDay), revokes, GCERT_OUTCOME_UNCHECKED},
+        {"ended just before it", ica_cert(kNow - 30 * kDay, at - kSkew), revokes, GCERT_OUTCOME_REVOKED},
+        {"ended past the skew", ica_cert(kNow - 30 * kDay, at - kSkew - 1), revokes, GCERT_OUTCOME_UNCHECKED},
+        {"began just after it", ica_cert(at + kSkew, kNow - kDay), revokes, GCERT_OUTCOME_REVOKED},
+        {"began past the skew", ica_cert(at + kSkew + 1, kNow - kDay), revokes, GCERT_OUTCOME_UNCHECKED},
+        {"not issued under the anchor", ica_cert(kNow - 30 * kDay, kNow - kDay, "root", kStrangerKey), revokes,
+            GCERT_OUTCOME_UNCHECKED},
+        {"not for signing lists", ica_cert(kNow - 30 * kDay, kNow - kDay, "root", kRootKey, 1u), revokes,
+            GCERT_OUTCOME_UNCHECKED},
+    };
+    for (const Case & c : cases) {
+      SCOPED_TRACE(c.what);
+      PathRun r;
+      r.load_crl(root_list());
+      indirect_run(r, {c.ica}, {c.list.der()});
+      EXPECT_EQ(r.at(0).status, c.says);
+      EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
+    }
+    /* A path that held for a later list, which is forged, is none for this. */
+    IndirectList forged = stranger;
+    forged.from = kNow - 3 * kDay / 2;
+    forged.to = kNow - kDay;
+    forged.number = 8;
+    PathRun two;
+    two.load_crl(root_list());
+    indirect_run(two, {ica_cert(kNow - 2 * kDay, kNow - kDay)}, {forged.der(), revokes.der()});
+    EXPECT_EQ(two.at(0).status, GCERT_OUTCOME_UNCHECKED);
+    /* Its own revocation counts as before, and is asked for. */
+    PathRun gone;
+    gone.load_crl(root_list({crlb::entry(3, 1)}));
+    indirect_run(gone, {ended}, {revokes.der()});
+    EXPECT_EQ(gone.at(0).status, GCERT_OUTCOME_UNCHECKED);
+    EXPECT_EQ(gone.at(0).reason, GCERT_REVOCATION_SIGNER);
+    PathRun unknown;
+    indirect_run(unknown, {ended}, {revokes.der()});
+    EXPECT_EQ(unknown.at(0).status, GCERT_OUTCOME_UNCHECKED);
+    EXPECT_EQ(unknown.at(0).reason, GCERT_REVOCATION_SIGNER_UNCHECKED);
+    EXPECT_EQ(Bytes(unknown.at(0).responder, unknown.at(0).responder + unknown.at(0).responder_len), ended);
+  }
+}
+
+/* The CRL issuer's certificate was renewed with its key: its current list
+ * takes the place of the older ones whichever certificate they are read with. */
+TEST(RevPath, ARenewedCrlIssuersCurrentListTakesTheOlderOnesPlace) {
+  const Bytes ended = ica_cert(kNow - 30 * kDay, kNow - kDay);
+  const Bytes renewed = ica_cert(kNow - 2 * kDay, kNow + 30 * kDay, "root", kRootKey, crlb::kKuCrlSign, 13);
+  const Bytes other = ica_cert(kNow - 30 * kDay, kNow + 30 * kDay);
+  IndirectList now;
+  now.from = kNow - 3600;
+  now.to = kNow + kDay;
+  now.number = 8;
+  for (int order = 0; order < 2; order++) {
+    for (int reason : {1, 6}) {
+      for (bool both : {false, true}) {   /* both certificates in force */
+        SCOPED_TRACE(::testing::Message() << order << " reason " << reason << (both ? " both" : ""));
+        IndirectList older;
+        older.entries = {crlb::entry(5, reason)};
+        older.to = reason == 6 ? kNow + kDay : older.to;
+        const Bytes first = both ? other : ended;
+        PathRun r;
+        r.load_crl(root_list());
+        indirect_run(r, order ? std::vector<Bytes>{renewed, first} : std::vector<Bytes>{first, renewed},
+            {older.der(), now.der()});
+        EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+        /* Alone, the older one says what it says. */
+        PathRun alone;
+        alone.load_crl(root_list());
+        indirect_run(alone, {first, renewed}, {older.der()});
+        EXPECT_EQ(alone.at(0).status, GCERT_OUTCOME_REVOKED);
+      }
+    }
   }
 }
 
