@@ -4253,6 +4253,62 @@ TEST(RevPath, AGoodAnswerWhoseRevocationDoesNotFitNoLongerSaysGood) {
   EXPECT_EQ(r.go().verdict, GCERT_PATH_UNCHECKED_HARD);
 }
 
+/* The successor finds no memory, whichever allocation fails: what the store
+ * knows afterwards is what it knows when it finds no room. */
+TEST(RevPath, EvidenceWhoseSuccessorFindsNoMemoryNoLongerSaysGood) {
+  World w;
+  ocspb::Response good = by_issuer(w.ca, kCaKey, w.leaf);
+  good.singles[0].this_update = kNow - 3600;
+  const Bytes held_first[] = {numbered(7, {}, false), ocspb::build(good)};
+  const Answer next[] = {fetched_crl(0, numbered(8, {crlb::entry(5, 6)}, false)),
+      fetched_ocsp(0, revoked_ocsp(w, 1, false))};
+  for (int kind = 0; kind < 2; kind++) {
+    SCOPED_TRACE(kind ? "ocsp" : "crl");
+    size_t unchecked = 0;
+    bool stored = false;
+    for (size_t at = 1; at < 100 && !stored; at++) {
+      SCOPED_TRACE(at);
+      Counter count;
+      GCERT_Allocator a = counting(&count);
+      PathRun r;
+      ASSERT_EQ(gcert_revstore_new(nullptr, &a, &r.store), GCERT_OK);
+      r.path = {w.leaf, w.ca};
+      if (kind) {
+        r.load_ocsp(held_first[kind]);
+      } else {
+        r.load_crl(held_first[kind]);
+      }
+      ASSERT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+      size_t held = 0;
+      count.fail_at = count.calls + at;
+      const GCERT_Result res = keep(r, {next[kind]}, &held);
+      count.fail_at = 0;
+      stored = held == 1;
+      const GCERT_OutcomeStatus says = (r.go(), r.at(0).status);
+      if (stored) {
+        EXPECT_EQ(res, GCERT_OK);
+        EXPECT_EQ(says, GCERT_OUTCOME_REVOKED);
+        continue;
+      }
+      EXPECT_EQ(res, GCERT_ERR_OOM);
+      if (says == GCERT_OUTCOME_GOOD) {
+        EXPECT_EQ(unchecked, 0u) << "it failed before anything had verified";
+        continue;
+      }
+      unchecked++;
+      EXPECT_EQ(says, GCERT_OUTCOME_UNCHECKED);
+      EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_STALE);
+      EXPECT_EQ(stats_of(r).entries, 1u);
+      /* The next time there is memory. */
+      EXPECT_EQ(keep(r, {next[kind]}, &held), GCERT_OK);
+      EXPECT_EQ(held, 1u);
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+    }
+    EXPECT_TRUE(stored);
+    EXPECT_GE(unchecked, 3u);
+  }
+}
+
 /* --- A responder whose certificate has expired ----------------------------- */
 
 /* A permanent revocation outlives the certificate of the responder that signed

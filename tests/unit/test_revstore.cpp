@@ -1833,6 +1833,82 @@ TEST(RevStore, AnAnswerAboutAnotherIssuerIsNotFound) {
   EXPECT_EQ(w.find(st.s, w.leaf.x), 1u);
 }
 
+/* Refused by the bound on one list, or for want of memory at any
+ * allocation, a verified newcomer leaves the older evidence marked; the bytes
+ * already held are not made old by themselves, and nothing unverified marks. */
+TEST(RevStore, ARefusedNewcomerMarksWhateverTheStoreRanOutOf) {
+  Ocsp w;
+  unsigned char k[32];
+  std::memset(k, 1, sizeof k);
+  auto say = [&](int64_t at, bool revoked) {
+    ocspb::Response r = w.about(w.leaf.x);
+    r.singles.push_back(ocspb::single_for(w.ca.x, w.leaf2.x));
+    for (auto & one : r.singles) {
+      one.this_update = at;
+    }
+    if (revoked) {
+      r.singles[0].status = GCERT_OCSP_REVOKED;
+      r.singles[0].reason = 1;
+    }
+    return ocspb::build(r);
+  };
+  crlb::Crl longer = ca_list(8);
+  for (int i = 0; i < 40; i++) {
+    longer.entries.push_back(crlb::entry(1000 + i, 6));
+  }
+  const Bytes first[] = {crlb::build(ca_list(7)), say(kNow - 3600, false)};
+  const Bytes then[] = {crlb::build(longer), say(kNow - 60, true)};
+  const unsigned kinds[] = {GCERT_EVIDENCE_CRL, GCERT_EVIDENCE_OCSP};
+  for (int kind = 0; kind < 2; kind++) {
+    for (int verified = 0; verified < 2; verified++) {
+      for (int again = 0; again < 2; again++) {   /* the bytes held already */
+        size_t failed = 0;
+        bool done = false;
+        for (size_t at = 0; at < 64 && !done; at++) {   /* 0: the bound, and memory enough */
+          SCOPED_TRACE(::testing::Message() << kind << verified << again << " " << at);
+          GCERT_Limits lim;
+          gcert_limits_default(&lim);
+          if (at == 0 && !again) {
+            lim.max_crl_bytes = static_cast<uint32_t>(first[0].size());
+          }
+          Live live;
+          GCERT_Allocator a = live_alloc(&live);
+          Store st(&lim, &a);
+          const Bytes & old = again ? then[kind] : first[kind];
+          GCERT_RevEntry * one = nullptr;
+          GCERT_Result r = gcert_revstore_add(st.s, kinds[kind], old.data(), old.size(),
+              GCERT_STORE_FETCHED, kNow, nullptr, verified ? k : nullptr, &one);
+          ASSERT_EQ(r, GCERT_OK);
+          if (at != 0) {
+            live.fail_at = live.calls + at;
+          }
+          GCERT_RevEntry * two = nullptr;
+          r = gcert_revstore_add(st.s, kinds[kind], then[kind].data(), then[kind].size(),
+              GCERT_STORE_FETCHED, kNow, nullptr, verified ? k : nullptr, verified ? &two : nullptr);
+          live.fail_at = 0;
+          if (r != GCERT_OK) {
+            EXPECT_EQ(r, at == 0 ? GCERT_ERR_LIMIT : GCERT_ERR_OOM);
+            EXPECT_EQ(two, nullptr);
+            EXPECT_EQ(gcert_revstore_outdated(st.s, one), verified && !again);
+            failed += at != 0;
+          } else if (at != 0) {
+            done = true;
+            EXPECT_EQ(gcert_revstore_outdated(st.s, one), 0);
+          } else {
+            EXPECT_TRUE(again || kind == 1) << "the bound refuses the longer list";
+          }
+          gcert_revstore_unref(st.s, &one, 1);
+          if (two != nullptr) {
+            gcert_revstore_unref(st.s, &two, 1);
+          }
+        }
+        EXPECT_TRUE(done);
+        EXPECT_GE(failed, 3u);
+      }
+    }
+  }
+}
+
 TEST(RevStore, ASupersededListNoOneHoldsIsFreedAtOnce) {
   /* #2 verified and was handed back; then #3 of the same scope verifies by
    * the same key. #2 leaves the store and, held by no one, is freed then,

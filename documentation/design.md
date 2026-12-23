@@ -528,7 +528,9 @@ hold of the mutex. (They used to be two steps: a store full with one list
 refused the next one, and went on answering from the old.) A successor too large
 even so is refused, and then the older evidence is marked. It keeps what it
 revokes and loses its good: the store has seen later evidence verify, so
-silence on the older is not the issuer's current word. The certificate is
+silence on the older is not the issuer's current word. Running out of memory is
+the same as running out of room: the mark is made from the caller's bytes and
+allocates nothing. The certificate is
 unchecked, which hard fail refuses and either mode fetches for again. The mark is on
 the entry alone; there is no memory of lists the store never held, so an old
 list or delta handed to a check from elsewhere is judged by its own dates. Evicting a

@@ -743,7 +743,8 @@ GCERT_API GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidenc
  * repeats, leaves in the same step as the new one comes in, so a full store
  * still takes its own lists' successors, and never has neither. **If the new
  * one does not fit even so, the older evidence stays and no longer says
- * good**: the store knows that later evidence has verified. A certificate
+ * good**: the store knows that later evidence has verified. It is the same
+ * whatever the store ran out of, memory (::GCERT_ERR_OOM) included. A certificate
  * that such a list, complete or delta, does not name is unchecked
  * (::GCERT_REVOCATION_STALE), not good, unless a later delta is read beside
  * the list; and so is one that a good OCSP answer vouches for and the later

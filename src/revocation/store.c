@@ -756,6 +756,25 @@ static Need need_for(const GCERT_RevocationStore * s, size_t bytes, Need gone) {
   return need;
 }
 
+/* @p k: what @p one, a SingleResponse of @p e's, answers for and says. */
+static void key_of(OcspKey * k, GCERT_RevEntry * e, const GCERT_OcspEntry * one) {
+  k->entry = e;
+  k->hash = one->hash;
+  k->name_hash = one->name_hash;
+  k->name_hash_len = one->name_hash_len;
+  k->key_hash = one->key_hash;
+  k->key_hash_len = one->key_hash_len;
+  k->serial = one->serial;
+  k->serial_len = one->serial_len;
+  strip(&k->serial, &k->serial_len);
+  k->h = fnv(k->serial, k->serial_len);
+  k->this_update = one->single.this_update;
+  k->life = life_of(one->single.this_update, one->single.have_next_update,
+      one->single.next_update);
+  k->revoked = one->single.status == GCERT_OCSP_REVOKED;
+  k->lasting = k->revoked && gcert_crl_reason_permanent(one->single.reason_code);
+}
+
 /* Parse @p e's bytes (already copied in), and fill in its keys, times and
  * size. */
 static GCERT_Result prepare(const GCERT_RevocationStore * s, GCERT_RevEntry * e) {
@@ -815,21 +834,7 @@ static GCERT_Result prepare(const GCERT_RevocationStore * s, GCERT_RevEntry * e)
       if (gcert_ocsp_entry_next(&p, &left, &one) != GCERT_OK) {
         return GCERT_ERR_CORRUPT;
       }
-      k->entry = e;
-      k->hash = one.hash;
-      k->name_hash = one.name_hash;
-      k->name_hash_len = one.name_hash_len;
-      k->key_hash = one.key_hash;
-      k->key_hash_len = one.key_hash_len;
-      k->serial = one.serial;
-      k->serial_len = one.serial_len;
-      strip(&k->serial, &k->serial_len);
-      k->h = fnv(k->serial, k->serial_len);
-      k->this_update = one.single.this_update;
-      k->life = life_of(one.single.this_update, one.single.have_next_update,
-          one.single.next_update);
-      k->revoked = one.single.status == GCERT_OCSP_REVOKED;
-      k->lasting = k->revoked && gcert_crl_reason_permanent(one.single.reason_code);
+      key_of(k, e, &one);
       e->lasting |= k->lasting;
       if (k->life.next > e->life.next) {
         e->life.next = k->life.next;
@@ -958,6 +963,8 @@ static GCERT_RevEntry * replaced_by(GCERT_RevocationStore * s, const GCERT_RevEn
     const unsigned char key[32], int64_t now, Need * gone, int * superseded);
 static void remember(GCERT_RevEntry * e, const unsigned char key[32], int ok, int swept);
 static int time_state(const GCERT_RevocationStore * s, const GCERT_RevEntry * e, int64_t now);
+static void outdate_refused(GCERT_RevocationStore * s, unsigned kind, const void * der, size_t len,
+    const unsigned char * key);
 
 /* Make room for @p e, which @p key (or NULL) verified. What it takes the place
  * of is room, and leaves in this same step, or not at all: the store never has
@@ -982,26 +989,15 @@ static int take_place(GCERT_RevocationStore * s, const GCERT_RevEntry * e,
   return ok;
 }
 
-GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const void * der,
-    size_t len, unsigned origin, int64_t now, int * stored, const unsigned char * key,
-    GCERT_RevEntry ** held) {
+/* gcert_revstore_add, its arguments checked. */
+static GCERT_Result add(GCERT_RevocationStore * s, unsigned kind, const void * der, size_t len,
+    unsigned origin, int64_t now, int * stored, const unsigned char * key, GCERT_RevEntry ** held) {
   GCERT_RevEntry * e;
   GCERT_RevEntry * dead = NULL;  /* chained through dnext, freed after the unlock */
   Alias * spare_alias = NULL;    /* a CRL's issuer, should it be a new name */
   Issuer * spare_issuer = NULL;
   GCERT_Result r;
 
-  if (stored != NULL) {
-    *stored = 0;
-  }
-  if (held != NULL) {
-    *held = NULL;
-  }
-  if (s == NULL || (der == NULL && len != 0) || len == 0 ||
-      (origin != GCERT_STORE_LOADED && origin != GCERT_STORE_FETCHED) ||
-      (kind != GCERT_EVIDENCE_CRL && kind != GCERT_EVIDENCE_OCSP)) {
-    return GCERT_ERR_INVALID;
-  }
   /* The parser's bound first, so an oversized input is not copied. */
   if (kind == GCERT_EVIDENCE_CRL ? len > s->lim.max_crl_bytes : len > GCERT_X509_DER_MAX) {
     return GCERT_ERR_LIMIT;
@@ -1076,8 +1072,6 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
             !take_place(s, e, key, now, may, &superseded, &dead))) {
       if (!superseded) {
         s->lost += held != NULL || origin == GCERT_STORE_LOADED;
-        e->verified |= held != NULL;  /* by a key the caller may not have */
-        outdate(s, e);
         r = GCERT_ERR_LIMIT;
       }
       GCU_MUTEX_UNLOCK(s->lock);
@@ -1102,6 +1096,29 @@ out:
     gcert_wiped_free(s->alloc, spare_issuer);
   }
   free_dead(s, dead);
+  return r;
+}
+
+GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const void * der,
+    size_t len, unsigned origin, int64_t now, int * stored, const unsigned char * key,
+    GCERT_RevEntry ** held) {
+  GCERT_Result r;
+
+  if (stored != NULL) {
+    *stored = 0;
+  }
+  if (held != NULL) {
+    *held = NULL;
+  }
+  if (s == NULL || (der == NULL && len != 0) || len == 0 ||
+      (origin != GCERT_STORE_LOADED && origin != GCERT_STORE_FETCHED) ||
+      (kind != GCERT_EVIDENCE_CRL && kind != GCERT_EVIDENCE_OCSP)) {
+    return GCERT_ERR_INVALID;
+  }
+  r = add(s, kind, der, len, origin, now, stored, key, held);
+  if (r != GCERT_OK && held != NULL) {
+    outdate_refused(s, kind, der, len, key);
+  }
   return r;
 }
 
@@ -1731,8 +1748,21 @@ static int same_signer(const GCERT_RevEntry * w, const GCERT_RevEntry * c) {
   return w->verified && !c->verified;
 }
 
-/* The store does without @p w, for want of room. When @p w verified, it knows
- * that what is older is no longer the last word: that may go on revoking, and
+/* Mark the answers that @p mine, of the response @p w, makes old: see outdate.
+ * Never one with the same bytes as @p w. Under the mutex. */
+static void outdate_answers(GCERT_RevocationStore * s, const GCERT_RevEntry * w,
+    const OcspKey * mine) {
+  OcspKey * k = mine->revoked ? s->by_serial[mine->h & (s->serial_cap - 1)] : NULL;
+  for (; k != NULL; k = k->next) {
+    if (k->entry != w && (mine->lasting || k->this_update < mine->this_update) && same_id(k, mine) &&
+        same_signer(w, k->entry) && !gcert_der_eq(k->entry->der, k->entry->len, w->der, w->len)) {
+      k->entry->outdated = 1;
+    }
+  }
+}
+
+/* The store does without @p w, for want of room or of memory. When @p w
+ * verified, it knows that what is older is no longer the last word: that may go on revoking, and
  * no longer says good (gcert_revstore_outdated). Of lists, those of its place,
  * deltas too; of responses, those about a certificate @p w revokes, whatever
  * their dates when it does so for good. Under the mutex. */
@@ -1752,14 +1782,51 @@ static void outdate(GCERT_RevocationStore * s, const GCERT_RevEntry * w) {
     }
   }
   for (i = 0; i < w->key_count; i++) {
-    const OcspKey * mine = &w->keys[i];
-    OcspKey * k = mine->revoked ? s->by_serial[mine->h & (s->serial_cap - 1)] : NULL;
-    for (; k != NULL; k = k->next) {
-      if (k->entry != w && (mine->lasting || k->this_update < mine->this_update) && same_id(k, mine) &&
-          same_signer(w, k->entry)) {
-        k->entry->outdated = 1;
-      }
+    outdate_answers(s, w, &w->keys[i]);
+  }
+}
+
+/* The same for @p len bytes at @p der that verified, by @p key if that is
+ * known (not NULL), and that the store could not take, whatever it ran out of:
+ * so this allocates nothing. The caller parsed them to verify them, under
+ * bounds of its own, and the store's are not asked. */
+static void outdate_refused(GCERT_RevocationStore * s, unsigned kind, const void * der, size_t len,
+    const unsigned char * key) {
+  GCERT_RevEntry w;
+  memset(&w, 0, sizeof w);
+  w.kind = kind;
+  w.der = (unsigned char *)(uintptr_t)der;  /* only read */
+  w.len = len;
+  w.verified = 1;
+  if (key != NULL) {
+    memcpy(w.memo[0].key, key, sizeof w.memo[0].key);
+    w.memo[0].ok = 1;
+    w.memo_count = 1;
+  }
+  if (kind == GCERT_EVIDENCE_CRL) {
+    GCERT_Limits lim = s->lim;
+    lim.max_crl_bytes = UINT32_MAX;
+    lim.max_crl_entries = UINT32_MAX;
+    if (gcert_crl_parse(der, len, &lim, &w.crl) != GCERT_OK) {
+      return;
     }
+    GCU_MUTEX_LOCK(s->lock);
+    outdate(s, &w);
+    GCU_MUTEX_UNLOCK(s->lock);
+    return;
+  }
+  if (gcert_ocsp_parse(der, len, &w.ocsp) == GCERT_OK) {
+    const unsigned char * p = w.ocsp.responses;
+    size_t left = w.ocsp.responses_len;
+    GCERT_OcspEntry one;
+    GCU_MUTEX_LOCK(s->lock);
+    while (left != 0 && gcert_ocsp_entry_next(&p, &left, &one) == GCERT_OK) {
+      OcspKey k;
+      memset(&k, 0, sizeof k);
+      key_of(&k, &w, &one);
+      outdate_answers(s, &w, &k);
+    }
+    GCU_MUTEX_UNLOCK(s->lock);
   }
 }
 
