@@ -666,14 +666,36 @@ static int name_add(Ctx * c, Names * names, const unsigned char * v, size_t len)
   return 1;
 }
 
-/* The issuers whose CRLs may bear on @p cert: its issuer, the cRLIssuer
- * names of its distribution points, and the issuers of the certificates
- * named there, in the pool or on the path (for a CRL issuer's own
- * revocation). */
-static int crl_names(Ctx * c, const GCERT_X509 * cert, Names * names) {
+/* @p v, the name of an issuer of lists, and the issuers of the certificates of
+ * that name, in the pool or on the path (for a CRL issuer's own revocation).
+ * Not that of @p issuer, the issuer of the certificate under check: how it
+ * stands is not asked for a list it signed, and the lists of the CA above
+ * it are no evidence about the certificate. */
+static int name_add_signers(Ctx * c, Names * names, const GCERT_X509 * issuer,
+    const unsigned char * v, size_t vlen) {
+  size_t k;
+  if (!name_add(c, names, v, vlen)) {
+    return 0;
+  }
+  for (k = 0; k < c->in->pool_count + c->in->path_len - 1; k++) {
+    const int pooled = k < c->in->pool_count;
+    const GCERT_X509 * px = pooled ? &c->pool_x[k] : &c->in->path[k - c->in->pool_count];
+    if ((!pooled || c->pool_ok[k]) && gcert_dn_same(px->subject, px->subject_len, v, vlen) &&
+        !gcert_der_eq(px->tbs, px->tbs_len, issuer->tbs, issuer->tbs_len) &&
+        !name_add(c, names, px->issuer, px->issuer_len)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* The issuers whose CRLs may bear on @p cert: its issuer, whose lists another
+ * key of that name may sign, and the cRLIssuer names of its distribution
+ * points, each with the issuers of the certificates that have the name. */
+static int crl_names(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, Names * names) {
   size_t cursor = 0;
   GCERT_DistPoint dp;
-  if (!name_add(c, names, cert->issuer, cert->issuer_len)) {
+  if (!name_add_signers(c, names, issuer, cert->issuer, cert->issuer_len)) {
     return 0;
   }
   while (gcert_x509_crl_dp_next(cert, GCERT_X509_CDP, &cursor, &dp) == GCERT_OK) {
@@ -686,20 +708,8 @@ static int crl_names(Ctx * c, const GCERT_X509 * cert, Names * names) {
     }
     while (gcert_general_names_next(dp.crl_issuer, dp.crl_issuer_len, &gc, &choice, &v,
         &vlen) == GCERT_OK) {
-      size_t k;
-      if (choice != GCERT_SAN_DIRECTORY) {
-        continue;
-      }
-      if (!name_add(c, names, v, vlen)) {
+      if (choice == GCERT_SAN_DIRECTORY && !name_add_signers(c, names, issuer, v, vlen)) {
         return 0;
-      }
-      for (k = 0; k < c->in->pool_count + c->in->path_len - 1; k++) {
-        const int pooled = k < c->in->pool_count;
-        const GCERT_X509 * px = pooled ? &c->pool_x[k] : &c->in->path[k - c->in->pool_count];
-        if ((!pooled || c->pool_ok[k]) && gcert_dn_same(px->subject, px->subject_len, v, vlen) &&
-            !name_add(c, names, px->issuer, px->issuer_len)) {
-          return 0;
-        }
       }
     }
   }
@@ -1153,7 +1163,7 @@ static GCERT_Result collect(Ctx * c, size_t i, CertState * st) {
   memset(&names, 0, sizeof names);
   if (in->store != NULL) {
     GCERT_RevCertId id;
-    if (!crl_names(c, cert, &names)) {
+    if (!crl_names(c, cert, &in->path[i + 1], &names)) {
       r = GCERT_ERR_OOM;
       goto done;
     }

@@ -5057,6 +5057,48 @@ TEST(RevPath, NoCertificateIsGoodByAListOfOneItIssued) {
   }
 }
 
+/* Another key of the leaf's own CA, certified by the CA above, signs the list:
+ * what that one says of the certificate is looked for in the store too. */
+TEST(RevPath, ASeparateCrlKeyCertifiedAboveTheIssuerIsAskedAboutFromTheStore) {
+  World w;
+  const Bytes key = pki::raw_cert(pki::name("ca"), pki::name("root"), kIcaKey, kRootKey,
+      {crlb::ku_extension(crlb::kKuCrlSign), cdp({"http://root.example/ica.crl"})}, 9);
+  for (int which = 0; which < 4; which++) {
+    const bool lists_leaf = (which & 1) != 0;
+    const bool key_revoked = (which & 2) != 0;
+    SCOPED_TRACE(::testing::Message() << (lists_leaf ? "leaf listed" : "") << (key_revoked ? " key revoked" : ""));
+    PathRun r;
+    r.path = {w.leaf, w.ca, w.root};
+    r.pool = {key};
+    r.policy.soft_fail = 1;
+    crlb::Crl root = list_of("root", kRootKey);
+    if (key_revoked) {
+      root.entries = {crlb::entry(9, 1)};
+    }
+    crlb::Crl list = list_of("ca", kIcaKey);
+    if (lists_leaf) {
+      list.entries = {crlb::entry(5, 1)};
+    }
+    r.load_crl(crlb::build(root));
+    r.load_crl(crlb::build(list));
+    EXPECT_EQ(r.go().verdict, key_revoked ? GCERT_PATH_UNCHECKED_SOFT
+                                          : lists_leaf ? GCERT_PATH_REVOKED : GCERT_PATH_CHECKED);
+  }
+  /* Of the CA itself nobody asks that: the root's list is no evidence about the leaf. */
+  for (bool copy : {false, true}) {
+    PathRun r;
+    r.path = {w.leaf, w.ca, w.root};
+    if (copy) {
+      r.pool = {w.ca};
+    }
+    r.load_crl(root_list());
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+    EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+    EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_NONE);
+    EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
+  }
+}
+
 /* The status of a CRL issuer comes from lists whose own signer is asked nothing:
  * the check goes one level down and no further. Such a list decides there, and
  * takes the place of no other in the store, whichever way it came. */
