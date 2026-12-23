@@ -294,13 +294,14 @@ struct Item {
 };
 
 struct Outcome {
-  int status, reason, source, reason_code, bad_staple, staple_reason, stale;
+  int status, reason, source, reason_code, bad_staple, staple_reason, stale, delta_only;
   int64_t revoked_at, invalidity, expires;
   Bytes responder;
   bool operator==(const Outcome & o) const {
     return status == o.status && reason == o.reason && source == o.source &&
         reason_code == o.reason_code && bad_staple == o.bad_staple &&
-        staple_reason == o.staple_reason && stale == o.stale && revoked_at == o.revoked_at &&
+        staple_reason == o.staple_reason && stale == o.stale && delta_only == o.delta_only &&
+        revoked_at == o.revoked_at &&
         invalidity == o.invalidity && expires == o.expires && responder == o.responder;
   }
 };
@@ -344,6 +345,9 @@ void documented(const GCERT_RevocationResult & r, size_t n) {
     }
     /* Stale evidence only ever revokes, and for good. */
     trap_unless(o.stale == 0 || (o.stale == 1 && o.status == GCERT_OUTCOME_REVOKED &&
+        o.reason_code != 6 && o.reason_code != 8));
+    /* And so does a delta alone. */
+    trap_unless(o.delta_only == 0 || (o.delta_only == 1 && o.status == GCERT_OUTCOME_REVOKED &&
         o.reason_code != 6 && o.reason_code != 8));
     if (o.status == GCERT_OUTCOME_BAD_STAPLE) {
       trap_unless(o.bad_staple == 1);
@@ -425,6 +429,7 @@ Seen run(const std::vector<Item> & items, bool soft, GCERT_RevocationStore * sto
     c.bad_staple = o.bad_staple;
     c.staple_reason = o.staple_reason;
     c.stale = o.stale;
+    c.delta_only = o.delta_only;
     c.revoked_at = o.revoked_at;
     c.invalidity = o.invalidity_date;
     c.expires = o.expires;

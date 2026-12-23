@@ -468,7 +468,9 @@ static int report_rank(GCERT_RevocationReason r) {
 
 /* <0 when @p a should be reported over @p b. */
 static int rev_cmp(const Item * a, const Item * b) {
-  int c = gcert_revocation_order(a->r.reason_code, a->r.stale, b->r.reason_code, b->r.stale);
+  GCERT_RevocationFooting fa = {a->r.reason_code, a->r.stale, a->r.delta_only};
+  GCERT_RevocationFooting fb = {b->r.reason_code, b->r.stale, b->r.delta_only};
+  int c = gcert_revocation_order(fa, fb);
   if (c == 0) {
     c = cmp_i64(a->r.revoked_at, b->r.revoked_at);
   }
@@ -732,6 +734,7 @@ static GCERT_Result decide(Ctx * c, const Items * items, int limited,
     out->status = GCERT_OUTCOME_REVOKED;
     pick = rev;
     out->stale = rev->r.stale;
+    out->delta_only = rev->r.delta_only;
     out->revoked_at = rev->r.revoked_at;
     out->reason_code = rev->r.reason_code;
     out->invalidity_date = rev->r.invalidity_date;
@@ -1275,14 +1278,11 @@ static void ctx_free(Ctx * c) {
  * not an error. */
 static void store_fetched(Ctx * c) {
   size_t i;
-  /* The deltas first: a stale complete list is kept for the delta it goes
-   * with, when that is there. */
-  for (i = 0; i < 2 * c->in->fetched_count; i++) {
-    Rec * f = c->fetched_sorted[i % c->in->fetched_count];
+  for (i = 0; i < c->in->fetched_count; i++) {
+    Rec * f = c->fetched_sorted[i];
     GCERT_RevEntry * e = NULL;
     size_t m;
-    if (!f->parsed || !f->usable ||
-        (i < c->in->fetched_count) != (f->kind == GCERT_EVIDENCE_CRL && f->crl.delta)) {
+    if (!f->parsed || !f->usable) {
       continue;
     }
     if (gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,

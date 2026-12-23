@@ -102,11 +102,18 @@ int gcert_crl_index_may_list(const GCERT_Crl * crl, const GCERT_CrlIndex * index
  * something once it is stale. 0 for NULL. */
 int gcert_crl_index_has_permanent(const GCERT_CrlIndex * index);
 
+/* Whether any entry of the indexed list is a certificateHold. 0 for NULL. */
+int gcert_crl_index_has_hold(const GCERT_CrlIndex * index);
+
 /* Whether the delta @p d updates the complete list @p l as far as their
  * extensions say (RFC 5280 6.3.3 (c)): the same issuingDistributionPoint and
  * authorityKeyIdentifier, a base no newer than @p l, and a cRLNumber above
  * @p l's. The issuers are the caller's to compare. */
 int gcert_crl_delta_fits(const GCERT_Crl * d, const GCERT_Crl * l);
+
+/* Whether @p n is later than @p l, two lists of one issuer, scope and key:
+ * both have a cRLNumber (RFC 5280 5.2.3) and @p n's is the greater. */
+int gcert_crl_later(const GCERT_Crl * n, const GCERT_Crl * l);
 
 /* The memory @p index holds, in bytes; 0 for NULL. */
 size_t gcert_crl_index_bytes(const GCERT_CrlIndex * index);

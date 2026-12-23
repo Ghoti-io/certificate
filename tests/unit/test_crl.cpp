@@ -1178,12 +1178,13 @@ TEST(CrlCheck, Deltas) {
   delta.entries = {crlb::entry(5, 6)};
   k.lists = {crlb::build(base), crlb::build(delta)};
   expect_good(k.run(w.leaf, w.ca), "a stale delta");
-  /* A delta alone is no complete list. */
+  /* A delta alone is no complete list; ADeltaAloneRevokesForAPermanentReason
+   * has what it does say. */
   delta.this_update = kNow - 3600;
   delta.next_update = kNow + kDay;
   k.lists = {crlb::build(delta)};
   expect_unusable(k.run(w.leaf, w.ca), GCERT_REVOCATION_SCOPE, "a delta alone");
-  /* A delta of another scope. */
+  /* A delta of another scope is not applied to this list. */
   crlb::Idp idp;
   idp.only_user = true;
   delta.extensions = {crlb::number_ext(6), crlb::delta_ext(5), crlb::idp_ext(idp)};
@@ -1484,6 +1485,14 @@ crlb::Crl stale_list(crlb::Crl c) {
   return c;
 }
 
+/* A revocation read from a delta with no complete list beside it. */
+void expect_delta_revoked(const GCERT_Revocation & r, int reason_code, int stale,
+    const char * what) {
+  expect_revoked(r, reason_code, what);
+  EXPECT_EQ(r.delta_only, 1) << what;
+  EXPECT_EQ(r.stale, stale) << what;
+}
+
 /* A revocation read from a stale list, whose times it has. */
 void expect_stale_revoked(const GCERT_Revocation & r, int reason_code, const char * what) {
   expect_revoked(r, reason_code, what);
@@ -1660,8 +1669,8 @@ TEST(CrlCheck, AStaleListBesideAFreshOne) {
   };
   /* The current list of the same scope is the one that counts. */
   expect_good(both("newer"), "a newer list without the entry");
-  /* Without numbers, or under another scope, nothing says which is current:
-   * the revocation stands. */
+  /* With a number on one only, or under another scope, nothing says which is
+   * current: the revocation stands. */
   now.extensions.clear();
   expect_stale_revoked(both("no number"), 1, "beside a list without a number");
   crlb::Idp user;
@@ -1745,7 +1754,7 @@ TEST(CrlCheck, AStaleDeltaThatRevokes) {
   crlb::Idp user;
   user.only_user = true;
   delta.extensions = {crlb::number_ext(6), crlb::delta_ext(5), crlb::idp_ext(user)};
-  expect_good(run(), "another scope");
+  expect_delta_revoked(run(), 1, 1, "another scope: not beside this list, and still revoked");
   delta.extensions = {crlb::number_ext(6), crlb::delta_ext(5)};
   delta.signer = kStrangerKey;
   expect_good(run(), "a forged delta");
@@ -1758,9 +1767,203 @@ TEST(CrlCheck, AStaleDeltaThatRevokes) {
   delta.extensions = {crlb::number_ext(8), crlb::delta_ext(5)};
   k.lists = {crlb::build(base), crlb::build(later), crlb::build(delta)};
   expect_stale_revoked(k.run(w.leaf, w.ca), 1, "a fresh delta that is older");
-  /* Alone it is no complete list. */
+  /* Alone it revokes as well, and says so. */
   k.lists = {crlb::build(delta)};
-  expect_unusable(k.run(w.leaf, w.ca), GCERT_REVOCATION_SCOPE, "a stale delta alone");
+  expect_delta_revoked(k.run(w.leaf, w.ca), 1, 1, "a stale delta alone");
+}
+
+/* RFC 5280 6.3.3 (i), (j): the certificate is looked for on the delta first,
+ * so what the missing complete list says could not change an entry there. */
+TEST(CrlCheck, ADeltaAloneRevokesForAPermanentReason) {
+  World w;
+  Check k;
+  for (int stale = 0; stale < 2; stale++) {
+    crlb::Crl d = stale ? stale_list(ca_list()) : ca_list();
+    d.extensions = {crlb::number_ext(6), crlb::delta_ext(5)};
+    for (int reason : {-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 10}) {
+      const std::string what = "reason " + std::to_string(reason) + (stale ? " stale" : "");
+      d.entries = {crlb::entry(4, 1), crlb::entry(5, reason), crlb::entry(6, 6)};
+      k.lists = {crlb::build(d)};
+      for (bool ix : {false, true}) {
+        k.index = ix;
+        GCERT_Revocation r = k.run(w.leaf, w.ca);
+        if (reason == 6 || reason == 8) {
+          expect_unusable(r, GCERT_REVOCATION_SCOPE, what.c_str());
+          EXPECT_EQ(r.delta_only, 0) << what;
+        } else {
+          expect_delta_revoked(r, reason, stale, what.c_str());
+          EXPECT_EQ(r.revoked_at, kNow - kDay) << what;
+          EXPECT_EQ(r.this_update, d.this_update) << what;
+          EXPECT_EQ(r.next_update, d.next_update) << what;
+          EXPECT_EQ(r.expires, d.next_update + GCERT_REVOCATION_SKEW_DEFAULT) << what;
+        }
+      }
+      k.index = false;
+    }
+    /* It names others only: never good. */
+    d.entries = {crlb::entry(4, 1)};
+    k.lists = {crlb::build(d)};
+    expect_unusable(k.run(w.leaf, w.ca), GCERT_REVOCATION_SCOPE, "not named");
+  }
+}
+
+TEST(CrlCheck, ADeltaAlonePassesEveryOtherCheck) {
+  World w;
+  Check k;
+  crlb::Crl d = ca_list();
+  d.extensions = {crlb::number_ext(6), crlb::delta_ext(5)};
+  d.entries = {crlb::entry(5, 1)};
+  auto run = [&](const crlb::Crl & c) {
+    k.lists = {crlb::build(c)};
+    return k.run(w.leaf, w.ca);
+  };
+  expect_delta_revoked(run(d), 1, 0, "the control");
+  crlb::Crl c = d;
+  c.signer = kStrangerKey;
+  expect_unusable(run(c), GCERT_REVOCATION_SCOPE, "forged");
+  c = d;
+  c.issuer = pki::name("stranger");
+  expect_unusable(run(c), GCERT_REVOCATION_WRONG_ISSUER, "another issuer");
+  c = d;
+  c.this_update = kNow + 2 * kDay;
+  c.next_update = kNow + 3 * kDay;
+  expect_unusable(run(c), GCERT_REVOCATION_SCOPE, "not yet valid");
+  c = d;
+  c.extensions = {crlb::delta_ext(5)};
+  expect_unusable(run(c), GCERT_REVOCATION_SCOPE, "no cRLNumber");
+  c = d;
+  c.extensions.push_back(crlb::unknown_ext(true));
+  expect_unusable(run(c), GCERT_REVOCATION_SCOPE, "a critical extension");
+  c = d;
+  crlb::Entry strange = crlb::entry(9);
+  strange.extra = {crlb::unknown_ext(true)};
+  c.entries.push_back(strange);
+  expect_unusable(run(c), GCERT_REVOCATION_SCOPE, "a critical entry extension");
+  crlb::Idp idp;
+  idp.only_ca = true;
+  c = d;
+  c.extensions.push_back(crlb::idp_ext(idp));
+  expect_unusable(run(c), GCERT_REVOCATION_SCOPE, "CA certificates only");
+  k.policy.use_deltas = -1;
+  expect_unusable(run(d), GCERT_REVOCATION_SCOPE, "use-deltas off");
+  k.policy.use_deltas = 0;
+  /* A CRL issuer with a key of its own: its status counts here too. */
+  d.signer = kSepKey;
+  d.extensions.push_back(crlb::aki_ext(kSepSki));
+  k.anchor = w.root;
+  k.pool = {w.ca, w.sep};
+  GCERT_Revocation r = run(d);
+  expect_unusable(r, GCERT_REVOCATION_SIGNER_UNCHECKED, "the signer's status is not known");
+  EXPECT_NE(r.responder, nullptr);
+  k.lists = {crlb::build(d), crlb::build(root_list())};
+  expect_delta_revoked(k.run(w.leaf, w.ca), 1, 0, "the signer is good");
+  crlb::Crl root = root_list();
+  root.entries = {crlb::entry(4, 1)};
+  k.lists = {crlb::build(d), crlb::build(root)};
+  expect_unusable(k.run(w.leaf, w.ca), GCERT_REVOCATION_SIGNER, "the signer is revoked");
+}
+
+TEST(CrlCheck, ADeltaAloneAndTheIssuersLaterWord) {
+  World w;
+  Check k;
+  crlb::Crl d = ca_list();
+  d.extensions = {crlb::number_ext(7), crlb::delta_ext(6)};
+  d.entries = {crlb::entry(5, 1)};
+  crlb::Crl list = ca_list();
+  auto number = [](crlb::Crl & c, uint64_t n) { c.extensions = {crlb::number_ext(n)}; };
+  auto delta = [](crlb::Crl & c, uint64_t n, uint64_t base) {
+    c.extensions = {crlb::number_ext(n), crlb::delta_ext(base)};
+  };
+  auto with = [&](std::vector<crlb::Crl> others, const char * what) {
+    std::vector<Bytes> v = {crlb::build(d)};
+    for (const crlb::Crl & c : others) {
+      v.push_back(crlb::build(c));
+    }
+    k.lists = v;
+    GCERT_Revocation r = k.run(w.leaf, w.ca);
+    std::reverse(v.begin(), v.end());
+    k.lists = v;
+    GCERT_Revocation s = k.run(w.leaf, w.ca);
+    EXPECT_EQ(r.status, s.status) << what;
+    EXPECT_EQ(r.stale, s.stale) << what;
+    EXPECT_EQ(r.delta_only, s.delta_only) << what;
+    EXPECT_EQ(r.reason_code, s.reason_code) << what;
+    EXPECT_EQ(r.expires, s.expires) << what;
+    return r;
+  };
+  for (int stale = 0; stale < 2; stale++) {
+    if (stale) {
+      d = stale_list(d);
+    }
+    /* A list in force too old for the delta's base cannot be combined with
+     * it, and does not outweigh it. */
+    number(list, 5);
+    expect_delta_revoked(with({list}, "older"), 1, stale, "beside a list older than its base");
+    /* One the delta updates: read beside it. */
+    number(list, 6);
+    GCERT_Revocation r = with({list}, "its base");
+    expect_revoked(r, 1, "beside its base");
+    EXPECT_EQ(r.delta_only, 0);
+    EXPECT_EQ(r.stale, stale);
+    /* One as new, and one newer: the current list decides. */
+    for (uint64_t n : {7u, 8u}) {
+      number(list, n);
+      expect_good(with({list}, "newer"), "beside a list as new");
+      /* Not one that could not decide, nor one of another scope. */
+      expect_delta_revoked(with({stale_list(list)}, "stale"), 1, stale, "beside a stale list");
+      crlb::Crl forged = list;
+      forged.signer = kStrangerKey;
+      expect_delta_revoked(with({forged}, "forged"), 1, stale, "beside a forged list");
+      crlb::Idp user;
+      user.only_user = true;
+      crlb::Crl other = list;
+      other.extensions.push_back(crlb::idp_ext(user));
+      expect_delta_revoked(with({other}, "scope"), 1, stale, "beside a list of another scope");
+    }
+    /* An older list that a newer delta brings past this one. */
+    number(list, 5);
+    crlb::Crl next = ca_list();
+    delta(next, 9, 5);
+    expect_good(with({list, next}, "brought up"), "beside a list and a newer delta");
+    /* A newer delta alone: its removal answers, and its silence when it goes
+     * back as far; nothing else does. */
+    expect_unusable(with({next}, "silent"), GCERT_REVOCATION_SCOPE, "silent since the same base");
+    delta(next, 9, 7);
+    expect_delta_revoked(with({next}, "later base"), 1, stale, "silent since a later base");
+    next.entries = {crlb::entry(5, 8)};
+    expect_unusable(with({next}, "removed"), GCERT_REVOCATION_SCOPE, "removeFromCRL");
+    expect_delta_revoked(with({stale_list(next)}, "stale removal"), 1, stale,
+        "a stale removeFromCRL");
+    delta(next, 7, 6);
+    expect_delta_revoked(with({next}, "same number"), 1, stale, "a delta no newer");
+    delta(next, 9, 6);
+    next.entries = {crlb::entry(5, 6)};
+    expect_delta_revoked(with({next}, "hold"), 1, stale, "a hold does not undo it");
+    next.entries = {crlb::entry(5, 4)};
+    next.entries[0].revoked = kNow - 3600;
+    r = with({next}, "both");
+    expect_delta_revoked(r, stale ? 4 : 1, 0, "the fresh one, then the earlier, is reported");
+  }
+  /* A list the newer delta brings past this one, though that delta alone goes
+   * back less far and answers nothing. */
+  d = ca_list();
+  delta(d, 7, 5);
+  d.entries = {crlb::entry(5, 1)};
+  number(list, 6);
+  crlb::Crl later = ca_list();
+  delta(later, 9, 6);
+  expect_delta_revoked(with({later}, "apart"), 1, 0, "a newer delta with a later base");
+  expect_good(with({list, later}, "together"), "that delta and the list it updates");
+  /* A complete list that says the same is what is reported. */
+  d = ca_list();
+  delta(d, 7, 6);
+  d.entries = {crlb::entry(5, 1)};
+  number(list, 5);
+  list.entries = {crlb::entry(5, 4)};
+  list.entries[0].revoked = kNow - 3600;
+  GCERT_Revocation r = with({list}, "both");
+  expect_revoked(r, 4, "a complete list goes first");
+  EXPECT_EQ(r.delta_only, 0);
 }
 
 TEST(CrlCheck, TheIssuerFailureIsTheReason) {
@@ -2400,7 +2603,9 @@ TEST(CrlOracle, WriteThePopulations) {
   add("hold, empty delta", {ca, leaf}, {root_crl, held_f, empty_d}, {}, "revoked 6");
   add("hold, no delta", {ca, leaf}, {root_crl, held_f}, {}, "revoked 6");
   add("delta, no freshestCRL", {ca, leaf}, {root_crl, plain_f, revoking_d}, {}, "revoked 1");
-  add("delta alone", {ca, leaf}, {root_crl, revoking_d}, {}, "unusable");
+  add("delta alone", {ca, leaf}, {root_crl, revoking_d}, {}, "revoked 1 delta");
+  add("delta alone, empty", {ca, leaf}, {root_crl, empty_d}, {}, "unusable");
+  add("delta alone, removes", {ca, leaf}, {root_crl, removing_d}, {}, "unusable");
   /* A stale complete list, kept by a fresh delta (6.3.3 (a)(1)(i)). */
   crlb::Crl stale = base;
   stale.this_update = pki::kNow - 3 * pki::kDay;

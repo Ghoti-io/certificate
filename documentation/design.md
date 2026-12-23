@@ -91,7 +91,8 @@ A fresh good staple therefore cannot hide a revocation the caller already
 loaded. Signature results are remembered, so the extra cost is at most one
 verification per piece of evidence. **Any usable revoked answer wins**
 over every good one. Among several revoked answers a permanent one wins over
-a certificateHold, then one from fresh evidence over one from stale, then the
+a certificateHold, then one from fresh evidence over one from stale, then one a
+complete list states over one on a delta alone, then the
 earliest revocation, then the lesser reason code, then the earlier invalidity date. Among
 good ones the answer that expires last wins. Among unusable ones the most
 actionable reason wins: a responder or CRL issuer whose own status is
@@ -133,8 +134,8 @@ else. The rules:
   revocation counts beside the complete list it updates, unless a fresh delta
   at least as new is there; its removeFromCRL lifts nothing, because leaving
   a hold in place is the safe reading of a delta that may itself have been
-  overtaken. A delta with no complete list beside it answers nothing, fresh
-  or stale.
+  overtaken. A delta with no complete list beside it is read as the next
+  section says.
 - **An OCSP response must state the reason.** RFC 6960 2.2 lets revoked mean
   either permanently revoked or on hold, 4.2.1 makes revocationReason
   OPTIONAL, and nothing says what its absence means. RFC 6960 2.2 also has
@@ -157,6 +158,44 @@ else. The rules:
   severe verdict.
 - **The same rule reads the lists about a signer.** A CRL issuer or a
   delegated responder revoked for good on a stale list is revoked.
+
+**A delta alone proves a permanent revocation, and nothing else.** RFC 5280
+5.2.4 has a delta combined with a complete list, and a check that held only the
+delta used to pass it over, which under soft fail accepted a certificate its
+issuer had just revoked. The complete list is needed for one answer only.
+6.3.3 (i) looks for the certificate on the delta and takes the reason it finds
+as the status; (j) turns to the complete list only when the certificate is not
+on the delta. So whatever the missing list holds, it cannot change an entry the
+delta has. The delta carries by itself all that makes the entry the issuer's
+word: its own signature, by the key that signs the complete list; its own
+issuingDistributionPoint, which must be the complete list's; and the entry with
+its reason. An absent reason is permanent here too: 5.2.4 (c) has the issuer
+omit the code when the reason lies outside the list's scope, and the entry says
+revoked all the same. The rules:
+
+- **Every other check applies**: issuer, scope, critical extensions, signer
+  and the signer's own path and status. `use_deltas` below 0 turns it off with
+  the rest of delta processing.
+- **Only a permanent reason counts, fresh or stale.** removeFromCRL says
+  nothing without the entry it lifts. A certificateHold is the one state that
+  changes both ways, and stepping past the missing list is justified only by
+  what cannot change.
+- **It is never good, and covers no reason**, whether or not it names the
+  certificate: silence on a delta means unchanged since the base, which nobody
+  here has read.
+- **The issuer's later word answers it.** A complete list of the same issuer,
+  scope and key that could decide and has a cRLNumber no less, itself or with
+  the delta that updates it, replaces what the delta says, as it replaces an
+  older complete list. A complete list older than the delta does not, even one
+  the delta cannot be combined with because its base is later. A fresh delta
+  with a greater number answers it by naming the certificate with
+  removeFromCRL, or by not naming it when its own base is no later: it must
+  list every change since its base (5.2.4). With a later base, its silence says
+  nothing.
+
+`delta_only` on the result and on the outcome says that the revocation reported
+rests on such a delta; it is 0 when a complete list, or a delta beside one,
+says the same.
 
 `stale` on the result and on the outcome says that the revocation reported
 rests on such evidence, and `expires` is then in the past. When fresh and
@@ -274,15 +313,16 @@ is kept beside the others of its issuer and scope, within the bounds. The
 scope is the issuer, the issuingDistributionPoint's bytes, the
 authorityKeyIdentifier, and for a delta its BaseCRLNumber. When a check has
 verified two lists of one issuer and scope against the same issuer key, the
-one with the lesser cRLNumber leaves the store, once the other is in force
-and if no critical extension makes it unusable. Those are the lists the check
+one with the lesser cRLNumber leaves the store, once the other is in force and if no critical extension makes it unusable. Those are the lists the check
 takes for the current one; anything less would let a list that cannot decide
 remove one that can. A fetched list never displaces a loaded one that has not
 expired, and a list's origin is never handed to another. A complete list in
 force also displaces an expired delta it is at least as new as. A forged list with a greater cRLNumber,
 added directly, therefore never verifies and never displaces the genuine
 one, which goes on deciding. Lists without a cRLNumber never supersede one
-another, and responses never do: two responses for one certificate are both
+another. Nor does a delta with any certificateHold on it supersede
+one that states a permanent revocation, because the check lets a hold undo
+none. Responses never supersede: two responses for one certificate are both
 kept and both read.
 
 **What the path check stores.** A fetched answer goes into the store only
@@ -318,8 +358,8 @@ or, with no nextUpdate, at its thisUpdate plus
 `GCERT_REVOCATION_MAX_AGE_DEFAULT`; each response key expires at its own
 SingleResponse's time. A lookup passes over an expired entry and
 `gcert_revstore_expire` drops it, unless it states a permanent revocation: a
-list with such an entry, a response key that says revoked with a permanent
-reason, or a complete list that a held delta needs to state one. Those stay
+list with such an entry, or a response key that says revoked with a permanent
+reason. Those stay
 until a newer list displaces them or they are evicted, so that a check reads
 from the store what it would read from the caller's hands. A check still judges freshness by its
 own policy. It never remembers that an answer was unavailable, so there is
@@ -449,8 +489,9 @@ has none), every complete list is taken through the steps in order:
 
 1. **Issuer** (b)(1). The list's issuer is the certificate's issuer, by
    name; or, when the distribution point names a cRLIssuer, that name, and
-   then the list must say indirectCRL. A delta answers nothing on its own:
-   it is read at step 8, beside its complete list.
+   then the list must say indirectCRL. A delta is read at step 8, beside its
+   complete list, and goes through steps 2 to 7 on its own for a permanent
+   revocation alone (see "A delta alone" above).
 2. **Scope** (b)(2), (c). An issuingDistributionPoint's name must match one
    of the distribution point's (a directoryName by RFC 5280 7.1, any other
    form by its bytes, a relative name made full on the list issuer's name on
@@ -529,8 +570,9 @@ has none), every complete list is taken through the steps in order:
 
 Revoked on any list that counts is revoked: of several revoking entries, a
 permanent one before a certificateHold, then a fresh one before a stale one,
-then the earliest revocation date, then the lesser reason code, then the earlier invalidity
-date. Good needs every reason covered (all-reasons is bits 1 to 8 of
+then one on or beside a complete list before one on a delta alone, then the
+earliest revocation date, then the lesser reason code, then the earlier
+invalidity date. Good needs every reason covered (all-reasons is bits 1 to 8 of
 ReasonFlags). Otherwise the reason is the highest-ranked of the lists'
 failures, with partial coverage counted as `GCERT_REVOCATION_REASONS`; the
 ranking, from the top, is SIGNER_UNCHECKED, SIGNER, BAD_SIGNATURE,

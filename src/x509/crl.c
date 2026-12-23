@@ -735,6 +735,7 @@ struct GCERT_CrlIndex {
   int critical_unknown;
   int cert_issuer_seen;
   int has_permanent;              /* some entry is gcert_crl_reason_permanent */
+  int has_hold;                   /* some entry is a certificateHold */
 };
 
 int gcert_crl_reason_permanent(int reason) {
@@ -874,6 +875,7 @@ GCERT_Result gcert_crl_index_build(const GCERT_Crl * crl, const GCERT_Limits * l
       continue;  /* checked, and matches no certificate */
     }
     idx->has_permanent |= gcert_crl_reason_permanent(e.reason_code);
+    idx->has_hold |= e.reason_code == 6;
     if (idx->count == cap) {
       size_t next = cap == 0 ? 64 : cap * 2;
       IndexEntry * v;
@@ -1060,6 +1062,10 @@ int gcert_crl_index_has_permanent(const GCERT_CrlIndex * index) {
   return index != NULL && index->has_permanent && !index->critical_unknown;
 }
 
+int gcert_crl_index_has_hold(const GCERT_CrlIndex * index) {
+  return index != NULL && index->has_hold;
+}
+
 int gcert_crl_delta_fits(const GCERT_Crl * d, const GCERT_Crl * l) {
   return d->delta && !l->delta && d->crl_number_set && l->crl_number_set &&
       bytes_cmp(d->idp_value, d->idp_value_len, l->idp_value, l->idp_value_len) == 0 &&
@@ -1067,6 +1073,12 @@ int gcert_crl_delta_fits(const GCERT_Crl * d, const GCERT_Crl * l) {
       gcert_crl_number_cmp(d->base_crl_number, d->base_crl_number_len, l->crl_number,
           l->crl_number_len) <= 0 &&
       gcert_crl_number_cmp(d->crl_number, d->crl_number_len, l->crl_number,
+          l->crl_number_len) > 0;
+}
+
+int gcert_crl_later(const GCERT_Crl * n, const GCERT_Crl * l) {
+  return n->crl_number_set && l->crl_number_set &&
+      gcert_crl_number_cmp(n->crl_number, n->crl_number_len, l->crl_number,
           l->crl_number_len) > 0;
 }
 

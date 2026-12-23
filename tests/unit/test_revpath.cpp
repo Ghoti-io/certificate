@@ -1335,16 +1335,119 @@ TEST(RevPath, AStaleListBesideFreshEvidence) {
   EXPECT_EQ(b.at(0).source, GCERT_SOURCE_FETCHED);
 }
 
-TEST(RevPath, AFetchedStaleListIsStoredWithTheDeltaThatRevokes) {
-  World w;
-  /* The delta revokes only beside its complete list, so both are kept,
-   * whichever order the answers came in, and the store alone then says so. */
+namespace {
+
+/* ca's delta number @p number on @p base, with @p entries. */
+Bytes delta_no(uint64_t number, uint64_t base, std::vector<crlb::Entry> entries, bool stale) {
   crlb::Crl d = list_of("ca", kCaKey);
-  d.extensions = {crlb::number_ext(2), crlb::delta_ext(1)};
-  d.entries = {crlb::entry(5, 1)};
-  d.this_update = kNow - 3 * kDay;
-  d.next_update = kNow - 2 * kDay;
-  const Bytes delta = crlb::build(d);
+  d.extensions = {crlb::number_ext(number), crlb::delta_ext(base)};
+  d.entries = entries;
+  if (stale) {
+    d.this_update = kNow - 3 * kDay;
+    d.next_update = kNow - 2 * kDay;
+  }
+  return crlb::build(d);
+}
+
+}  // namespace
+
+TEST(RevPath, ADeltaAloneThatRevokesRefusesInBothModes) {
+  World w;
+  for (int soft = 0; soft < 2; soft++) {
+    for (int stale = 0; stale < 2; stale++) {
+      for (int reason : {-1, 1, 6, 8}) {
+        for (int how = 0; how < 3; how++) {
+          SCOPED_TRACE(::testing::Message() << "soft " << soft << " stale " << stale << " reason "
+                                            << reason << " how " << how);
+          const int permanent = reason < 6;
+          Bytes d = delta_no(7, 6, {crlb::entry(5, reason), crlb::entry(9, 1)}, stale);
+          PathRun r;
+          r.path = {w.leaf, w.ca, w.root};
+          r.policy.soft_fail = soft;
+          if (how == 2) {
+            r.load_crl(d);
+            r.load_crl(root_list());
+          } else {
+            if (how == 1) {
+              r.s();
+            }
+            r.fetched = {fetched_crl(0, d), fetched_crl(1, root_list())};
+          }
+          for (int again = 0; again < 2; again++) {
+            r.go();
+            if (permanent) {
+              EXPECT_EQ(r.out->verdict, GCERT_PATH_REVOKED);
+              EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_REVOKED);
+              EXPECT_EQ(r.at(0).reason_code, reason);
+            } else {
+              EXPECT_EQ(r.out->verdict,
+                  soft ? GCERT_PATH_UNCHECKED_SOFT : GCERT_PATH_UNCHECKED_HARD);
+              EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+              EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_SCOPE);
+            }
+            EXPECT_EQ(r.at(0).delta_only, permanent);
+            EXPECT_EQ(r.at(0).stale, permanent && stale);
+            EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
+            EXPECT_EQ(r.at(1).delta_only, 0);
+            if (how == 1 && permanent) {
+              EXPECT_EQ(r.entries(), 2u) << "stored by the check that used it";
+              r.fetched.clear();
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(RevPath, ADeltaAloneBesideOtherEvidence) {
+  World w;
+  const Bytes d = delta_no(7, 6, {crlb::entry(5, 1)}, false);
+  /* A fresh good staple does not outweigh it. */
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.policy.soft_fail = 1;
+  r.staples = {staple(0, good_staple(w))};
+  r.load_crl(d);
+  r.load_crl(root_list());
+  EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(r.at(0).delta_only, 1);
+  EXPECT_EQ(r.at(0).staple_status, GCERT_STAPLE_USABLE);
+  /* A complete list at least as new does, fetched or loaded; an older one
+   * does not. */
+  for (uint64_t number : {5u, 7u}) {
+    for (bool fetch : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << number << (fetch ? " fetched" : " loaded"));
+      PathRun n;
+      n.path = {w.leaf, w.ca, w.root};
+      n.load_crl(d);
+      n.load_crl(root_list());
+      Bytes list = numbered(number, {}, false);
+      if (fetch) {
+        n.fetched = {fetched_crl(0, list)};
+      } else {
+        n.load_crl(list);
+      }
+      EXPECT_EQ(n.go().verdict, number == 5 ? GCERT_PATH_REVOKED : GCERT_PATH_CHECKED);
+      EXPECT_EQ(n.at(0).delta_only, number == 5);
+    }
+  }
+  /* Revoked by a response too: that one is reported. */
+  PathRun b;
+  b.path = {w.leaf, w.ca, w.root};
+  b.load_crl(d);
+  b.load_crl(root_list());
+  b.fetched = {fetched_ocsp(0, revoked_ocsp(w, 4, false))};
+  EXPECT_EQ(b.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(b.at(0).delta_only, 0);
+  EXPECT_EQ(b.at(0).reason_code, 4);
+}
+
+TEST(RevPath, AFetchedStaleDeltaIsStoredForWhatItRevokes) {
+  World w;
+  /* Fetched with its stale complete list, which revokes nothing and is not
+   * kept, in either order: the store then says the same alone. */
+  const Bytes delta = delta_no(2, 1, {crlb::entry(5, 1)}, true);
   const Bytes base = numbered(1, {}, true);
   for (int flip = 0; flip < 2; flip++) {
     PathRun r;
@@ -1354,10 +1457,13 @@ TEST(RevPath, AFetchedStaleListIsStoredWithTheDeltaThatRevokes) {
     r.fetched = {fetched_crl(0, flip ? delta : base), fetched_crl(0, flip ? base : delta)};
     EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << flip;
     EXPECT_EQ(r.at(0).stale, 1) << flip;
-    EXPECT_EQ(r.entries(), 3u) << flip;
+    EXPECT_EQ(r.at(0).delta_only, 0) << flip;
+    EXPECT_EQ(r.entries(), 2u) << flip;
     r.fetched.clear();
     EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << flip;
     EXPECT_EQ(r.at(0).source, GCERT_SOURCE_STORE) << flip;
+    EXPECT_EQ(r.at(0).stale, 1) << flip;
+    EXPECT_EQ(r.at(0).delta_only, 1) << flip;
   }
 }
 

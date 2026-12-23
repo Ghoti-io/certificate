@@ -276,7 +276,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
           plain.revoked_at != fast.revoked_at || plain.reason_code != fast.reason_code ||
           plain.invalidity_date != fast.invalidity_date ||
           plain.this_update != fast.this_update || plain.next_update != fast.next_update ||
-          plain.expires != fast.expires || plain.stale != fast.stale) {
+          plain.expires != fast.expires || plain.stale != fast.stale ||
+          plain.delta_only != fast.delta_only) {
         __builtin_trap();
       }
     } else {

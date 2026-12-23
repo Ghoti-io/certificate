@@ -544,37 +544,17 @@ static int same_scope(const GCERT_Crl * a, const GCERT_Crl * b) {
       gcert_dn_same(a->issuer, a->issuer_len, b->issuer, b->issuer_len);
 }
 
-/* Is there a delta in the store that states a permanent revocation and
- * updates @p e, a complete list? A delta is read only beside its complete
- * list, so the revocation needs both. Under the mutex. */
-static int needed_by_delta(GCERT_RevocationStore * s, const GCERT_RevEntry * e) {
-  const Issuer * g;
-  const GCERT_RevEntry * d;
-  if (e->kind != GCERT_EVIDENCE_CRL || e->crl.delta || !e->crl.crl_number_set) {
-    return 0;
-  }
-  g = e->issuer != NULL ? e->issuer : issuer_find(s, e->crl.issuer, e->crl.issuer_len);
-  for (d = g != NULL ? g->crls : NULL; d != NULL; d = d->gnext) {
-    if (d->lasting && gcert_crl_delta_fits(&d->crl, &e->crl)) {
-      return 1;
-    }
-  }
-  return 0;
-}
-
 /* May @p e be used at @p now: it has not expired, or what it states outlives
- * its expiry? Under the mutex. */
-static int keeps(GCERT_RevocationStore * s, const GCERT_RevEntry * e, int64_t now) {
-  return !expired(e->expires, now) || e->lasting || needed_by_delta(s, e);
+ * its expiry? */
+static int keeps(const GCERT_RevEntry * e, int64_t now) {
+  return !expired(e->expires, now) || e->lasting;
 }
 
 /* The order entries make room in: expired with nothing left to say, expired,
- * then, when what comes in is @p fresh, fetched. 3 for one that stays. Under
- * the mutex. */
-static int room_class(GCERT_RevocationStore * s, const GCERT_RevEntry * e, int64_t now,
-    int fresh) {
+ * then, when what comes in is @p fresh, fetched. 3 for one that stays. */
+static int room_class(const GCERT_RevEntry * e, int64_t now, int fresh) {
   if (expired(e->expires, now)) {
-    return keeps(s, e, now) ? 1 : 0;
+    return keeps(e, now) ? 1 : 0;
   }
   return fresh && e->origin == GCERT_STORE_FETCHED ? 2 : 3;
 }
@@ -596,9 +576,8 @@ static GCERT_Result prepare(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64
     }
     e->expires = expiry(e->crl.this_update, e->crl.next_set, e->crl.next_update);
     /* An expired list with no entries can state nothing: its index, and the
-     * rest of the work, are not worth it, unless a delta may need it. */
-    if (expired(e->expires, now) && e->crl.revoked_len == 0 &&
-        (e->crl.delta || !e->crl.crl_number_set)) {
+     * rest of the work, are not worth it. */
+    if (expired(e->expires, now) && e->crl.revoked_len == 0) {
       *keep = 0;
       return GCERT_OK;
     }
@@ -842,7 +821,7 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
       }
     }
   }
-  if (!keeps(s, e, now)) {
+  if (!keeps(e, now)) {
     GCU_MUTEX_UNLOCK(s->lock);
     goto out;
   }
@@ -865,7 +844,7 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
     }
     if (count_after > s->lim.max_store_entries || bytes_after > s->lim.max_store_bytes) {
       for (c = s->head; c != NULL; c = c->next) {
-        if (room_class(s, c, now, fresh) < 3) {
+        if (room_class(c, now, fresh) < 3) {
           free_count++;
           free_bytes += c->bytes;
         }
@@ -876,13 +855,11 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
         r = GCERT_ERR_LIMIT;
         goto out;
       }
-      /* A list's class only falls as others leave (the delta that needed
-       * it), so the passes in order reach every entry counted above. */
       for (class = 0; class < 3; class++) {
         for (c = s->head; c != NULL && (count_after > s->lim.max_store_entries ||
                  bytes_after > s->lim.max_store_bytes);) {
           GCERT_RevEntry * next = c->next;
-          if (room_class(s, c, now, fresh) <= class) {
+          if (room_class(c, now, fresh) == class) {
             count_after--;
             bytes_after -= c->bytes;
             s->evicted++;
@@ -942,7 +919,7 @@ size_t gcert_revstore_expire(GCERT_RevocationStore * s, int64_t now) {
   e = s->head;
   while (e != NULL) {
     GCERT_RevEntry * next = e->next;
-    if (!keeps(s, e, now)) {
+    if (!keeps(e, now)) {
       n++;
       if (leave(s, e)) {
         e->dnext = dead;
@@ -1171,7 +1148,7 @@ GCERT_Result gcert_revstore_find_crls(GCERT_RevocationStore * s,
     Issuer * g = issuer_find(s, names[i], name_lens[i]);
     GCERT_RevEntry * e;
     for (e = g != NULL ? g->crls : NULL; e != NULL; e = e->gnext) {
-      if (!keeps(s, e, now)) {
+      if (!keeps(e, now)) {
         continue;
       }
       if (!collect(s, &arr, &got, &cap, e)) {
@@ -1305,22 +1282,25 @@ static int replaces(const GCERT_RevEntry * e, int64_t now) {
 }
 
 /* Does @p w, which verified against the key @p l verified against, take
- * @p l's place at @p now: a newer list of the same scope, or, when @p l is an
+ * @p l's place at @p now: a later list of the same scope, or, when @p l is an
  * expired delta, a complete list at least as new? A fetched list never takes
- * the place of a loaded one that has not expired. */
+ * the place of a loaded one that has not expired, and a delta that puts
+ * anything on hold never that of one with a permanent revocation, which a
+ * hold does not undo: the check reads both. */
 static int displaces(const GCERT_RevEntry * w, const GCERT_RevEntry * l, int64_t now) {
   int stale = expired(l->expires, now);
-  int cmp;
-  if (!w->crl.crl_number_set || !l->crl.crl_number_set || !replaces(w, now) ||
+  if (!replaces(w, now) ||
       (l->origin == GCERT_STORE_LOADED && w->origin == GCERT_STORE_FETCHED && !stale)) {
     return 0;
   }
-  cmp = gcert_crl_number_cmp(w->crl.crl_number, w->crl.crl_number_len, l->crl.crl_number,
-      l->crl.crl_number_len);
   if (same_scope(&l->crl, &w->crl)) {
-    return cmp > 0;
+    return gcert_crl_later(&w->crl, &l->crl) &&
+        !(l->crl.delta && l->lasting && gcert_crl_index_has_hold(w->index));
   }
-  return stale && l->crl.delta && !w->crl.delta && cmp >= 0 &&
+  return stale && l->crl.delta && !w->crl.delta && l->crl.crl_number_set &&
+      w->crl.crl_number_set &&
+      gcert_crl_number_cmp(w->crl.crl_number, w->crl.crl_number_len, l->crl.crl_number,
+          l->crl.crl_number_len) >= 0 &&
       bytes_same(l->crl.idp_value, l->crl.idp_value_len, w->crl.idp_value,
           w->crl.idp_value_len) &&
       bytes_same(l->crl.aki, l->crl.aki_len, w->crl.aki, w->crl.aki_len);

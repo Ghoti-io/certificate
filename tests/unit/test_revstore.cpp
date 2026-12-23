@@ -549,30 +549,27 @@ TEST(RevStore, AStaleListIsKeptForItsPermanentRevocations) {
   EXPECT_EQ(stored, 0);
 }
 
-TEST(RevStore, AStaleBaseIsKeptForTheDeltaThatRevokes) {
-  int stored = -1;
-  /* A delta is read only beside its complete list. */
-  Store st;
-  ASSERT_EQ(st.add_crl(list_no("ca", 1, {}, 2), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 0) << "no delta needs it";
-  ASSERT_EQ(st.add_crl(list_no("ca", 2, {crlb::entry(5, 1)}, 2, 1), GCERT_STORE_LOADED, &stored),
-      GCERT_OK);
-  EXPECT_EQ(stored, 1);
-  ASSERT_EQ(st.add_crl(list_no("ca", 1, {}, 2), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 1) << "the delta is there";
-  EXPECT_EQ(gcert_revstore_expire(st.s, kNow), 0u);
-  EXPECT_EQ(st.crls("ca").size(), 2u);
-  /* Another issuer's list, one the delta does not reach, a delta that only
-   * holds: not kept. */
-  ASSERT_EQ(st.add_crl(list_no("other", 1, {}, 2), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 0);
-  ASSERT_EQ(st.add_crl(list_no("ca", 3, {}, 2), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 0);
+/* A delta states a permanent revocation by itself, so it is kept for that by
+ * itself, and an expired complete list that revokes nothing is not kept for
+ * it, whichever is added first. */
+TEST(RevStore, AStaleDeltaIsKeptWithoutItsCompleteList) {
+  for (int flip = 0; flip < 2; flip++) {
+    Store st;
+    int stored = -1;
+    Bytes base = list_no("ca", 1, {}, 2);
+    Bytes delta = list_no("ca", 2, {crlb::entry(5, 1)}, 2, 1);
+    ASSERT_EQ(st.add_crl(flip ? delta : base, GCERT_STORE_LOADED, &stored), GCERT_OK);
+    EXPECT_EQ(stored, flip);
+    ASSERT_EQ(st.add_crl(flip ? base : delta, GCERT_STORE_LOADED, &stored), GCERT_OK);
+    EXPECT_EQ(stored, 1 - flip);
+    EXPECT_EQ(gcert_revstore_expire(st.s, kNow), 0u);
+    EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{delta});
+  }
   Store h;
-  ASSERT_EQ(h.add_crl(list_no("ca", 2, {crlb::entry(5, 6)}, 0, 1), GCERT_STORE_LOADED, &stored),
+  int stored = -1;
+  ASSERT_EQ(h.add_crl(list_no("ca", 2, {crlb::entry(5, 6)}, 2, 1), GCERT_STORE_LOADED, &stored),
       GCERT_OK);
-  ASSERT_EQ(h.add_crl(list_no("ca", 1, {}, 2), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  EXPECT_EQ(stored, 0);
+  EXPECT_EQ(stored, 0) << "a hold";
 }
 
 TEST(RevStore, AStaleAnswerIsKeptForAStatedPermanentReason) {
@@ -688,6 +685,12 @@ TEST(RevStore, OnlyAListInForceSupersedes) {
       {"a complete list over a stale delta", list_no("ca", 2, named, 2, 1),
           list_no("ca", 2, {}, 0), F, F, 1},
       {"an older complete list", list_no("ca", 3, named, 2, 1), list_no("ca", 2, {}, 0), F, F, 2},
+      {"a delta over one of its base", list_no("ca", 2, named, 0, 1), list_no("ca", 3, {}, 0, 1),
+          F, F, 1},
+      {"one with a hold", list_no("ca", 2, named, 0, 1),
+          list_no("ca", 3, {crlb::entry(5, 6)}, 0, 1), F, F, 2},
+      {"a hold over a hold", list_no("ca", 2, {crlb::entry(5, 6)}, 0, 1),
+          list_no("ca", 3, {crlb::entry(5, 6)}, 0, 1), F, F, 1},
       {"over a delta in force", list_no("ca", 2, named, 0, 1), list_no("ca", 2, {}, 0), F, F, 2},
   };
   for (const Case & c : cases) {

@@ -66,11 +66,16 @@ typedef struct GCERT_RevHook {
  * the store. */
 void gcert_revocation_limits(const GCERT_Limits * in, GCERT_Limits * out);
 
-/* The first part of the order in which revocations are reported: <0 when the
- * one for @p reason_a, from evidence that is stale when @p stale_a, goes
- * before the other. A permanent one goes before a hold, which a check that
- * was cut short does not count; then a fresh one before a stale one. */
-int gcert_revocation_order(int reason_a, int stale_a, int reason_b, int stale_b);
+/* The first part of the order in which revocations are reported: <0 when @p a
+ * goes before @p b. A permanent one goes before a hold, which a check that was
+ * cut short does not count; then a fresh one before a stale one; then one on a
+ * complete list, or beside it, before one on a delta alone. */
+typedef struct GCERT_RevocationFooting {
+  int reason_code;
+  int stale;
+  int delta_only;
+} GCERT_RevocationFooting;
+int gcert_revocation_order(GCERT_RevocationFooting a, GCERT_RevocationFooting b);
 
 /* gcert_crl_check, with @p hook (NULL: verify directly). */
 GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * issuer,
