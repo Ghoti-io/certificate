@@ -149,6 +149,7 @@ typedef struct Ctx {
   const void ** pool;             /* the caller's pool and the path's non-anchor certificates */
   size_t * pool_lens;
   size_t pool_count;
+  size_t vouch;                   /* GCERT_RevHook::vouch, for the certificate being checked */
   ResultImpl * res;
 } Ctx;
 
@@ -374,9 +375,10 @@ static void accepted(Ctx * c, Rec * rec) {
 }
 
 /* A CRL passed every step and decided: worth keeping, if it was fetched. It is
- * accepted unless nothing asked how its signer stands: @p unasked, when that is
- * no certificate of the path, whose own status the check is about. */
-static void hook_used(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unasked) {
+ * accepted unless its signer may only revoke (@p vouched is 0), or nothing asked
+ * how that one stands: @p unasked, when it is no certificate of the path, whose
+ * own status the check is about. */
+static void hook_used(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unasked, int vouched) {
   Ctx * c = (Ctx *)ctx;
   Rec * rec = rec_of(crl, offsetof(Rec, crl));
   size_t i;
@@ -386,7 +388,7 @@ static void hook_used(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unas
       unasked = NULL;
     }
   }
-  if (unasked == NULL) {
+  if (unasked == NULL && vouched) {
     accepted(c, rec);
   }
 }
@@ -1252,6 +1254,9 @@ static GCERT_Result evaluate(Ctx * c, size_t i, CertState * st, GCERT_Revocation
   GCERT_Result r = GCERT_OK;
 
   memset(&items, 0, sizeof items);
+  /* Whoever holds the key of this certificate can certify any name and hand over
+   * what is below it, so what vouches for it is above it, or the caller's. */
+  c->vouch = c->pool_count - i - 1;
   /* 1. The staple. */
   for (k = 0; k < in->staple_count; k++) {
     if (c->staples[k].position == i) {
@@ -1519,6 +1524,7 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   c.hook.crl_used = hook_used;
   c.hook.outdated = hook_outdated;
   c.hook.known = hook_known;
+  c.hook.vouch = &c.vouch;
   c.hook.refused = &c.refused;
   n = in->path_len;
   checked = in->scope == GCERT_SCOPE_LEAF ? (n > 1 ? 1 : 0) : n - 1;
@@ -1558,7 +1564,9 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
     c.pool_ok[i] = gcert_x509_parse(in->pool[i], in->pool_lens[i], &c.pool_x[i]) == GCERT_OK &&
         c.pool_x[i].subject != NULL && c.pool_x[i].issuer != NULL;
   }
-  for (i = 0; i + 1 < n; i++) {
+  /* From the anchor's side down, so that those above any one of them come before
+   * it (evaluate). */
+  for (i = n - 1; i-- > 0;) {
     c.pool[c.pool_count] = in->path[i].der;
     c.pool_lens[c.pool_count] = in->path[i].der_len;
     c.pool_count++;

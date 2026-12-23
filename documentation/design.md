@@ -741,25 +741,54 @@ has none), every complete list is taken through the steps in order:
    larger than `max_chain_pool` is refused before anything is read. When
    no signer is found and the issuer was a candidate, the issuer's own
    failure (it may not sign, or its key does not verify) is the reason,
-   since it says more than that no stand-in was found. The certificate
-   under check never signs a list about itself reached through a point
-   without a cRLIssuer: such a list speaks for the certificate's issuer,
+   since it says more than that no stand-in was found.
+
+   **What vouches comes from above.** RFC 5280 6.3.3 (f) asks only that the
+   signer's path and the certificate's end at one anchor. But the holder of a
+   CA's key can certify any key under any name, that of the CA above it and that
+   of its CRL issuer included, and a peer hands over its own path. So for the
+   certificate at one place on the path, only the anchor, the path's
+   certificates nearer the anchor, and the caller's pool may sign a list that
+   calls it good, or be a step of the signer's path, whatever its distribution
+   point names. The same goes for the list that calls such a signer good (step 7).
+   It is one rule about places, because rules about the shape of a forgery miss
+   the next shape. The pool lists the caller's certificates and then the
+   path's from the anchor down, so that those that may vouch are its beginning,
+   and the search for a signer's path sees nothing else: a peer cannot hide a
+   genuine path behind one that it made.
+
+   A list whose signer has only another path is still read when it names the
+   certificate, and **may revoke and do nothing else**: it covers no reason,
+   displaces no list, and is not remembered as accepted. To drop it would lose a
+   revocation for the sake of a doubt about a good answer. One
+   level down that turns round: to believe such a list that a CRL issuer is
+   revoked would drop what that issuer's lists revoke, and the holder of a key they
+   revoke would have a way to be rid of them. So it leaves the CRL issuer able to
+   revoke, and unable to call anything good.
+
+   `gcert_crl_check` on its own knows no places. There the pool is the
+   caller's word, except that a path through the certificate under check, or
+   another with its key, is none. The same holds in a path check when the caller's pool
+   has such a certificate: another path is looked for before the signer is given
+   up, so a cross-certificate in the pool does not leave a good CA unchecked.
+
+   The certificate under check never signs a list about itself reached through a
+   point without a cRLIssuer: such a list speaks for the certificate's issuer,
    and a key of that name certified as the certificate (PKITS 4.4.19's
    shape, a CRL-signing key named like its CA) would vouch for its own
-   status. Nor does a certificate whose path goes through the one under check:
-   a revoked CA could certify a key under the name of the CA above it, sign a list
-   without itself, and be good. RFC 5280 6.3.3 (f) asks only that both paths
-   end at one anchor. Through a point that names a cRLIssuer, the issuer said where
+   status. Through a point that names a cRLIssuer, the issuer said where
    the status is kept, and an indirect CRL issuer may list itself on its
    own list (PKITS 4.14.30). That list can call a CRL issuer good when step 7
    asks about it. (When it names its own signer it is not used, by step 7: the
    certificate is then unchecked.) It never calls the certificate under check
    good: a peer whose certificate has cRLSign and such a point would otherwise
-   answer for itself, with its key stolen and its certificate revoked. It makes no difference which certificate the key is read
-   from, with one exception: through a point without a cRLIssuer, a CA's key
-   in another certificate of the issuer's name counts, because a CA that changes
-   keys has two certificates for the new key and its own list says how they
-   stand. RFC 5280 has no such rule; such a certificate needs other evidence, and
+   answer for itself, with its key stolen and its certificate revoked. It makes
+   no difference which certificate the key is read from, with one exception:
+   through a point without a cRLIssuer, a CA's key in another certificate of the
+   issuer's name counts, because a CA that changes keys has two certificates for
+   the new key and its own list says how they stand. In a path check that other
+   certificate has to be nearer the anchor, or the caller's. RFC 5280 has no such
+   rules; a certificate they leave without an answer needs other evidence, and
    is `GCERT_REVOCATION_SIGNER` without it.
 
    **Who may sign lists.** 6.3.3 (f) asks for a valid path and for cRLSign when

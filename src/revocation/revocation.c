@@ -208,23 +208,35 @@ typedef struct Names {
   unsigned char * owned;      /* @p dn, when allocated here */
 } Names;
 
+/* What a search for a pool certificate's path to the anchor came to. */
+typedef struct CertPath {
+  int found;                  /* 0 not tried, 1 a path, -1 none */
+  int refused;                /* none, for want of a verification */
+  const GCERT_X509 * avoid;   /* the certificate whose key it was to leave out, or NULL */
+  int64_t from;               /* at an earlier time (signer_path): one found holds from here */
+  int64_t until;              /* until there, and none was at @p from */
+  const GCERT_X509 * issuer;  /* the certificate it ends at: in the pool, or the anchor */
+  GCERT_Chain chain;
+} CertPath;
+
+/* A CRL issuer's own revocation, decided at depth 1 (signer_status). */
+typedef struct Standing {
+  const GCERT_X509 * issuer;  /* the issuer it was decided with, or NULL */
+  GCERT_Revocation status;
+  int doubted;                /* revoked by a list whose signer may only revoke */
+  GCERT_RevUnread unread;     /* what that left unread */
+} Standing;
+
 /* A certificate from GCERT_CrlOptions::pool, parsed when first needed, and
- * what has been learned of it as a CRL issuer. */
+ * what has been learned of it as a CRL issuer. What is learned among the
+ * certificates that may vouch and what is learned among all of them are two
+ * things, kept apart by Ctx::wide. */
 typedef struct PoolCert {
   int parsed;                 /* 0 not yet, 1 parsed, -1 does not parse */
   GCERT_X509 x;
-  int path;                   /* 0 not tried, 1 a path to the anchor, -1 none */
-  int is_anchor;              /* it is the anchor itself */
-  int path_refused;           /* none, for want of a verification */
-  int then;                   /* the same about a path at an earlier time (pool_path_then): */
-  int64_t then_from;          /* one found holds from here until there, none was at then_from */
-  int64_t then_until;
-  int then_refused;
-  const GCERT_X509 * issuer;  /* the certificate the path last found ended at: in the pool, or the anchor */
-  GCERT_Chain chain;          /* that path */
-  const GCERT_X509 * status_issuer;  /* the issuer @p status was decided with, or NULL */
-  GCERT_Revocation status;    /* its own revocation, decided at depth 1 */
-  GCERT_RevUnread unread;     /* what that left unread */
+  CertPath way[2][2];         /* by wide, and by whether it is at an earlier time */
+  CertPath clear[2][2];       /* the last one asked for that leaves a key out */
+  Standing standing[2];       /* by wide */
 } PoolCert;
 
 /* What has been learned of one candidate in this check, so that each costly
@@ -238,12 +250,16 @@ typedef struct Memo {
   const GCERT_X509 * look_for;      /* the certificate last looked up in it */
   GCERT_Result look_r;
   GCERT_CrlLookup look;
-  const GCERT_X509 * signer_issuer; /* the (issuer, certificate, self, late) step 4 last ran for */
+  const GCERT_X509 * signer_issuer; /* the (issuer, certificate, wide, self, late) step 4 last ran for */
   const GCERT_X509 * signer_cert;
+  int signer_wide;
   int signer_self;
   int signer_late;
   int signer_outlived;              /* its path was valid at the list's thisUpdate, and is not now */
   int signer_fell;                  /* its own status is not good, nor that of another with its key */
+  int signer_weak;                  /* what it revokes counts, and nothing else it says */
+  const GCERT_X509 * signer_end;    /* the end of its path, or NULL when it needs none, */
+  int signer_any;                   /* and whether that goes through any pool certificate */
   int signer_passed;                /* see find_signer */
   int signer_refused;
   GCERT_RevocationReason signer_why;
@@ -306,6 +322,9 @@ typedef struct Ctx {
   GCERT_X509 anchor;
   int anchor_parsed;          /* 0 not yet, 1 parsed, -1 does not parse */
   PoolCert * pool;
+  size_t vouch;               /* the first so many of the pool may vouch (GCERT_RevHook::vouch) */
+  int wide;                   /* the status asked is that of a signer that may only revoke: any may vouch */
+  const void ** clear;        /* the pool without a key (signer_path) */
   const GCERT_RevHook * hook; /* every signature verification, or NULL */
   GCERT_Result error;         /* GCERT_ERR_OOM or _INVALID: ends the check */
 } Ctx;
@@ -314,6 +333,7 @@ typedef struct Ctx {
 typedef struct Gather {
   unsigned mask;              /* reasons_mask */
   int revoked;
+  int doubted;                /* at depth 1: a list whose signer may only revoke says revoked */
   int stale;                  /* the revoking entry is on a list past its freshness */
   int delta_only;             /* ... on a delta with no complete list in force beside it */
   GCERT_CrlEntry entry;       /* the revoking entry */
@@ -605,14 +625,29 @@ static uint32_t refused(const Ctx * c) {
   return c->hook != NULL && c->hook->refused != NULL ? *c->hook->refused : 0;
 }
 
+/* The same signer: one certificate, or two with one key, as when a CRL
+ * issuer's certificate was renewed. */
+static int same_key(const GCERT_X509 * a, const GCERT_X509 * b) {
+  return a == b || (a->spki != NULL && same_bytes(a->spki, a->spki_len, b->spki, b->spki_len));
+}
+
+/* How many of the pool's certificates may be a signer that vouches, or a step
+ * of its path. */
+static size_t may_vouch(const Ctx * c) {
+  return c->wide ? c->opt->pool_count : c->vouch;
+}
+
 /* Build the path from pool certificate @p k, which is not the anchor, to the
- * anchor as of @p at. 1 with PoolCert::issuer and the path in @p chain; 0 when
- * there is none, *refusal set when that is for want of a verification, or with
- * the error in @p c. */
-static int build_path(Ctx * c, size_t k, int64_t at, int * refusal, GCERT_Chain * chain) {
-  PoolCert * pc = &c->pool[k];
+ * anchor as of @p at, through the first @p count certificates of the pool and
+ * none with the key of CertPath::avoid. 1 with CertPath::issuer and the path;
+ * 0 when there is none, CertPath::refused set when that is for want of a
+ * verification, or with the error in @p c. */
+static int build_path(Ctx * c, size_t k, int64_t at, size_t count, CertPath * way) {
+  const void * const * pool = c->opt->pool;
+  GCERT_Chain chain;
   GCERT_Result r;
   uint32_t before = refused(c);
+  size_t i;
 
   if (c->anchor_parsed == 0) {
     c->anchor_parsed = gcert_x509_parse(c->opt->anchor, c->opt->anchor_len, &c->anchor) ==
@@ -637,12 +672,26 @@ static int build_path(Ctx * c, size_t k, int64_t at, int * refusal, GCERT_Chain 
       return 0;
     }
   }
+  if (way->avoid != NULL) {
+    if (c->clear == NULL) {
+      c->clear = (const void **)c->alloc->calloc_fn(c->alloc->ctx, c->opt->pool_count,
+          sizeof *c->clear);
+      if (c->clear == NULL) {
+        c->error = GCERT_ERR_OOM;
+        return 0;
+      }
+    }
+    for (i = 0; i < count; i++) {
+      const PoolCert * pc = pool_cert(c, i);
+      c->clear[i] = pc != NULL && !same_key(&pc->x, way->avoid) ? c->opt->pool[i] : NULL;
+    }
+    pool = c->clear;
+  }
   /* Through the hook, so that the path's verifications count against the
    * caller's budget and are remembered with the others. */
-  r = gcert_chain_build_sig(c->store, c->opt->pool[k], c->opt->pool_lens[k], c->opt->pool,
-      c->opt->pool_lens, c->opt->pool_count, at, 0, &c->lim,
-      c->hook != NULL ? c->hook->cert_sig : NULL, c->hook != NULL ? c->hook->ctx : NULL,
-      chain);
+  r = gcert_chain_build_sig(c->store, c->opt->pool[k], c->opt->pool_lens[k], pool,
+      c->opt->pool_lens, count, at, 0, &c->lim, c->hook != NULL ? c->hook->cert_sig : NULL,
+      c->hook != NULL ? c->hook->ctx : NULL, &chain);
   /* A bound passed is this candidate refused, as gcert_chain_build treats a
    * refused issuer: the list it would sign fails, and the check goes on. */
   if (r == GCERT_ERR_OOM) {
@@ -650,95 +699,112 @@ static int build_path(Ctx * c, size_t k, int64_t at, int * refusal, GCERT_Chain 
     return 0;
   }
   if (r != GCERT_OK) {
-    *refusal |= refused(c) != before;
+    way->refused |= refused(c) != before;
     return 0;
   }
-  if (chain->mid_count == 0) {
-    pc->issuer = &c->anchor;
-  } else {
-    PoolCert * up = pool_cert(c, chain->mid[chain->mid_count - 1]);
+  way->issuer = &c->anchor;
+  if (chain.mid_count != 0) {
+    PoolCert * up = pool_cert(c, chain.mid[chain.mid_count - 1]);
     if (up == NULL) {
       return 0;
     }
-    pc->issuer = &up->x;
+    way->issuer = &up->x;
   }
-  pc->chain = *chain;
+  way->chain = chain;
   return 1;
 }
 
-/* Has pool certificate @p k a path to the anchor? Remembered. */
-static int pool_path(Ctx * c, size_t k) {
-  PoolCert * pc = &c->pool[k];
-  GCERT_Chain chain;
-
-  if (pc->path != 0) {
-    return pc->path == 1;
-  }
-  pc->path = -1;
-  if (c->opt->anchor == NULL) {
-    return 0;
-  }
-  if (gcert_der_eq(c->opt->pool[k], c->opt->pool_lens[k], c->opt->anchor,
-          c->opt->anchor_len)) {
-    pc->path = 1;
-    pc->is_anchor = 1;
-    return 1;
-  }
-  if (build_path(c, k, c->now, &pc->path_refused, &chain)) {
-    pc->path = 1;
-  }
-  return pc->path == 1;
+static int is_anchor(const Ctx * c, size_t k) {
+  return c->opt->anchor != NULL && gcert_der_eq(c->opt->pool[k], c->opt->pool_lens[k],
+      c->opt->anchor, c->opt->anchor_len);
 }
 
-/* Narrow what PoolCert @p pc remembers of its path to when @p x is in force. */
-static void path_within(PoolCert * pc, const GCERT_X509 * x) {
-  if (x->not_before > pc->then_from) {
-    pc->then_from = x->not_before;
+/* Narrow what CertPath @p way remembers to when @p x is in force. */
+static void path_within(CertPath * way, const GCERT_X509 * x) {
+  if (x->not_before > way->from) {
+    way->from = x->not_before;
   }
-  if (x->not_after < pc->then_until) {
-    pc->then_until = x->not_after;
+  if (x->not_after < way->until) {
+    way->until = x->not_after;
   }
 }
 
-/* Had pool certificate @p k, which has no path now, one at @p at, a list's
- * thisUpdate, or the clock skew to either side of it? The last path found is
- * remembered with how long it held, and the last time there was none. */
-static int pool_path_then(Ctx * c, size_t k, int64_t at) {
-  PoolCert * pc = &c->pool[k];
+/* Has pool certificate @p k, which is not the anchor, a path as CertPath @p way
+ * wants it? Remembered in @p way. Without @p then, one at the check's time.
+ * With it, one at @p at, a list's thisUpdate, or the clock skew to either side
+ * of it: the last path found is remembered with how long it held, and the last
+ * time there was none. */
+static int path_as(Ctx * c, size_t k, int then, int64_t at, int wide, CertPath * way) {
   const int64_t early = at < INT64_MIN + c->p.clock_skew ? INT64_MIN : at - c->p.clock_skew;
-  const int64_t when[3] = {at, early, add_sat(at, c->p.clock_skew)};
-  GCERT_Chain chain;
+  const int64_t when[3] = {then ? at : c->now, early, add_sat(at, c->p.clock_skew)};
   size_t i;
   size_t j;
 
-  if (pc->path == 1 || c->opt->anchor == NULL) {
-    return 0;
-  }
-  if (pc->then == 1 && pc->then_from <= when[2] && when[1] <= pc->then_until) {
+  if (then ? way->found == 1 && way->from <= when[2] && when[1] <= way->until : way->found == 1) {
     return 1;
   }
-  if (pc->then == -1 && pc->then_from == at) {
+  if (way->found == -1 && (!then || way->from == at)) {
     return 0;
   }
-  pc->then = -1;
-  pc->then_from = at;
-  pc->then_refused = 0;
-  for (i = 0; i < 3 && c->error == GCERT_OK; i++) {
-    if (build_path(c, k, when[i], &pc->then_refused, &chain)) {
-      pc->then = 1;
-      pc->then_from = c->anchor.not_before;
-      pc->then_until = c->anchor.not_after;
-      path_within(pc, &pc->x);
-      for (j = 0; j < chain.mid_count; j++) {
-        const PoolCert * up = pool_cert(c, chain.mid[j]);
+  way->found = -1;
+  way->from = at;
+  way->refused = 0;
+  for (i = 0; i < (then ? 3u : 1u) && c->error == GCERT_OK; i++) {
+    if (build_path(c, k, when[i], wide ? c->opt->pool_count : c->vouch, way)) {
+      way->found = 1;
+      way->from = c->anchor.not_before;
+      way->until = c->anchor.not_after;
+      path_within(way, &c->pool[k].x);
+      for (j = 0; j < way->chain.mid_count; j++) {
+        const PoolCert * up = pool_cert(c, way->chain.mid[j]);
         if (up != NULL) {
-          path_within(pc, &up->x);
+          path_within(way, &up->x);
         }
       }
       return 1;
     }
   }
   return 0;
+}
+
+/* The path of pool certificate @p k, which is not the anchor, to the anchor,
+ * among those that may vouch, or among @p any: now, or with @p then at @p at. Of
+ * those that may vouch, one that goes through @p cert, or through another
+ * certificate with its key, is no path for a list about @p cert: another is
+ * looked for. NULL when there is none, *refusal
+ * set when that is for want of a verification, or with the error in @p c. */
+static const CertPath * signer_path(Ctx * c, size_t k, const GCERT_X509 * cert, int any,
+    int then, int64_t at, int * refusal) {
+  const int wide = any || may_vouch(c) == c->opt->pool_count;
+  CertPath * way = &c->pool[k].way[wide][then];
+  size_t i;
+
+  if (c->opt->anchor == NULL) {
+    return NULL;
+  }
+  if (!path_as(c, k, then, at, wide, way)) {
+    *refusal |= way->refused;
+    return NULL;
+  }
+  for (i = 0; !any && i < way->chain.mid_count; i++) {
+    const PoolCert * pc = pool_cert(c, way->chain.mid[i]);
+    if (pc != NULL && same_key(&pc->x, cert)) {
+      break;
+    }
+  }
+  if (any || i == way->chain.mid_count) {
+    return way;
+  }
+  way = &c->pool[k].clear[wide][then];
+  if (way->avoid != cert) {
+    memset(way, 0, sizeof *way);
+    way->avoid = cert;
+  }
+  if (!path_as(c, k, then, at, wide, way)) {
+    *refusal |= way->refused;
+    return NULL;
+  }
+  return way;
 }
 
 /* Step 5's freshness of candidate @p i, decided once. */
@@ -1059,12 +1125,6 @@ static const GCERT_Crl * find_delta(Ctx * c, size_t i, const GCERT_X509 * signer
   return c->crls[m->delta].crl;
 }
 
-/* The same signer: one certificate, or two with one key, as when a CRL
- * issuer's certificate was renewed. */
-static int same_key(const GCERT_X509 * a, const GCERT_X509 * b) {
-  return a == b || (a->spki != NULL && same_bytes(a->spki, a->spki_len, b->spki, b->spki_len));
-}
-
 /* Has a complete list that @p x's key signed, and that could decide for
  * @p cert, taken the place of candidate @p i, were @p i signed by that key
  * too? Of a complete list: is one of its place later (gcert_crl_later)? RFC
@@ -1112,33 +1172,45 @@ static int displaced(Ctx * c, size_t i, const GCERT_X509 * x, const GCERT_X509 *
 }
 
 static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
-    GCERT_Revocation * out, GCERT_RevUnread * left);
+    GCERT_Revocation * out, GCERT_RevUnread * left, int * doubted);
 
-/* Step 7: the CRL issuer's own revocation, decided once per check and issuer
- * its path ended at. */
-static const GCERT_Revocation * signer_status(Ctx * c, size_t k) {
-  PoolCert * pc = &c->pool[k];
-  const GCERT_X509 * issuer = pc->issuer;
-  if (pc->status_issuer != issuer) {
+/* Step 7: the own revocation of CRL issuer @p k, whose path ended at @p issuer,
+ * decided once per check, issuer and @p wide. A signer that may vouch is judged
+ * by those that may, and a revocation by any other leaves it Standing::doubted.
+ * With @p wide, one that may only revoke is judged by everything there is:
+ * whatever calls it good, only a revocation can come of it. */
+static const Standing * signer_status(Ctx * c, size_t k, const GCERT_X509 * issuer, int wide) {
+  Standing * st = &c->pool[k].standing[wide];
+  if (st->issuer != issuer) {
     GCERT_Result r;
-    pc->status_issuer = issuer;
-    memset(&pc->unread, 0, sizeof pc->unread);
-    r = run(c, &pc->x, issuer, 1, &pc->status, &pc->unread);
+    c->wide = wide;
+    memset(st, 0, sizeof *st);
+    st->issuer = issuer;
+    r = run(c, &c->pool[k].x, issuer, 1, &st->status, &st->unread, &st->doubted);
+    c->wide = 0;
     if (r != GCERT_OK && c->error == GCERT_OK) {
       c->error = r;
     }
   }
-  return &pc->status;
+  return st;
 }
 
-/* Does the path last found for pool certificate @p k go through @p cert,
- * or another certificate with its key? */
-static int path_through(Ctx * c, size_t k, const GCERT_X509 * cert) {
-  const GCERT_Chain * chain = &c->pool[k].chain;
-  size_t i;
-  for (i = 0; i < chain->mid_count; i++) {
-    const PoolCert * pc = pool_cert(c, chain->mid[i]);
-    if (pc != NULL && same_key(&pc->x, cert)) {
+/* Would candidate @p i, or a delta that may update it, revoke @p cert if its
+ * signature verified? */
+static int may_revoke(Ctx * c, size_t i, const GCERT_X509 * cert) {
+  const Place * p = &c->places[c->memo[i].place];
+  GCERT_CrlLookup look;
+  size_t k;
+  if (readable(c, i, cert, &look) && look.found &&
+      look.entry.reason_code != REASON_REMOVE_FROM_CRL) {
+    return 1;
+  }
+  if (c->crls[i].crl->delta || could_update(c, i) == NULL) {
+    return 0;
+  }
+  for (k = p->deltas; k < p->end && c->error == GCERT_OK; k++) {
+    if (readable(c, c->rows[k].i, cert, &look) && look.found &&
+        look.entry.reason_code != REASON_REMOVE_FROM_CRL) {
       return 1;
     }
   }
@@ -1154,10 +1226,15 @@ static int path_through(Ctx * c, size_t k, const GCERT_X509 * cert) {
  * where its status is kept (PKITS 4.14.30). Through a point without one the
  * list's issuer stands for @p cert's issuer, and a key of that name that is
  * @p cert would vouch for itself (the shape of PKITS 4.4.19). At depth 0 not
- * even then does its own key call it good (own_key). Nor does one sign, through a
- * point without a cRLIssuer, whose own path goes through @p cert. A pool
- * certificate's path comes before the list's signature, so that no key
- * without one is ever remembered as having signed a list.
+ * even then does its own key call it good (own_key). A pool certificate's path
+ * comes before the list's signature, so that no key without one is ever
+ * remembered as having signed a list.
+ *
+ * Those that may vouch come first (may_vouch, signer_path). When none of them
+ * signed the list, any other pool certificate with a path will do, with
+ * Memo::signer_weak: whoever holds @p cert's key may have made it, so what it
+ * revokes counts and nothing else it says. It is looked for only when the list
+ * may revoke @p cert.
  *
  * @p late: the list is read for a permanent revocation only, and was accepted
  * before its signer's certificate ended (GCERT_RevHook::known). When no signer
@@ -1175,15 +1252,19 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
   const GCERT_Crl * l = c->crls[i].crl;
   Memo * m = &c->memo[i];
   GCERT_RevocationReason own = GCERT_REVOCATION_NONE;
+  const Standing * standing = NULL;
   int passed = 0;
   int refusal = 0;
   int outlived = 0;
   int fell = 0;
-  int then;
+  int weak = 0;
+  const GCERT_X509 * end_of = NULL;
+  int any_of = 0;
+  int pass;
   size_t k;
 
-  if (m->signer_issuer == issuer && m->signer_cert == cert && m->signer_self == self_ok &&
-      m->signer_late == late) {
+  if (m->signer_issuer == issuer && m->signer_cert == cert && m->signer_wide == c->wide &&
+      m->signer_self == self_ok && m->signer_late == late) {
     *signer = m->signer;
     *pool_at = m->pool_at;
     return m->signer_why;
@@ -1203,9 +1284,18 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
       own = GCERT_REVOCATION_BAD_SIGNATURE;
     }
   }
-  for (then = 0; then <= late && (*signer == NULL || fell); then++) {
-    for (k = 0; (*signer == NULL || fell) && c->error == GCERT_OK && k < c->opt->pool_count; k++) {
+  /* Those that may vouch, now and then as of the list's thisUpdate; then all of
+   * them, the same way. */
+  for (pass = 0; pass < 4 && (*signer == NULL || fell) && c->error == GCERT_OK; pass++) {
+    const int then = pass & 1;
+    const int any = pass >> 1;
+    const size_t count = any ? c->opt->pool_count : may_vouch(c);
+    if ((then && !late) || (any && !may_revoke(c, i, cert))) {
+      continue;
+    }
+    for (k = 0; (*signer == NULL || fell) && c->error == GCERT_OK && k < count; k++) {
       PoolCert * pc = pool_cert(c, k);
+      const GCERT_X509 * end = NULL;
       if (pc == NULL || pc->x.subject == NULL ||
           !gcert_dn_same(pc->x.subject, pc->x.subject_len, l->issuer, l->issuer_len) ||
           !aki_fits(l, &pc->x) || same_tbs(&pc->x, issuer) ||
@@ -1213,23 +1303,36 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
           (fell && !same_key(*signer, &pc->x))) {
         continue;
       }
-      if (!(then ? pool_path_then(c, k, l->this_update) : pool_path(c, k))) {
-        refusal |= then ? pc->then_refused : pc->path_refused;
-      } else if (!self_ok && path_through(c, k, cert)) {
-        continue;  /* @p cert issued it, or its issuer: it would answer for itself */
-      } else if (displaced(c, i, &pc->x, cert, g)) {
+      if (is_anchor(c, k)) {
+        if (pass != 0) {
+          continue;
+        }
+      } else {
+        int no = 0;
+        const CertPath * way = then && signer_path(c, k, cert, any, 0, 0, &no) != NULL
+            ? NULL : signer_path(c, k, cert, any, then, l->this_update, &refusal);
+        if (way == NULL) {
+          continue;
+        }
+        end = way->issuer;
+      }
+      if (displaced(c, i, &pc->x, cert, g)) {
         passed = 1;
       } else if (fell || signed_by(c, i, &pc->x)) {
-        const GCERT_Revocation * st = depth == 0 && !pc->is_anchor ? signer_status(c, k) : NULL;
-        const int stands = st == NULL || st->status == GCERT_REVOCATION_GOOD;
-        if (!fell || stands || (st->status != GCERT_REVOCATION_REVOKED &&
-                c->pool[*pool_at].status.status == GCERT_REVOCATION_REVOKED)) {
+        const Standing * st = depth == 0 && end != NULL ? signer_status(c, k, end, any) : NULL;
+        const int stands = st == NULL || st->status.status == GCERT_REVOCATION_GOOD;
+        if (!fell || stands || (st->status.status != GCERT_REVOCATION_REVOKED &&
+                standing->status.status == GCERT_REVOCATION_REVOKED)) {
           *signer = &pc->x;
           *pool_at = (long)k;
+          standing = st;
+          end_of = end;
+          any_of = any;
           outlived = then;
+          weak = any || (st != NULL && st->doubted);
         }
         fell = !stands;
-        refusal |= !stands && pc->unread.other && !st->permanent;
+        refusal |= !stands && st->unread.other && !st->status.permanent;
       } else {
         refusal |= m->sig_refused;
       }
@@ -1247,22 +1350,37 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
   m->signer_refused = refusal;
   m->signer_outlived = outlived;
   m->signer_fell = fell;
+  m->signer_weak = weak;
   m->signer_issuer = issuer;
   m->signer_cert = cert;
+  m->signer_wide = c->wide;
   m->signer_self = self_ok;
   m->signer_late = late;
   m->signer = *signer;
+  m->signer_end = end_of;
+  m->signer_any = any_of;
   m->pool_at = *pool_at;
   return m->signer_why;
 }
 
-/* Take @p hit, an entry that revokes, into @p g with the times it stands on:
- * those of @p a, and of @p b when it is not NULL, bounded by @p floor.
- * @p alone: it is on a delta with no complete list in force beside it. */
-static void revoke(Ctx * c, Gather * g, const GCERT_CrlEntry * hit, int stale, int alone,
+/* Take @p hit, an entry of candidate @p i or its delta that revokes, into @p g
+ * with the times it stands on: those of @p a, and of @p b when it is not NULL,
+ * bounded by @p floor. @p alone: it is on a delta with no complete list in force
+ * beside it.
+ *
+ * At @p depth 1 the revoked one is a CRL issuer, and to believe it is to let go
+ * of what its lists revoke. The word of a signer that may only revoke is not
+ * enough for that, or whoever holds the key of a certificate that such a list
+ * revokes would have a way to be rid of it. It leaves the CRL issuer doubted:
+ * what its lists revoke still counts, and they say good of nothing. */
+static void revoke(Ctx * c, Gather * g, size_t i, int depth, const GCERT_CrlEntry * hit, int stale, int alone,
     const GCERT_Crl * a, const GCERT_Crl * b, int64_t floor) {
   int cmp = g->revoked ? entry_cmp(hit, stale, alone, &g->entry, g->stale, g->delta_only) : -1;
   int k;
+  if (depth != 0 && c->memo[i].signer_weak) {
+    g->doubted = 1;
+    return;
+  }
   if (cmp > 0) {
     return;
   }
@@ -1284,11 +1402,12 @@ static void revoke(Ctx * c, Gather * g, const GCERT_CrlEntry * hit, int stale, i
   }
 }
 
-/* @p l, by @p signer, decided at @p depth. One level down nothing asks how its
- * signer stands (signer_stands). */
-static void used(Ctx * c, const GCERT_Crl * l, const GCERT_X509 * signer, int depth) {
+/* Candidate @p i, or its delta @p l, by @p signer, decided at @p depth. One level
+ * down nothing asks how its signer stands (signer_stands). */
+static void used(Ctx * c, size_t i, const GCERT_Crl * l, const GCERT_X509 * signer, int depth) {
   if (c->hook != NULL && c->hook->crl_used != NULL) {
-    c->hook->crl_used(c->hook->ctx, l, depth != 0 ? signer : NULL);
+    c->hook->crl_used(c->hook->ctx, l, depth != 0 ? signer : NULL,
+        !c->wide && !c->memo[i].signer_weak);
   }
 }
 
@@ -1310,32 +1429,34 @@ static const GCERT_CrlEntry * revoking_entry(const GCERT_CrlLookup * look,
 static int signer_stands(Ctx * c, long pool_at, int depth, size_t i, const GCERT_X509 * cert,
     Gather * g, int64_t * floor) {
   const GCERT_Crl * l = c->crls[i].crl;
-  const int another = c->memo[i].signer_refused;  /* one with its key could not be read */
+  const Memo * m = &c->memo[i];
+  const int another = m->signer_refused;  /* one with its key could not be read */
+  const Standing * own;
   const GCERT_Revocation * st;
-  const PoolCert * pc;
-  if (pool_at < 0 || depth != 0 || c->pool[pool_at].is_anchor) {
+  if (pool_at < 0 || depth != 0 || m->signer_end == NULL) {
     return 1;
   }
-  st = signer_status(c, (size_t)pool_at);
-  pc = &c->pool[pool_at];
+  own = signer_status(c, (size_t)pool_at, m->signer_end, m->signer_any);
+  st = &own->status;
   if (c->error != GCERT_OK) {
     return 0;
   }
-  if (pc->unread.deferred) {
+  if (own->unread.deferred) {
     g->unread.deferred = 1;  /* it could take this list away */
   }
   if (st->status == GCERT_REVOCATION_REVOKED) {
-    if ((pc->unread.other && !st->permanent) || another) {
+    if ((own->unread.other && !st->permanent) || another) {
       unread(c, g, i, cert);  /* what was not read may have lifted it */
     }
     failed(g, GCERT_REVOCATION_SIGNER, l, &c->p, NULL, 0);
     return 0;
   }
   if (st->status != GCERT_REVOCATION_GOOD) {
-    if (pc->unread.other || another) {
+    if (own->unread.other || another) {
       unread(c, g, i, cert);
     }
-    failed(g, GCERT_REVOCATION_SIGNER_UNCHECKED, l, &c->p, pc->x.der, pc->x.der_len);
+    failed(g, GCERT_REVOCATION_SIGNER_UNCHECKED, l, &c->p, c->pool[pool_at].x.der,
+        c->pool[pool_at].x.der_len);
     return 0;
   }
   *floor = st->expires;
@@ -1455,6 +1576,7 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   const GCERT_CrlEntry * hit;
   unsigned interim = in_scope(c, cert, at, i, g);
   int rescued = 0;
+  int weak;
   int64_t floor = INT64_MAX;
 
   if (interim == 0) {
@@ -1501,7 +1623,8 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
     }
     return;
   }
-  if (!c->memo[i].signer_fell) {
+  weak = c->memo[i].signer_weak;
+  if (!c->memo[i].signer_fell && !weak) {
     add_win(c, i, signer, cert);  /* one that cannot decide displaces nothing */
   }
   /* 7. The CRL issuer's own revocation, one level down and no further. */
@@ -1518,21 +1641,22 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   /* 9. The status. Every step before it passed: the list, and its delta,
    * decide. */
   hit = revoking_entry(&look, d != NULL ? &dlook : NULL);
-  if (hit == NULL && depth == 0 && pool_at >= 0 && own_key(signer, cert, at->dp.crl_issuer != NULL)) {
-    /* Whoever has the key would say so, the certificate revoked or not. */
+  if (hit == NULL && (weak || (depth == 0 && pool_at >= 0 &&
+          own_key(signer, cert, at->dp.crl_issuer != NULL)))) {
+    /* Whoever has @p cert's key would say so, the certificate revoked or not. */
     failed(g, GCERT_REVOCATION_SIGNER, l, &c->p, NULL, 0);
     return;
   }
   if (!rescued || hit != NULL) {
-    used(c, l, signer, depth);
+    used(c, i, l, signer, depth);
   }
   if (d != NULL) {
-    used(c, d, signer, depth);
+    used(c, i, d, signer, depth);
   }
   if (hit != NULL) {
     /* The list that revoked binds; a complete list also with its delta,
      * which alone binds when the complete list was stale. */
-    revoke(c, g, hit, 0, 0, hit == &look.entry && !rescued ? l : NULL, d, floor);
+    revoke(c, g, i, depth, hit, 0, 0, hit == &look.entry && !rescued ? l : NULL, d, floor);
     return;
   }
   /* Not revoked on this list: its reasons are covered, unless something later
@@ -1636,13 +1760,13 @@ static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
     floor = c->now;  /* stale: it does not outlast the caller's clock */
   }
   if (!c->memo[i].signer_outlived) {
-    used(c, l, signer, depth);  /* otherwise it was known already, and displaces nothing now */
+    used(c, i, l, signer, depth);  /* otherwise it was known already, and displaces nothing now */
   }
   for (w = c->places[c->memo[i].place].wins; alone && w != NONE; w = c->wins[w].next) {
     alone = !(same_key(c->wins[w].signer, signer) && c->wins[w].cert == cert &&
         delta_fits(l, c->crls[c->wins[w].i].crl));
   }
-  revoke(c, g, &look.entry, 1, alone, l, NULL, floor);
+  revoke(c, g, i, depth, &look.entry, 1, alone, l, NULL, floor);
 }
 
 /* A delta in force read on its own. RFC 5280 6.3.3 looks for the certificate
@@ -1685,8 +1809,8 @@ static void consider_delta(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
   if (!signer_stands(c, pool_at, depth, i, cert, g, &floor)) {
     return;
   }
-  used(c, l, signer, depth);
-  revoke(c, g, &look.entry, 0, 1, l, NULL, floor);
+  used(c, i, l, signer, depth);
+  revoke(c, g, i, depth, &look.entry, 0, 1, l, NULL, floor);
 }
 
 static void points_free(Ctx * c, Point * points, size_t n) {
@@ -1766,7 +1890,7 @@ static GCERT_Result points_of(Ctx * c, const GCERT_X509 * cert, Gather * g, Poin
  * and those no certificate now valid signed, latest first, until one revokes:
  * what an older one adds is only another date. */
 static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
-    GCERT_Revocation * out, GCERT_RevUnread * left) {
+    GCERT_Revocation * out, GCERT_RevUnread * left, int * doubted) {
   Gather g;
   Point * points = NULL;
   size_t npoints = 0;
@@ -1831,6 +1955,7 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
   }
   points_free(c, points, npoints);
   *left = g.unread;
+  *doubted = g.doubted;
   /* An error ends the check, but never hides a revocation already found:
    * the result says revoked and the error is returned beside it. */
   if (c->error != GCERT_OK && !g.revoked) {
@@ -1907,6 +2032,7 @@ GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * is
   GCERT_CrlOptions none;
   GCERT_RevUnread left;
   GCERT_Result r;
+  int doubted = 0;
   size_t i;
 
   if (out == NULL) {
@@ -1937,6 +2063,8 @@ GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * is
   c.opt = opt;
   c.now = now;
   c.hook = hook;
+  c.vouch = hook != NULL && hook->vouch != NULL && *hook->vouch < opt->pool_count ? *hook->vouch
+                                                                                  : opt->pool_count;
   c.error = GCERT_OK;
   gcert_revocation_policy_resolve(opt->policy, &c.p);
   gcert_limits_default(&c.lim);
@@ -1973,9 +2101,11 @@ GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * is
     }
   }
   if (r == GCERT_OK) {
-    r = run(&c, cert, issuer, 0, out, hook != NULL && hook->unread != NULL ? hook->unread : &left);
+    r = run(&c, cert, issuer, 0, out, hook != NULL && hook->unread != NULL ? hook->unread : &left,
+        &doubted);
   }
   ctx_free(&c, c.wins);
+  ctx_free(&c, c.clear);
   ctx_free(&c, c.pool);
   ctx_free(&c, c.places);
   ctx_free(&c, c.rows);

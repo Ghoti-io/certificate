@@ -67,8 +67,9 @@ typedef struct GCERT_RevHook {
    * decided for the certificate it was read about; or a stale one that
    * revoked it for a permanent reason, its signer still in force.
    * @p unasked is NULL, or its signer when the check did not ask for that one's
-   * own status, as it does not for a list about a CRL issuer. NULL: not told. */
-  void (*crl_used)(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unasked);
+   * own status, as it does not for a list about a CRL issuer. @p vouched is 0
+   * for a signer that may only revoke. NULL: not told. */
+  void (*crl_used)(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unasked, int vouched);
   /* Is newer evidence known than @p crl or @p ocsp (the other is NULL), which
    * the check is not handed? Then it still revokes, and says good of nothing.
    * NULL: never. */
@@ -82,6 +83,11 @@ typedef struct GCERT_RevHook {
    * around each call to tell a refusal from a signature that does not verify.
    * NULL: none ever is. */
   const uint32_t * refused;
+  /* How many of GCERT_CrlOptions::pool may vouch for the certificate asked
+   * about: sign a list that calls it, or a CRL issuer relied on for it, good, or
+   * be a step of such a signer's path. The first so many; a signer that needs
+   * any of the rest may only revoke. NULL: all of them. */
+  const size_t * vouch;
   /* Nonzero: evidence past its freshness is not read, only reported in
    * @p unread, so that a caller can read everything in force first. */
   int defer_stale;

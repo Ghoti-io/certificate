@@ -4922,7 +4922,8 @@ TEST(RevPath, AListLoadedAfterItsSignerEndedRemovesNoRevocation) {
 }
 
 /* A CRL signer with cRLSign that says it is no CA, on the path: only the leaf can
- * be one, and it signs the list that ca's distribution point sends to it. */
+ * be one, and it signs the list that ca's distribution point sends to it. ca issued
+ * it, so that list may revoke ca and does not call it good. */
 TEST(RevPath, ALeafWithCrlSignSignsTheListOfAnotherCertificate) {
   World w;
   crlb::Dp dp;
@@ -4949,8 +4950,7 @@ TEST(RevPath, ALeafWithCrlSignSignsTheListOfAnotherCertificate) {
       const bool may = (usage & crlb::kKuCrlSign) != 0;
       r.go();
       EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
-      EXPECT_EQ(r.at(1).status, !may ? GCERT_OUTCOME_UNCHECKED
-                                     : revokes ? GCERT_OUTCOME_REVOKED : GCERT_OUTCOME_GOOD);
+      EXPECT_EQ(r.at(1).status, may && revokes ? GCERT_OUTCOME_REVOKED : GCERT_OUTCOME_UNCHECKED);
     }
   }
 }
@@ -5257,6 +5257,604 @@ TEST(RevPath, AListOfThePathsOwnAboutACrlIssuerTakesTheOlderOnesPlace) {
   EXPECT_EQ(r.entries(), 3u);
   EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
   EXPECT_EQ(r.entries(), 2u) << "the leaf's list, and the root's later one";
+}
+
+/* --- Who may vouch ----------------------------------------------------------
+ *
+ * What says that a certificate of the path is good is signed by the anchor, by
+ * a certificate nearer the anchor, or by one of the caller's with a path through
+ * those. Any other list only revokes. */
+
+namespace {
+
+/* @p cn's list for one distribution point, which it speaks for alone. */
+Bytes point_list(const std::string & cn, const pki::Key & key, const std::string & uri,
+    std::vector<crlb::Entry> entries = {}) {
+  crlb::Crl c = list_of(cn, key);
+  crlb::Idp idp;
+  idp.name = crlb::full({pki::gn_uri(uri)});
+  c.extensions = {crlb::idp_ext(idp)};
+  c.entries = std::move(entries);
+  return crlb::build(c);
+}
+
+/* A cRLDistributionPoints whose point names the CRL issuer "ica". */
+Bytes at_ica() {
+  crlb::Dp dp;
+  dp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+  dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("ica"))});
+  return crlb::cdp_extension({dp});
+}
+
+Bytes good_answer(const std::string & issuer_cn, const pki::Key & key, const Bytes & issuer,
+    const Bytes & cert) {
+  ocspb::Response r;
+  GCERT_X509 i = x509(issuer);
+  EXPECT_EQ(Bytes(i.subject, i.subject + i.subject_len), pki::name(issuer_cn));
+  r.responder_id = ocspb::by_subject(i);
+  r.signer = key;
+  r.singles.push_back(ocspb::single_for(i, x509(cert)));
+  return ocspb::build(r);
+}
+
+void give(PathRun & r, const Bytes & crl, bool fetched) {
+  if (!fetched) {
+    r.load_crl(crl);
+    return;
+  }
+  for (size_t at = 0; at + 1 < r.path.size(); at++) {
+    r.fetched.push_back(fetched_crl(at, crl));
+  }
+}
+
+}  // namespace
+
+/* A revoked CA certifies the public key of the CA above it, under its name, so
+ * that a path of the CRL issuer that revokes it can be drawn through it. The list
+ * revokes it all the same; and the application's having such a certificate leaves
+ * a good CA good. */
+TEST(RevPath, ACaCannotPutItselfOnThePathOfTheListThatRevokesIt) {
+  const pki::Key kPol = pki::key(0x61);
+  const pki::Key kT = pki::key(0x62);
+  const pki::Key kInter = pki::key(0x63);
+  const Bytes root = World().root;
+  const Bytes pol = pki::raw_cert(pki::name("pol"), pki::name("root"), kPol, kRootKey, {pki::ca_extension()}, 2);
+  const Bytes t = pki::raw_cert(pki::name("pol"), pki::name("pol"), kT, kPol,
+      {crlb::ku_extension(crlb::kKuCrlSign), cdp({"http://pol.example/t.crl"})}, 3);
+  const Bytes inter = pki::raw_cert(pki::name("inter"), pki::name("pol"), kInter, kPol, {pki::ca_extension()}, 4);
+  const Bytes back = pki::raw_cert(pki::name("pol"), pki::name("inter"), kPol, kInter, {pki::ca_extension()}, 5);
+  const Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("inter"), kLeafKey, kInter, {}, 6);
+  for (int which = 0; which < 96; which++) {
+    const bool hard = (which & 1) != 0;
+    const bool fetched = (which & 2) != 0;
+    const bool older_good = (which & 4) != 0;
+    const bool stapled = (which & 8) != 0;
+    const bool loop = (which & 16) != 0;        /* on the path; otherwise in the pool */
+    const int says = which / 32;                /* nothing: no list; good; revoked */
+    SCOPED_TRACE(::testing::Message() << (hard ? "hard" : "soft") << (fetched ? " fetched" : " stored")
+                                      << (older_good ? stapled ? " staple" : " answer" : "")
+                                      << (loop ? " loop" : " pool") << " says " << says);
+    for (bool first : {false, true}) {
+      PathRun r;
+      r.policy.soft_fail = hard ? 0 : 1;
+      r.path = loop ? std::vector<Bytes>{leaf, inter, back, inter, pol, root}
+                    : std::vector<Bytes>{leaf, inter, pol, root};
+      r.pool = {t};
+      if (!loop) {
+        r.pool.insert(first ? r.pool.begin() : r.pool.end(), back);
+      } else if (first) {
+        r.pool.push_back(pol);
+      }
+      r.load_crl(root_list());
+      r.load_crl(crlb::build(list_of("inter", kInter)));
+      r.load_crl(point_list("pol", kPol, "http://pol.example/t.crl"));
+      if (older_good) {
+        const Bytes good = good_answer("pol", kPol, pol, inter);
+        for (size_t at = 0; at < r.path.size(); at++) {
+          if (stapled && r.path[at] == inter) {
+            r.staples.push_back(staple(at, good));
+          }
+        }
+        if (!stapled) {
+          r.load_ocsp(good);
+        }
+      }
+      if (says != 0) {
+        crlb::Crl list = list_of("pol", kT);
+        if (says == 2) {
+          list.entries = {crlb::entry(4, 1)};
+        }
+        give(r, crlb::build(list), fetched);
+      }
+      const GCERT_PathVerdict want = says == 2 ? GCERT_PATH_REVOKED
+                                     : says == 1 || older_good ? GCERT_PATH_CHECKED
+                                     : hard ? GCERT_PATH_UNCHECKED_HARD : GCERT_PATH_UNCHECKED_SOFT;
+      EXPECT_EQ(r.go().verdict, want);
+      r.fetched.clear();
+      EXPECT_EQ(r.go().verdict, want) << "again, from the store";
+    }
+  }
+}
+
+/* gcert_crl_check on its own: the caller answers for the pool, whatever places its
+ * certificates have on any path. Only a path through the certificate asked about,
+ * or through another with its key, does not vouch, and it hides no other. */
+TEST(RevPath, AListsSignerIsNotVouchedForThroughTheKeyOfTheCertificate) {
+  const pki::Key kPol = pki::key(0x61);
+  const pki::Key kT = pki::key(0x62);
+  const pki::Key kInter = pki::key(0x63);
+  auto ca = [](const std::string & cn, const std::string & by, const pki::Key & key, const pki::Key & signer,
+                unsigned serial) {
+    return pki::raw_cert(pki::name(cn), pki::name(by), key, signer, {pki::ca_extension()}, serial);
+  };
+  const Bytes root = World().root;
+  const Bytes pol = ca("pol", "root", kPol, kRootKey, 2);
+  const Bytes t = pki::raw_cert(pki::name("pol"), pki::name("pol"), kT, kPol,
+      {crlb::ku_extension(crlb::kKuCrlSign), cdp({"http://pol.example/t.crl"})}, 3);
+  const Bytes inter = ca("inter", "pol", kInter, kPol, 4);
+  const Bytes twin = ca("inter", "root", kInter, kRootKey, 7);     /* its key, by the anchor */
+  const Bytes back = ca("pol", "inter", kPol, kInter, 5);
+  struct {
+    std::vector<Bytes> pool;
+    bool good;       /* by a list that does not name it */
+    bool revoked;    /* by one that does */
+  } const rows[] = {
+    {{t, pol}, true, true},
+    {{t, inter, back, pol}, true, true},
+    {{back, pol, t, inter}, true, true},
+    {{back, twin, t, pol}, true, true},
+    {{t, back, twin}, false, true},
+    {{t}, false, false},
+  };
+  const GCERT_X509 cert = x509(inter);
+  const GCERT_X509 issuer = x509(pol);
+  for (size_t n = 0; n < sizeof rows / sizeof rows[0]; n++) {
+    for (bool revoked : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "row " << n << (revoked ? " revoked" : ""));
+      crlb::Crl list = list_of("pol", kT);
+      if (revoked) {
+        list.entries = {crlb::entry(4, 1)};
+      }
+      const Bytes der[2] = {crlb::build(list), point_list("pol", kPol, "http://pol.example/t.crl")};
+      GCERT_Crl parsed[2];
+      GCERT_CrlCandidate given[2];
+      for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(gcert_crl_parse(der[i].data(), der[i].size(), nullptr, &parsed[i]), GCERT_OK);
+        given[i] = {&parsed[i], nullptr};
+      }
+      std::vector<const void *> ders;
+      std::vector<size_t> lens;
+      for (const Bytes & c : rows[n].pool) {
+        ders.push_back(c.data());
+        lens.push_back(c.size());
+      }
+      GCERT_CrlOptions opt;
+      std::memset(&opt, 0, sizeof opt);
+      opt.anchor = root.data();
+      opt.anchor_len = root.size();
+      opt.pool = ders.data();
+      opt.pool_lens = lens.data();
+      opt.pool_count = ders.size();
+      GCERT_Revocation r;
+      ASSERT_EQ(gcert_crl_check(&cert, &issuer, given, 2, &opt, kNow, &r), GCERT_OK);
+      EXPECT_EQ(r.status == GCERT_REVOCATION_GOOD, !revoked && rows[n].good) << r.status;
+      EXPECT_EQ(r.status == GCERT_REVOCATION_REVOKED, revoked && rows[n].revoked) << r.status;
+    }
+  }
+}
+
+/* A revoked CA whose point names a CRL issuer certifies a key under that name,
+ * which signs a list without it. That list says nothing of the CA. */
+TEST(RevPath, ACaIsNotGoodByTheListOfACrlIssuerItCertified) {
+  World w;
+  const pki::Key kCrls = pki::key(0x61);
+  const Bytes inter = pki::raw_cert(pki::name("ca"), pki::name("root"), kCaKey, kRootKey,
+      {pki::ca_extension(), at_ica()}, 2);
+  const Bytes crls = pki::raw_cert(pki::name("ica"), pki::name("ca"), kCrls, kCaKey, {pki::ca_extension()}, 8);
+  const Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("ica"), kLeafKey, kCrls, {at_ica()}, 5);
+  for (int which = 0; which < 24; which++) {
+    const bool hard = (which & 1) != 0;
+    const bool fetched = (which & 2) != 0;
+    const bool rogue = (which & 4) != 0;
+    const int genuine = which / 8;              /* no list; its signer unknown; a candidate */
+    SCOPED_TRACE(::testing::Message() << (hard ? "hard" : "soft") << (fetched ? " fetched" : " stored")
+                                      << (rogue ? " rogue" : "") << " genuine " << genuine);
+    PathRun r;
+    r.policy.soft_fail = hard ? 0 : 1;
+    r.path = {leaf, crls, inter, w.root};
+    r.load_crl(root_list());
+    IndirectList l;
+    l.from = kNow - 3600;
+    l.to = kNow + kDay;
+    if (genuine != 0) {
+      l.of = "root";
+      l.entries = {crlb::entry(2, 1)};
+      give(r, l.der(), fetched);
+      l.entries.clear();
+      if (genuine == 2) {
+        r.pool = {w.ica};
+      }
+    }
+    if (rogue) {
+      l.signer = kCrls;
+      l.number = 99;
+      give(r, l.der(), fetched);
+      give(r, crlb::build(list_of("ca", kCaKey)), fetched);
+    }
+    /* The root's own list is of the wrong issuer for inter, whose point says ica's. */
+    const GCERT_PathVerdict want = genuine == 2 ? GCERT_PATH_REVOKED
+                                   : hard ? GCERT_PATH_UNCHECKED_HARD : GCERT_PATH_UNCHECKED_SOFT;
+    EXPECT_EQ(r.go().verdict, want);
+    EXPECT_NE(r.at(2).status, GCERT_OUTCOME_GOOD);
+    if (rogue) {
+      EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+      EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
+    }
+    r.fetched.clear();
+    EXPECT_EQ(r.go().verdict, want) << "again, from the store";
+  }
+}
+
+/* Nor does its word that the CRL issuer that revokes it is itself revoked take
+ * the revocation away. Of a good CA it takes away the good. */
+TEST(RevPath, ACaCannotRevokeTheCrlIssuerThatRevokesIt) {
+  World w;
+  const pki::Key kRogue = pki::key(0x61);
+  const Bytes inter = pki::raw_cert(pki::name("ca"), pki::name("root"), kCaKey, kRootKey,
+      {pki::ca_extension(), at_ica()}, 2);
+  const Bytes rogue = pki::raw_cert(pki::name("root"), pki::name("ca"), kRogue, kCaKey, {pki::ca_extension()}, 8);
+  const Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("root"), kLeafKey, kRogue, {}, 5);
+  for (int which = 0; which < 32; which++) {
+    const bool hard = (which & 1) != 0;
+    const bool fetched = (which & 2) != 0;
+    const bool revoked = (which & 4) != 0;
+    const bool older_good = (which & 8) != 0;
+    const bool lies = (which & 16) != 0;
+    SCOPED_TRACE(::testing::Message() << (hard ? "hard" : "soft") << (fetched ? " fetched" : " stored")
+                                      << (revoked ? " revoked" : " good") << (older_good ? " answer" : "")
+                                      << (lies ? " lies" : ""));
+    PathRun r;
+    r.policy.soft_fail = hard ? 0 : 1;
+    r.path = {leaf, rogue, inter, w.root};
+    r.pool = {w.ica};
+    r.load_crl(root_list());
+    r.load_crl(crlb::build(list_of("ca", kCaKey)));
+    IndirectList l;
+    l.from = kNow - 3600;
+    l.to = kNow + kDay;
+    l.of = "root";
+    if (revoked) {
+      l.entries = {crlb::entry(2, 1)};
+    }
+    r.load_crl(l.der());
+    if (older_good) {
+      r.load_ocsp(good_answer("root", kRootKey, w.root, inter));
+    }
+    crlb::Crl of_rogue = list_of("root", kRogue);
+    if (lies) {
+      of_rogue.entries = {crlb::entry(3, 1)};   /* ica's */
+    }
+    give(r, crlb::build(of_rogue), fetched);
+    const GCERT_PathVerdict want = revoked ? GCERT_PATH_REVOKED
+                                   : older_good || !lies ? GCERT_PATH_CHECKED
+                                   : hard ? GCERT_PATH_UNCHECKED_HARD : GCERT_PATH_UNCHECKED_SOFT;
+    /* What is fetched adds to what the store says, and is in it the next time. */
+    EXPECT_EQ(r.go().verdict, fetched && !revoked ? GCERT_PATH_CHECKED : want);
+    r.fetched.clear();
+    EXPECT_EQ(r.go().verdict, want) << "again, from the store";
+  }
+}
+
+/* Nor does a CA speak for the CRL issuer that speaks for it, one level down: a good
+ * answer would go round in a circle. */
+TEST(RevPath, ACaDoesNotVouchForTheCrlIssuerThatVouchesForIt) {
+  const pki::Key kX = pki::key(0x61);
+  const Bytes x = pki::raw_cert(pki::name("x"), pki::name("root"), kX, kRootKey, {pki::ca_extension(), at_ica()}, 2);
+  for (bool by_x : {true, false}) {              /* who says how the CRL issuer stands: x, or the root */
+    SCOPED_TRACE(by_x ? "x" : "root");
+    crlb::Dp dp;
+    dp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+    dp.crl_issuer = crlb::names({pki::gn_dir(pki::name(by_x ? "x" : "root"))});
+    PathRun r;
+    r.path = {pki::raw_cert(pki::name("leaf"), pki::name("x"), kLeafKey, kX, {}, 5), x, World().root};
+    r.pool = {pki::raw_cert(pki::name("ica"), pki::name("root"), kIcaKey, kRootKey,
+        {crlb::ku_extension(crlb::kKuCrlSign), crlb::cdp_extension({dp})}, 3)};
+    r.load_crl(crlb::build(list_of("x", kX)));
+    IndirectList l;
+    l.from = kNow - 3600;
+    l.to = kNow + kDay;
+    r.load_crl(l.der());
+    l.name = by_x ? "x" : "root";
+    l.signer = by_x ? kX : kRootKey;
+    r.fetched = {fetched_crl(1, l.der())};   /* read for every certificate of the path */
+    EXPECT_EQ(r.go().verdict, by_x ? GCERT_PATH_UNCHECKED_HARD : GCERT_PATH_CHECKED);
+    EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+    EXPECT_EQ(r.at(1).status, by_x ? GCERT_OUTCOME_UNCHECKED : GCERT_OUTCOME_GOOD);
+  }
+}
+
+/* A CRL issuer that the application has, with no path but one through the CA that
+ * its list is about: the list revokes that CA, and does not call it good. */
+TEST(RevPath, ACrlIssuerBelowACaMayRevokeIt) {
+  const pki::Key kX = pki::key(0x61);
+  const pki::Key kY = pki::key(0x62);
+  for (bool revokes : {false, true}) {
+    PathRun r;
+    r.path = {pki::raw_cert(pki::name("leaf"), pki::name("y"), kLeafKey, kY, {}, 5),
+        pki::raw_cert(pki::name("y"), pki::name("x"), kY, kX, {pki::ca_extension()}, 4),
+        pki::raw_cert(pki::name("x"), pki::name("root"), kX, kRootKey, {pki::ca_extension(), at_ica()}, 2),
+        World().root};
+    r.pool = {pki::raw_cert(pki::name("ica"), pki::name("y"), kIcaKey, kY, {crlb::ku_extension(crlb::kKuCrlSign)}, 3)};
+    r.load_crl(crlb::build(list_of("x", kX)));
+    r.load_crl(crlb::build(list_of("y", kY)));
+    IndirectList l;
+    l.from = kNow - 3600;
+    l.to = kNow + kDay;
+    l.of = "root";
+    if (revokes) {
+      l.entries = {crlb::entry(2, 1)};
+    }
+    r.load_crl(l.der());
+    EXPECT_EQ(r.go().verdict, revokes ? GCERT_PATH_REVOKED : GCERT_PATH_UNCHECKED_HARD);
+    EXPECT_EQ(r.at(2).status, revokes ? GCERT_OUTCOME_REVOKED : GCERT_OUTCOME_UNCHECKED);
+  }
+}
+
+/* A list that may only revoke takes the place of no other, in the check or in the
+ * store: a later one that only holds the CA leaves the older one's revocation. */
+TEST(RevPath, AListThatOnlyRevokesTakesNoPlace) {
+  PathRun r;
+  r.path = {pki::raw_cert(pki::name("ica"), pki::name("ca"), kIcaKey, kCaKey,
+                {pki::not_ca_extension(), crlb::ku_extension(crlb::kKuCrlSign)}, 5),
+      pki::raw_cert(pki::name("ca"), pki::name("root"), kCaKey, kRootKey, {pki::ca_extension(), at_ica()}, 2),
+      World().root};
+  r.load_crl(crlb::build(list_of("ca", kCaKey)));
+  IndirectList l;
+  l.of = "root";
+  l.to = kNow + kDay;
+  l.from = kNow - 7200;
+  l.number = 1;
+  l.entries = {crlb::entry(2, 1)};
+  r.load_crl(l.der());
+  l.from = kNow - 3600;
+  l.number = 2;
+  l.entries = {crlb::entry(2, 6)};
+  r.load_crl(l.der());
+  for (int again = 0; again < 2; again++) {
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+    EXPECT_EQ(r.at(1).reason_code, 1);
+    EXPECT_EQ(r.entries(), 3u);
+  }
+}
+
+/* Every short path on which one CA is revoked, and every certificate that its
+ * holder could put at or below it: any name of the path or the CRL issuer's, with
+ * a key of its own or the public key of a certificate that has that name. Where
+ * the revocation is to be found, the path is revoked, whatever the holder's lists
+ * say and with an older good answer in hand; and where it is not, those lists do
+ * not make the path good. */
+TEST(RevPath, NothingARevokedCaCanIssueHidesItsRevocationOrMakesItGood) {
+  const pki::Key kFresh = pki::key(0x71);
+  const pki::Key kMiddle = pki::key(0x72);
+  const pki::Key kEnd = pki::key(0x73);
+  const Bytes root = World().root;
+  enum By { kIssuer, kOtherKey, kOtherKeyAbove, kIndirect, kBys };
+  struct Ca {
+    std::string cn;
+    pki::Key key;
+    Bytes der;
+  };
+  size_t paths = 0;
+  size_t controls = 0;
+  size_t checked = 0;
+  for (size_t length = 1; length <= 3; length++) {
+    for (size_t bad = length == 3 ? 2 : 1; bad <= (length == 3 ? 2 : length); bad++) {
+      for (int by = 0; by < kBys; by++) {
+        if (by == kOtherKeyAbove && bad < 2) {
+          continue;                             /* nothing is above the root */
+        }
+        /* cas[0] is the root, and cas[bad] the revoked one, with serial 40 + bad. */
+        std::vector<Ca> cas{{"root", kRootKey, root}};
+        for (size_t j = 1; j <= length; j++) {
+          Ca c;
+          c.cn = "ca" + std::to_string(j);
+          c.key = pki::key(static_cast<unsigned char>(0x50 + j));
+          std::vector<Bytes> ext{pki::ca_extension()};
+          if (j == bad && by == kIndirect) {
+            ext.push_back(at_ica());
+          }
+          c.der = pki::raw_cert(pki::name(c.cn), pki::name(cas[j - 1].cn), c.key, cas[j - 1].key, ext,
+              static_cast<unsigned>(40 + j));
+          cas.push_back(c);
+        }
+        const Ca & x = cas[bad];
+        const Ca & up = cas[bad - 1];
+        /* Who signs the list that revokes it. */
+        std::vector<Bytes> pool;
+        std::vector<Bytes> standing;            /* how that one stands, and what else is good */
+        Bytes revoking;
+        Bytes clean;                            /* the same, naming nothing */
+        const std::vector<Bytes> signer_ext{crlb::ku_extension(crlb::kKuCrlSign), cdp({"http://signer.example/crl"})};
+        std::string signer_issuer;
+        if (by == kIndirect) {
+          pool = {pki::raw_cert(pki::name("ica"), pki::name("root"), kIcaKey, kRootKey, signer_ext, 60)};
+          signer_issuer = "root";
+          standing.push_back(point_list("root", kRootKey, "http://signer.example/crl"));
+          IndirectList l;
+          l.from = kNow - 3600;
+          l.to = kNow + kDay;
+          l.of = up.cn;
+          l.entries = {crlb::entry(40 + bad, 1)};
+          revoking = l.der();
+          l.entries.clear();
+          clean = l.der();
+        } else {
+          crlb::Crl l = list_of(up.cn, by == kIssuer ? up.key : kIcaKey);
+          l.entries = {crlb::entry(40 + bad, 1)};
+          revoking = crlb::build(l);
+          l.entries.clear();
+          clean = crlb::build(l);
+          if (by != kIssuer) {
+            const Ca & over = by == kOtherKey ? up : cas[bad - 2];
+            pool = {pki::raw_cert(pki::name(up.cn), pki::name(over.cn), kIcaKey, over.key, signer_ext, 60)};
+            signer_issuer = over.cn;
+            standing.push_back(point_list(over.cn, over.key, "http://signer.example/crl"));
+          }
+        }
+        for (size_t j = 1; j <= length; j++) {
+          if (j != bad) {                       /* each of the others, by a list that says nothing of x */
+            crlb::Crl l = list_of(cas[j - 1].cn, cas[j - 1].key);
+            standing.push_back(crlb::build(l));
+          }
+        }
+        if (length > bad || by == kIssuer) {
+          standing.push_back(crlb::build(list_of(cas[length].cn, cas[length].key)));
+        }
+        const Bytes good = good_answer(up.cn, up.key, up.der, x.der);
+
+        /* The paths: the one x's own chain has, then each with the holder's certificate in it. */
+        std::vector<std::vector<Bytes>> all;    /* leaf first */
+        std::vector<std::vector<Bytes>> theirs; /* the lists that go with it */
+        std::vector<Bytes> above;
+        for (size_t j = bad; j > 0; j--) {
+          above.push_back(cas[j].der);
+        }
+        above.push_back(root);
+        auto lists_by = [&](const std::string & cn, const pki::Key & key) {
+          /* Two that list nothing, one of them indirect, and two that revoke the CRL issuer. */
+          std::vector<Bytes> out{crlb::build(list_of(cn, key))};
+          crlb::Crl against = list_of(cn, key);
+          against.entries = {crlb::entry(60, 1)};
+          against.this_update = kNow - 60;
+          IndirectList l;
+          l.from = kNow - 60;
+          l.to = kNow + kDay;
+          l.name = cn;
+          l.signer = key;
+          l.number = 99;
+          out.push_back(l.der());
+          l.number = 100;
+          l.of = signer_issuer.empty() ? "root" : signer_issuer;
+          l.entries = {crlb::entry(60, 1)};
+          out.push_back(crlb::build(against));
+          out.push_back(l.der());
+          return out;
+        };
+        std::vector<std::string> names{"ica", "leaf"};
+        for (const Ca & c : cas) {
+          names.push_back(c.cn);
+        }
+        for (const std::string & cn : names) {
+          for (int gap = 0; gap < (length == 1 ? 2 : 1); gap++) {   /* issued by x, or by one that x issued */
+            const Bytes middle = pki::raw_cert(pki::name("middle"), pki::name(x.cn), kMiddle, x.key,
+                {pki::ca_extension()}, 70);
+            const std::string by_cn = gap ? "middle" : x.cn;
+            const pki::Key by_key = gap ? kMiddle : x.key;
+            std::vector<Bytes> base = above;
+            if (gap) {
+              base.insert(base.begin(), middle);
+            }
+            std::vector<Bytes> more = lists_by(x.cn, x.key);
+            for (const Bytes & l : lists_by("middle", kMiddle)) {
+              more.push_back(l);
+            }
+            /* A key of its own: it issues the leaf, or a CA that does. */
+            for (bool indirect_point : {false, true}) {
+              std::vector<Bytes> ext{pki::ca_extension()};
+              if (indirect_point) {
+                ext.push_back(at_ica());
+              }
+              const Bytes rogue = pki::raw_cert(pki::name(cn), pki::name(by_cn), kFresh, by_key, ext, 71);
+              std::vector<Bytes> own = more;
+              for (const Bytes & l : lists_by(cn, kFresh)) {
+                own.push_back(l);
+              }
+              std::vector<Bytes> p = base;
+              p.insert(p.begin(), rogue);
+              std::vector<Bytes> q = p;
+              p.insert(p.begin(), pki::raw_cert(pki::name("leaf"), pki::name(cn), kLeafKey, kFresh, {}, 72));
+              all.push_back(p);
+              theirs.push_back(own);
+              q.insert(q.begin(), pki::raw_cert(pki::name("end"), pki::name(cn), kEnd, kFresh, {pki::ca_extension()}, 73));
+              q.insert(q.begin(), pki::raw_cert(pki::name("leaf"), pki::name("end"), kLeafKey, kEnd, {}, 74));
+              for (const Bytes & l : lists_by("end", kEnd)) {
+                own.push_back(l);
+              }
+              all.push_back(q);
+              theirs.push_back(own);
+            }
+            /* The public key of the CA that has the name, which then leads down to
+             * x's chain again, as it was issued. */
+            for (size_t j = 0; j <= length; j++) {
+              if (cas[j].cn != cn) {
+                continue;
+              }
+              std::vector<Bytes> p = base;
+              p.insert(p.begin(), pki::raw_cert(pki::name(cn), pki::name(by_cn), cas[j].key, by_key,
+                  {pki::ca_extension()}, 75));
+              for (size_t d = j + 1; d <= length; d++) {
+                p.insert(p.begin(), cas[d].der);
+              }
+              p.insert(p.begin(), pki::raw_cert(pki::name("leaf"), pki::name(cas[length].cn), kLeafKey,
+                  cas[length].key, {}, 76));
+              if (p.size() <= GCERT_X509_CHAIN_MAX + 2) {
+                all.push_back(p);
+                theirs.push_back(more);
+              }
+            }
+          }
+        }
+        for (size_t n = 0; n < all.size(); n++) {
+          for (int how = 0; how < (length == 3 ? 2 : 5); how++) {
+            const bool control = how == 4;      /* it does not name x, and the holder's list nothing */
+            const bool known = how < 2;         /* the list that revokes x is in the store */
+            const bool fetched = (how & 1) != 0;
+            const bool answered = known && fetched;
+            PathRun r;
+            r.path = all[n];
+            r.pool = pool;
+            r.policy.soft_fail = known ? 1 : 0;
+            for (const Bytes & l : standing) {
+              r.load_crl(l);
+            }
+            if (known || control) {
+              r.load_crl(known ? revoking : clean);
+            }
+            if (answered) {
+              r.load_ocsp(good);
+            }
+            r.max_checks = 1000;
+            for (size_t m = 0; m < theirs[n].size(); m++) {
+              const Bytes & l = theirs[n][m];
+              if (control && m % 4 >= 2) {
+                continue;
+              }
+              if (fetched) {
+                r.fetched.push_back(fetched_crl(0, l));
+              } else {
+                EXPECT_EQ(gcert_revstore_add_crl(r.s(), l.data(), l.size(), GCERT_STORE_FETCHED, kNow, nullptr),
+                    GCERT_OK);
+              }
+            }
+            const GCERT_PathVerdict got = r.go().verdict;
+            if (control) {
+              controls++;
+              checked += got == GCERT_PATH_CHECKED;
+              continue;
+            }
+            paths++;
+            if (known ? got != GCERT_PATH_REVOKED : got == GCERT_PATH_CHECKED) {
+              ADD_FAILURE() << "verdict " << got << ": " << length << " CAs, revoked " << bad << ", by " << by
+                            << ", path " << n << " of " << all.size() << ", how " << how;
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_EQ(paths, 1300u);
+  EXPECT_EQ(controls, 269u);
+  EXPECT_GT(checked, controls / 2) << "without the revocation most of them are good";
 }
 
 /* --- The key of an expired signer ------------------------------------------ */

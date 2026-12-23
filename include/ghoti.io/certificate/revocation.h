@@ -306,7 +306,7 @@ typedef struct GCERT_CrlOptions {
   const GCERT_Allocator * alloc;          ///< NULL for ::gcert_allocator_default; the path builds and name expansions allocate.
   const unsigned char * anchor;           ///< The DER of the target path's trust anchor: a CRL issuer other than the certificate's issuer must have a path to this anchor (RFC 5280 6.3.3 (f)). NULL for none.
   size_t anchor_len;                      ///< Length of @p anchor.
-  const void * const * pool;              ///< Certificates (DER) a CRL issuer and its path may be found among, the target path's own included; NULL only when @p pool_count is 0.
+  const void * const * pool;              ///< Certificates (DER) a CRL issuer and its path may be found among, the target path's own included; the caller answers for them (step 4 of ::gcert_crl_check); NULL only when @p pool_count is 0.
   const size_t * pool_lens;               ///< Length of each.
   size_t pool_count;                      ///< How many; above ::GCERT_Limits::max_chain_pool is ::GCERT_ERR_LIMIT.
 } GCERT_CrlOptions;
@@ -405,12 +405,22 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    path build that passes GCERT_Limits::max_chain_attempts is that pool
  *    certificate refused, as ::gcert_chain_build refuses an issuer, and the
  *    check goes on. When none is found: the failure of @p issuer when it
- *    was a candidate, and ::GCERT_REVOCATION_SIGNER otherwise. @p cert
- *    itself never signs a list about itself reached through a point without
- *    a cRLIssuer: there the list speaks for @p cert's issuer, and a key of
- *    that name certified as @p cert would vouch for its own status. Nor does a
- *    certificate whose path to the anchor goes through @p cert: @p cert's key
- *    can certify any name, its issuer's too. Through
+ *    was a candidate, and ::GCERT_REVOCATION_SIGNER otherwise.
+ *
+ *    **A key that @p cert certified does not vouch for @p cert**, whatever its
+ *    point names: @p cert's key can certify any name, its issuer's and its CRL
+ *    issuer's too. A path that goes through @p cert, or through another
+ *    certificate with its key, is no path for this, and another is looked for.
+ *    When there is none, the list still counts for what it revokes and for
+ *    nothing else: not that @p cert is good, and not that a CRL issuer of step 7
+ *    is revoked (that one then only revokes too). It displaces no other list.
+ *    ::gcert_revocation_check_path, which knows where @p cert stands on a path,
+ *    asks more (GCERT_RevocationCheck::path). Here every certificate of the pool
+ *    is the caller's word but for that key.
+ *
+ *    @p cert itself never signs a list about itself reached through a point
+ *    without a cRLIssuer: there the list speaks for @p cert's issuer, and a key
+ *    of that name certified as @p cert would vouch for its own status. Through
  *    a point that names a cRLIssuer, @p cert's issuer said where its status
  *    is kept, and @p cert may be that CRL issuer. But no list signed by
  *    @p cert's own key makes @p cert good, whichever certificate the key is
@@ -1107,6 +1117,14 @@ typedef struct GCERT_RevocationCheck {
    * with ::gcert_x509_parse so that GCERT_X509::der is set. Each certificate
    * is checked against the next as its issuer; the anchor is never checked.
    * 1 to ::GCERT_X509_CHAIN_MAX + 2 certificates.
+   *
+   * **Each is vouched for from above.** A CRL calls path[i] good only when its
+   * signer, and every step of that signer's path, is the anchor, a certificate
+   * after path[i], or one of @p pool, whatever name the signer has and whatever
+   * path[i]'s distribution point names; and so for a CRL about such a signer. A
+   * peer sends its own path, and whoever holds path[i]'s key could have made
+   * everything before it. A list whose signer has only another path revokes what
+   * it names, and says nothing else.
    */
   const GCERT_X509 * path;
   size_t path_len;
