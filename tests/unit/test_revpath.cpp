@@ -4649,6 +4649,105 @@ TEST(RevPath, ARenewedCrlIssuersCurrentListTakesTheOlderOnesPlace) {
   }
 }
 
+/* Two certificates with the CRL issuer's key, one of them revoked as
+ * superseded: the other is found, whichever comes first, in force or not. */
+TEST(RevPath, ARevokedCertificateOfACrlIssuerHidesNoOther) {
+  const Bytes revoked = ica_cert(kNow - 30 * kDay, kNow + 30 * kDay, "root", kRootKey, crlb::kKuCrlSign, 13);
+  const Bytes of_another_key = pki::raw_cert(pki::name("ica"), pki::name("root"), kStrangerKey, kRootKey,
+      {crlb::ku_extension(crlb::kKuCrlSign), cdp({"http://root.example/ica.crl"})}, 14);
+  for (int over = 0; over < 2; over++) {             /* the good one has expired */
+    const Bytes good = ica_cert(kNow - 30 * kDay, over ? kNow - kDay : kNow + 30 * kDay);
+    for (int order = 0; order < 2; order++) {
+      const std::vector<Bytes> pool = order ? std::vector<Bytes>{good, revoked} : std::vector<Bytes>{revoked, good};
+      for (int64_t to : {kNow - 2 * kDay, kNow + 4 * kDay}) {
+        for (uint64_t base : {0, 6}) {
+          SCOPED_TRACE(::testing::Message() << (over ? "expired" : "in force") << " order " << order
+              << (to > kNow ? " fresh" : " stale") << " base " << base);
+          IndirectList l;
+          l.to = to;
+          l.base = base;
+          l.entries = {crlb::entry(5, 1)};
+          PathRun r;
+          r.load_crl(root_list({crlb::entry(13, 4)}));
+          indirect_run(r, pool, {l.der()});
+          EXPECT_EQ(r.out->verdict, GCERT_PATH_REVOKED);
+          EXPECT_EQ(r.at(0).stale, over || to < kNow);
+          /* Whatever the budget, no word of it lets the leaf through. */
+          for (uint32_t n = 1; n < 12; n++) {
+            SCOPED_TRACE(n);
+            PathRun few;
+            few.load_crl(root_list({crlb::entry(13, 4)}));
+            few.max_checks = n;
+            indirect_run(few, pool, {l.der()});
+            EXPECT_TRUE(few.out->verdict == GCERT_PATH_REVOKED ||
+                few.out->verdict == GCERT_PATH_UNREAD_REVOCATION) << few.out->verdict;
+          }
+          /* The revoked one alone does not stand. */
+          PathRun alone;
+          alone.load_crl(root_list({crlb::entry(13, 4)}));
+          indirect_run(alone, {revoked, of_another_key}, {l.der()});
+          EXPECT_EQ(alone.at(0).status, GCERT_OUTCOME_UNCHECKED);
+          EXPECT_EQ(alone.at(0).reason, GCERT_REVOCATION_SIGNER);
+        }
+      }
+    }
+  }
+  /* Nor when the other's status is only not known: it is what to fetch. */
+  const pki::Key mid_key = pki::key(0x60);
+  const Bytes mid = pki::raw_cert(pki::name("mid"), pki::name("root"), mid_key, kRootKey, {pki::ca_extension()},
+      20);
+  const Bytes unknown = ica_cert(kNow - 30 * kDay, kNow + 30 * kDay, "mid", mid_key);
+  IndirectList l;
+  l.to = kNow + 4 * kDay;
+  l.entries = {crlb::entry(5, 1)};
+  for (int order = 0; order < 2; order++) {
+    SCOPED_TRACE(order);
+    PathRun r;
+    r.load_crl(root_list({crlb::entry(13, 4)}));
+    indirect_run(r, order ? std::vector<Bytes>{unknown, revoked, mid} : std::vector<Bytes>{revoked, unknown, mid},
+        {l.der()});
+    EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+    EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_SIGNER_UNCHECKED);
+    EXPECT_EQ(Bytes(r.at(0).responder, r.at(0).responder + r.at(0).responder_len), unknown);
+  }
+  /* The budget may end between the two. */
+  const Bytes good = ica_cert(kNow - 30 * kDay, kNow + 30 * kDay);
+  for (uint32_t n = 1; n < 12; n++) {
+    SCOPED_TRACE(n);
+    PathRun r;
+    r.load_crl(root_list());
+    r.max_checks = n;
+    indirect_run(r, {unknown, good, mid}, {l.der()});
+    EXPECT_TRUE(r.out->verdict == GCERT_PATH_REVOKED || r.out->verdict == GCERT_PATH_UNREAD_REVOCATION)
+        << r.out->verdict;
+  }
+}
+
+/* A list whose signer is revoked decides nothing, and takes the place of no
+ * other: what the same key said before, under a certificate that stands,
+ * counts. */
+TEST(RevPath, ARevokedCrlIssuersLaterListHidesNoRevocation) {
+  const Bytes revoked = ica_cert(kNow - 30 * kDay, kNow + 30 * kDay, "root", kRootKey, crlb::kKuCrlSign, 13);
+  const Bytes ended = ica_cert(kNow - 30 * kDay, kNow - kDay);
+  IndirectList older;
+  older.entries = {crlb::entry(5, 1)};
+  IndirectList later;
+  later.from = kNow - 3600;
+  later.to = kNow + kDay;
+  later.number = 8;
+  for (int order = 0; order < 2; order++) {
+    SCOPED_TRACE(order);
+    PathRun r;
+    r.load_crl(root_list({crlb::entry(13, 4)}));
+    indirect_run(r, order ? std::vector<Bytes>{ended, revoked} : std::vector<Bytes>{revoked, ended}, {older.der()});
+    ASSERT_EQ(r.out->verdict, GCERT_PATH_REVOKED);
+    r.fetched = {fetched_crl(0, later.der())};
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+    r.fetched.clear();
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+  }
+}
+
 /* --- Another CA's evidence -------------------------------------------------- */
 
 /* The store has room for one: what another CA under the root signs, a list

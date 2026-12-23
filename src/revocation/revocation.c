@@ -240,6 +240,7 @@ typedef struct Memo {
   int signer_self;
   int signer_late;
   int signer_outlived;              /* its path was valid at the list's thisUpdate, and is not now */
+  int signer_fell;                  /* its own status is not good, nor that of another with its key */
   int signer_passed;                /* see find_signer */
   int signer_refused;
   GCERT_RevocationReason signer_why;
@@ -1106,6 +1107,26 @@ static int displaced(Ctx * c, size_t i, const GCERT_X509 * x, const GCERT_X509 *
   return 0;
 }
 
+static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
+    GCERT_Revocation * out, GCERT_RevUnread * left);
+
+/* Step 7: the CRL issuer's own revocation, decided once per check and issuer
+ * its path ended at. */
+static const GCERT_Revocation * signer_status(Ctx * c, size_t k) {
+  PoolCert * pc = &c->pool[k];
+  const GCERT_X509 * issuer = pc->issuer;
+  if (pc->status_issuer != issuer) {
+    GCERT_Result r;
+    pc->status_issuer = issuer;
+    memset(&pc->unread, 0, sizeof pc->unread);
+    r = run(c, &pc->x, issuer, 1, &pc->status, &pc->unread);
+    if (r != GCERT_OK && c->error == GCERT_OK) {
+      c->error = r;
+    }
+  }
+  return &pc->status;
+}
+
 /* Step 4: who signed candidate @p i, a list about @p cert. *signer and
  * *pool_at (-1 for @p issuer) on GCERT_REVOCATION_NONE; otherwise why none
  * did, with Memo::signer_passed when a list verified by a key it might carry
@@ -1121,15 +1142,22 @@ static int displaced(Ctx * c, size_t i, const GCERT_X509 * x, const GCERT_X509 *
  * @p late: the list is read for a permanent revocation only. When no signer
  * has a path now, one that had a path at the list's thisUpdate is taken, with
  * Memo::signer_outlived: RFC 5280 6.3.3 (f) validates the path as of now, and
- * the revocation was final when it was signed. */
+ * the revocation was final when it was signed.
+ *
+ * Several pool certificates may have the key, and only some of them stand
+ * (step 7): the first that does is taken. When none does, it is the first
+ * found, or the first whose status is only not known, which a fetch can
+ * settle; signer_stands says why it fails. */
 static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * cert,
-    int self_ok, const GCERT_X509 * issuer, int late, Gather * g, const GCERT_X509 ** signer,
-    long * pool_at) {
+    int self_ok, const GCERT_X509 * issuer, int depth, int late, Gather * g,
+    const GCERT_X509 ** signer, long * pool_at) {
   const GCERT_Crl * l = c->crls[i].crl;
   Memo * m = &c->memo[i];
   GCERT_RevocationReason own = GCERT_REVOCATION_NONE;
   int passed = 0;
   int refusal = 0;
+  int outlived = 0;
+  int fell = 0;
   int then;
   size_t k;
 
@@ -1154,24 +1182,31 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
       own = GCERT_REVOCATION_BAD_SIGNATURE;
     }
   }
-  m->signer_outlived = 0;
-  for (then = 0; then <= late && *signer == NULL; then++) {
-    for (k = 0; *signer == NULL && c->error == GCERT_OK && k < c->opt->pool_count; k++) {
+  for (then = 0; then <= late && (*signer == NULL || fell); then++) {
+    for (k = 0; (*signer == NULL || fell) && c->error == GCERT_OK && k < c->opt->pool_count; k++) {
       PoolCert * pc = pool_cert(c, k);
       if (pc == NULL || pc->x.subject == NULL ||
           !gcert_dn_same(pc->x.subject, pc->x.subject_len, l->issuer, l->issuer_len) ||
           !aki_fits(l, &pc->x) || same_tbs(&pc->x, issuer) ||
-          (!self_ok && same_tbs(&pc->x, cert)) || !may_sign(&pc->x, 1)) {
+          (!self_ok && same_tbs(&pc->x, cert)) || !may_sign(&pc->x, 1) ||
+          (fell && !same_key(*signer, &pc->x))) {
         continue;
       }
       if (!(then ? pool_path_then(c, k, l->this_update) : pool_path(c, k))) {
         refusal |= then ? pc->then_refused : pc->path_refused;
       } else if (displaced(c, i, &pc->x, cert, g)) {
         passed = 1;
-      } else if (signed_by(c, i, &pc->x)) {
-        *signer = &pc->x;
-        *pool_at = (long)k;
-        m->signer_outlived = then;
+      } else if (fell || signed_by(c, i, &pc->x)) {
+        const GCERT_Revocation * st = depth == 0 && !pc->is_anchor ? signer_status(c, k) : NULL;
+        const int stands = st == NULL || st->status == GCERT_REVOCATION_GOOD;
+        if (!fell || stands || (st->status != GCERT_REVOCATION_REVOKED &&
+                c->pool[*pool_at].status.status == GCERT_REVOCATION_REVOKED)) {
+          *signer = &pc->x;
+          *pool_at = (long)k;
+          outlived = then;
+        }
+        fell = !stands;
+        refusal |= !stands && pc->unread.other && !st->permanent;
       } else {
         refusal |= m->sig_refused;
       }
@@ -1187,6 +1222,8 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
                 : own != GCERT_REVOCATION_NONE ? own : GCERT_REVOCATION_SIGNER;
   m->signer_passed = passed;
   m->signer_refused = refusal;
+  m->signer_outlived = outlived;
+  m->signer_fell = fell;
   m->signer_issuer = issuer;
   m->signer_cert = cert;
   m->signer_self = self_ok;
@@ -1194,26 +1231,6 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
   m->signer = *signer;
   m->pool_at = *pool_at;
   return m->signer_why;
-}
-
-static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
-    GCERT_Revocation * out, GCERT_RevUnread * left);
-
-/* Step 7: the CRL issuer's own revocation, decided once per check and issuer
- * its path ended at. */
-static const GCERT_Revocation * signer_status(Ctx * c, size_t k) {
-  PoolCert * pc = &c->pool[k];
-  const GCERT_X509 * issuer = pc->issuer;
-  if (pc->status_issuer != issuer) {
-    GCERT_Result r;
-    pc->status_issuer = issuer;
-    memset(&pc->unread, 0, sizeof pc->unread);
-    r = run(c, &pc->x, issuer, 1, &pc->status, &pc->unread);
-    if (r != GCERT_OK && c->error == GCERT_OK) {
-      c->error = r;
-    }
-  }
-  return &pc->status;
 }
 
 /* Take @p hit, an entry that revokes, into @p g with the times it stands on:
@@ -1268,6 +1285,7 @@ static const GCERT_CrlEntry * revoking_entry(const GCERT_CrlLookup * look,
 static int signer_stands(Ctx * c, long pool_at, int depth, size_t i, const GCERT_X509 * cert,
     Gather * g, int64_t * floor) {
   const GCERT_Crl * l = c->crls[i].crl;
+  const int another = c->memo[i].signer_refused;  /* one with its key could not be read */
   const GCERT_Revocation * st;
   const PoolCert * pc;
   if (pool_at < 0 || depth != 0 || c->pool[pool_at].is_anchor) {
@@ -1282,14 +1300,14 @@ static int signer_stands(Ctx * c, long pool_at, int depth, size_t i, const GCERT
     g->unread.deferred = 1;  /* it could take this list away */
   }
   if (st->status == GCERT_REVOCATION_REVOKED) {
-    if (pc->unread.other && !st->permanent) {
+    if ((pc->unread.other && !st->permanent) || another) {
       unread(c, g, i, cert);  /* what was not read may have lifted it */
     }
     failed(g, GCERT_REVOCATION_SIGNER, l, &c->p, NULL, 0);
     return 0;
   }
   if (st->status != GCERT_REVOCATION_GOOD) {
-    if (pc->unread.other) {
+    if (pc->unread.other || another) {
       unread(c, g, i, cert);
     }
     failed(g, GCERT_REVOCATION_SIGNER_UNCHECKED, l, &c->p, pc->x.der, pc->x.der_len);
@@ -1416,7 +1434,8 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   }
   /* 4. The CRL issuer; and only the current list of an issuer, scope and key
    * counts: an older one is passed over, neither deciding nor failing. */
-  why = find_signer(c, i, cert, at->dp.crl_issuer != NULL, issuer, 0, g, &signer, &pool_at);
+  why = find_signer(c, i, cert, at->dp.crl_issuer != NULL, issuer, depth, 0, g, &signer,
+      &pool_at);
   if (c->error != GCERT_OK) {
     return;
   }
@@ -1449,7 +1468,9 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
     }
     return;
   }
-  add_win(c, i, signer, cert);
+  if (!c->memo[i].signer_fell) {
+    add_win(c, i, signer, cert);  /* one that cannot decide displaces nothing */
+  }
   /* 7. The CRL issuer's own revocation, one level down and no further. */
   if (c->error != GCERT_OK || !signer_stands(c, pool_at, depth, i, cert, g, &floor)) {
     return;
@@ -1543,7 +1564,8 @@ static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
     }
     return;
   }
-  why = find_signer(c, i, cert, at->dp.crl_issuer != NULL, issuer, 1, g, &signer, &pool_at);
+  why = find_signer(c, i, cert, at->dp.crl_issuer != NULL, issuer, depth, 1, g, &signer,
+      &pool_at);
   if (c->error != GCERT_OK) {
     return;
   }
@@ -1557,6 +1579,9 @@ static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
     return;
   }
   if (fresh_yet && !c->memo[i].signer_outlived) {
+    if (c->memo[i].signer_refused) {
+      unread(c, g, i, cert);  /* one that had a path then may have signed it */
+    }
     return;  /* read already, as a list in force */
   }
   if (!signer_stands(c, pool_at, depth, i, cert, g, &floor)) {
@@ -1598,8 +1623,8 @@ static void consider_delta(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
     }
     return;
   }
-  if (find_signer(c, i, cert, at->dp.crl_issuer != NULL, issuer, 0, g, &signer, &pool_at) !=
-      GCERT_REVOCATION_NONE) {
+  if (find_signer(c, i, cert, at->dp.crl_issuer != NULL, issuer, depth, 0, g, &signer,
+          &pool_at) != GCERT_REVOCATION_NONE) {
     if (c->error == GCERT_OK) {
       if (c->memo[i].signer_refused) {
         unread(c, g, i, cert);
@@ -1735,7 +1760,7 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
         }
       }
       if (!stale && c->opt->pool_count != 0 && c->memo[r->i].signer_cert == cert &&
-          c->memo[r->i].signer_why != GCERT_REVOCATION_NONE) {
+          (c->memo[r->i].signer_why != GCERT_REVOCATION_NONE || c->memo[r->i].signer_fell)) {
         late[nlate++] = r;
       }
     }

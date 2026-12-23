@@ -445,7 +445,9 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    own revocation is not asked about, so the check never recurses further.
  *    Revoked: ::GCERT_REVOCATION_SIGNER. No usable answer:
  *    ::GCERT_REVOCATION_SIGNER_UNCHECKED, with GCERT_Revocation::responder
- *    set to the CRL issuer's certificate.
+ *    set to the CRL issuer's certificate. When several pool certificates have
+ *    the key that signed the list, the first one good at this step is the CRL
+ *    issuer, those valid at @p now before those of step 9's second rule.
  * 8. **A delta** (h), unless GCERT_RevocationPolicy::use_deltas is negative
  *    (and found already when step 5 kept a stale list):
  *    among the candidates with deltaCRLIndicator, one with the same issuer,
