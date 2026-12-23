@@ -210,7 +210,10 @@ There is a small program for each format in [`examples/`](examples).
   download revocation lists and OCSP responses. A revocation check with no
   usable answer refuses the certificate unless you set `soft_fail`. Even with it
   set, a revoked certificate is refused, and so is one that an expired list says
-  was revoked for good, unless its issuer has said since that it is good.
+  was revoked for good, whatever else says that it is good.
+- **Put what you download into a store with `gcert_revstore_add_fetched()`.** It
+  checks the signature first. `gcert_revstore_add_crl()` and
+  `gcert_revstore_add_ocsp()` believe you, and are for lists you already trust.
 - **Say what the certificate is for.** Pass a purpose such as
   `GCERT_X509_EKU_SERVER_AUTH`. With 0, a certificate issued for e-mail passes
   as a server's.

@@ -46,11 +46,8 @@ extern "C" {
  *  check that was cut short from one that found nothing. */
 typedef struct GCERT_RevUnread {
   int other;                  /* a verification was refused, and what it was for left unread */
-  int revocation;             /* ... evidence in force that names the certificate as revoked */
-  int stale;                  /* ... stale evidence that names it for a permanent reason */
-  int64_t stale_at;           /* the latest time such evidence can be as of */
+  int revocation;             /* ... evidence that names the certificate as revoked: in force, or stale and for a permanent reason */
   int deferred;               /* stale evidence that would be read, and was not (defer_stale) */
-  int64_t deferred_at;        /* the latest time it can be as of; INT64_MAX when it bears on a signer */
 } GCERT_RevUnread;
 
 /**
@@ -86,6 +83,10 @@ typedef struct GCERT_RevHook {
  * the store. */
 void gcert_revocation_limits(const GCERT_Limits * in, GCERT_Limits * out);
 
+/* @p in as the checks read it: defaults where it has none (NULL: throughout). */
+void gcert_revocation_policy_resolve(const GCERT_RevocationPolicy * in,
+    GCERT_RevocationPolicy * out);
+
 /* The first part of the order in which revocations are reported: <0 when @p a
  * goes before @p b. One in force goes before a stale one, which is read only
  * when nothing in force revokes; then a permanent one before one that may be
@@ -97,13 +98,6 @@ typedef struct GCERT_RevocationFooting {
   int delta_only;
 } GCERT_RevocationFooting;
 int gcert_revocation_order(GCERT_RevocationFooting a, GCERT_RevocationFooting b);
-
-/* Does @p good, an answer in force, take the place of @p old, a revocation read
- * from stale evidence? When the same authority gave it (the certificate's
- * issuer, itself or through whom it names; or the caller's own local
- * responders) and it is as of a later time: the issuer said it knowing what it
- * had said before. Never of a revocation in force. */
-int gcert_revocation_settles(const GCERT_Revocation * good, const GCERT_Revocation * old);
 
 /* gcert_crl_check, with @p hook (NULL: verify directly). */
 GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * issuer,

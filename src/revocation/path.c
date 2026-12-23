@@ -52,6 +52,17 @@
 
 #define LOCAL_MEMO 8u
 
+/* Whose word evidence is before its signature has verified, which is whose
+ * verifications it spends (spend). What the caller loaded, and what has
+ * verified, is TRUSTED. */
+typedef enum Origin {
+  ORIGIN_TRUSTED = 0,
+  ORIGIN_STAPLE,                  /* the peer's */
+  ORIGIN_FETCHED,                 /* whoever answered the fetch */
+  ORIGIN_STORED,                  /* fetched, and put into the store unverified */
+  ORIGIN_COUNT
+} Origin;
+
 typedef struct LocalMemo {
   unsigned char key[32];
   int ok;
@@ -60,6 +71,7 @@ typedef struct LocalMemo {
 /* One piece of evidence. */
 typedef struct Rec {
   unsigned kind;                  /* GCERT_EVIDENCE_* */
+  Origin origin;
   int parsed;                     /* 1 when the view below is good */
   GCERT_Crl crl;
   GCERT_Ocsp ocsp;
@@ -114,6 +126,8 @@ typedef struct Ctx {
   int64_t now;
   uint32_t budget;
   uint32_t spent;
+  uint32_t spent_by[ORIGIN_COUNT];
+  Origin reading;                 /* the response being read, for its certificates' signatures */
   uint32_t refused;               /* verifications refused, the budget spent */
   int no_spend;                   /* answer from what is remembered only */
   GCERT_RevHook hook;
@@ -210,14 +224,22 @@ static Rec * rec_of(const void * p, size_t offset) {
   return v;
 }
 
-/* May one more verification be spent? A refusal is counted, which tells the
- * checks and the item that what it was for was not read. */
-static int spend(Ctx * c) {
-  if (c->no_spend || c->spent >= c->budget) {
+/* May one more verification be spent on evidence from @p origin? No unverified
+ * source gets more than half of the budget, nor all of them together more than
+ * three quarters, so that no amount of it uses up what evidence that has
+ * verified still needs (a responder's certificate, a CRL issuer's path). Both
+ * are rounded up. A refusal is counted, which tells the checks and the item
+ * that what it was for was not read. */
+static int spend(Ctx * c, Origin origin) {
+  uint32_t unverified = c->spent - c->spent_by[ORIGIN_TRUSTED];
+  if (c->no_spend || c->spent >= c->budget ||
+      (origin != ORIGIN_TRUSTED && (c->spent_by[origin] >= c->budget - c->budget / 2 ||
+          unverified >= c->budget - c->budget / 4))) {
     c->refused++;
     return 0;
   }
   c->spent++;
+  c->spent_by[origin]++;
   return 1;
 }
 
@@ -249,13 +271,16 @@ static int rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer, int (*verify)(
       }
     }
   }
-  if (!spend(c)) {
+  if (!spend(c, rec->origin)) {
     return 0;
   }
   ok = verify(rec, signer);
   if (have_key) {
     if (rec->entry != NULL) {
       gcert_revstore_memo_put(c->in->store, rec->entry, key, ok, c->now);
+      if (ok) {
+        rec->origin = ORIGIN_TRUSTED;
+      }
     } else if (rec->memo_count < LOCAL_MEMO) {
       memcpy(rec->memo[rec->memo_count].key, key, 32);
       rec->memo[rec->memo_count].ok = ok;
@@ -295,7 +320,7 @@ static int hook_cert(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * sig
       }
     }
   }
-  if (!spend(c)) {
+  if (!spend(c, c->reading)) {
     return 0;
   }
   m.ok = gcert_x509_signed_by(cert, signer) == GCERT_OK;
@@ -420,6 +445,7 @@ static Rec * store_rec(Ctx * c, GCERT_RevEntry * e, int * taken) {
   c->held[c->held_count++] = e;
   rec->entry = e;
   rec->kind = gcert_reventry_kind(e);
+  rec->origin = gcert_revstore_trusted(c->in->store, e) ? ORIGIN_TRUSTED : ORIGIN_STORED;
   rec->der = gcert_reventry_der(e, &rec->len);
   rec->parsed = 1;
   if (rec->kind == GCERT_EVIDENCE_CRL) {
@@ -677,8 +703,10 @@ static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X50
     opt.nonce_len = rec->nonce_len;
   }
   before = item_begin(c, it);
+  c->reading = rec->origin;
   r = gcert_ocsp_check_hook(&rec->ocsp, issuer, cert, c->now, &opt, cands, ncands, &c->hook,
       c->alloc, &it->r);
+  c->reading = ORIGIN_TRUSTED;  /* a pool certificate's is the caller's */
   item_end(c, it, before);
   it->source = source_of(&it->r, channel);
   /* Usable for this path, so worth keeping if it was fetched: a response
@@ -734,51 +762,13 @@ typedef struct CertState {
   Rec ** ocsps;                   /* the store's responses */
   size_t no;
   int put_off;                    /* stale evidence that could revoke was put off */
-  int64_t put_off_at;             /* the latest time it can be as of */
-  int64_t good_at;                /* the latest time an answer from the issuer says good as of */
   const unsigned char * pending;  /* a pending staple's responder or CRL issuer, */
   size_t pending_len;             /* owned by the result */
 } CertState;
 
-/* The answers in force that say good: the latest time each authority, the
- * certificate's issuer and the caller's local responders, says it as of. */
-static void good_times(const Items * items, int64_t at[2]) {
-  size_t i;
-  at[0] = INT64_MIN;
-  at[1] = INT64_MIN;
-  for (i = 0; i < items->n; i++) {
-    const GCERT_Revocation * r = &items->v[i].r;
-    int k = r->signer == GCERT_OCSP_SIGNER_LOCAL;
-    if (r->status == GCERT_REVOCATION_GOOD && r->as_of > at[k]) {
-      at[k] = r->as_of;
-    }
-  }
-}
-
-/* Does an answer in force settle the stale revocation @p old? */
-static int settled(const Items * items, const GCERT_Revocation * old) {
-  size_t i;
-  for (i = 0; i < items->n; i++) {
-    if (gcert_revocation_settles(&items->v[i].r, old)) {
-      return 1;
-    }
-  }
-  return 0;
-}
-
-/* Was a revocation of the certificate left unread by @p it that nothing read
- * settles? Unread stale evidence is unauthenticated, so which authority it
- * would have is not known: with local responders, both must settle it. */
-static int unread_revocation(const Ctx * c, const Item * it, const int64_t good_at[2]) {
-  return it->unread.revocation ||
-      (it->unread.stale && (it->unread.stale_at >= good_at[0] ||
-          (c->in->local_count != 0 && it->unread.stale_at >= good_at[1])));
-}
-
-/* Fold the items into the outcome. A revocation in force stands, whatever else
- * was said or left unread. A stale one stands unless a later answer in force
- * settles it. Then a revocation left unread: the check does not know, and must
- * not say that nothing was found. Then good, then why not. */
+/* Fold the items into the outcome. A revocation stands, whatever else was said
+ * or left unread. Then a revocation left unread: the check does not know, and
+ * must not say that nothing was found. Then good, then why not. */
 static GCERT_Result decide(Ctx * c, CertState * st, const Items * items,
     GCERT_RevocationOutcome * out) {
   const Item * rev = NULL;
@@ -786,34 +776,25 @@ static GCERT_Result decide(Ctx * c, CertState * st, const Items * items,
   const Item * bad = NULL;
   const Item * staple = NULL;
   const Item * pick = NULL;
-  int64_t good_at[2];
   int limited = 0;
   int naming = 0;
   size_t i;
 
-  good_times(items, good_at);
-  st->good_at = good_at[0];
   st->put_off = 0;
-  st->put_off_at = INT64_MIN;
   for (i = 0; i < items->n; i++) {
     const Item * it = &items->v[i];
     if (it->staple) {
       staple = it;
     }
     limited |= it->limited;
-    naming |= unread_revocation(c, it, good_at);
-    if (it->unread.deferred) {
-      st->put_off = 1;
-      if (it->unread.deferred_at > st->put_off_at) {
-        st->put_off_at = it->unread.deferred_at;
-      }
-    }
+    naming |= it->unread.revocation;
+    st->put_off |= it->unread.deferred;
     if (it->r.status == GCERT_REVOCATION_REVOKED) {
       if (it->limited && !it->r.permanent) {
         /* A hold, or what may be one: a delta, or the responder's own status,
          * that was not read may lift it. */
         naming = 1;
-      } else if (!settled(items, &it->r) && (rev == NULL || rev_cmp(it, rev) < 0)) {
+      } else if (rev == NULL || rev_cmp(it, rev) < 0) {
         rev = it;
       }
     } else if (it->r.status == GCERT_REVOCATION_GOOD) {
@@ -1388,25 +1369,36 @@ static void ctx_free(Ctx * c) {
   zfree(c, c->pool_lens);
 }
 
+/* What became of the fetched answers. */
+typedef struct Kept {
+  size_t held;                    /* passed, and the store holds them */
+  GCERT_Result why;               /* the store's refusal of one that passed */
+} Kept;
+
 /* Add to the store what was fetched and made usable by its own check for
  * this path (a signer accepted, in scope, fresh or a permanent revocation,
  * a nonce that matched), with
  * what was learned of its signature, in the canonical order so that the
- * store's contents do not depend on the order of the answers. A refusal is
- * not an error. */
-static void store_fetched(Ctx * c) {
+ * store's contents do not depend on the order of the answers. */
+static void store_fetched(Ctx * c, Kept * kept) {
   size_t i;
   for (i = 0; i < c->in->fetched_count; i++) {
     Rec * f = c->fetched_sorted[i];
     GCERT_RevEntry * e = NULL;
+    GCERT_Result r;
     size_t m;
     if (!f->parsed || !f->usable) {
       continue;
     }
-    if (gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,
-            NULL, &e) != GCERT_OK || e == NULL) {
+    r = gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,
+        NULL, &e);
+    if (r != GCERT_OK) {
+      kept->why = r;
+    }
+    if (e == NULL) {
       continue;
     }
+    kept->held++;
     for (m = 0; m < f->memo_count; m++) {
       gcert_revstore_memo_put(c->in->store, e, f->memo[m].key, f->memo[m].ok, c->now);
     }
@@ -1414,8 +1406,8 @@ static void store_fetched(Ctx * c) {
   }
 }
 
-GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64_t now,
-    GCERT_RevocationResult ** out) {
+static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
+    GCERT_RevocationResult ** out, Kept * kept) {
   Ctx c;
   ResultImpl * res = NULL;
   GCERT_Result r;
@@ -1447,6 +1439,9 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
   gcert_revocation_policy_default(&c.policy);
   if (in->policy != NULL) {
     c.policy = *in->policy;
+  }
+  if (in->store != NULL) {
+    (void)gcert_revstore_serve(in->store, &c.policy);  /* fails only without a store */
   }
   c.budget = in->max_revocation_checks != 0 ? in->max_revocation_checks
                                             : GCERT_REVOCATION_CHECKS_DEFAULT;
@@ -1502,6 +1497,7 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
   for (i = 0; i < in->staple_count; i++) {
     Rec * s = &c.staples[i];
     s->kind = GCERT_EVIDENCE_OCSP;
+    s->origin = ORIGIN_STAPLE;
     s->der = in->staples[i].der;
     s->len = in->staples[i].len;
     s->position = in->staples[i].position;
@@ -1513,6 +1509,7 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
   for (i = 0; i < in->fetched_count; i++) {
     Rec * f = &c.fetched[i];
     f->kind = in->fetched[i].kind;
+    f->origin = ORIGIN_FETCHED;
     f->der = in->fetched[i].der;
     f->len = in->fetched[i].len;
     f->position = in->fetched[i].position;
@@ -1547,8 +1544,7 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
   c.hook.defer_stale = 0;
   for (i = 0; i < checked; i++) {
     const CertState * st = &states[i];
-    if (!st->put_off || res->outcomes[i].status == GCERT_OUTCOME_REVOKED ||
-        (in->local_count == 0 && st->good_at > st->put_off_at)) {
+    if (!st->put_off || res->outcomes[i].status == GCERT_OUTCOME_REVOKED) {
       continue;  /* none, or it could change nothing */
     }
     r = evaluate(&c, i, &states[i], &res->outcomes[i]);
@@ -1594,7 +1590,7 @@ GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64
     res->pub.targets = NULL;
   }
   if (in->store != NULL) {
-    store_fetched(&c);
+    store_fetched(&c, kept);
   }
   states_free(&c, states, checked);
   ctx_free(&c);
@@ -1606,4 +1602,29 @@ fail:
   ctx_free(&c);
   gcert_revocation_result_free(&res->pub);
   return r;
+}
+
+GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64_t now,
+    GCERT_RevocationResult ** out) {
+  Kept kept = {0, GCERT_OK};
+  return check_path(in, now, out, &kept);
+}
+
+GCERT_Result gcert_revstore_add_fetched(const GCERT_RevocationCheck * in, int64_t now,
+    size_t * held) {
+  Kept kept = {0, GCERT_OK};
+  GCERT_RevocationResult * result = NULL;
+  GCERT_Result r;
+  if (held != NULL) {
+    *held = 0;
+  }
+  if (in == NULL || in->store == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  r = check_path(in, now, &result, &kept);
+  gcert_revocation_result_free(result);
+  if (held != NULL) {
+    *held = kept.held;
+  }
+  return r != GCERT_OK ? r : kept.why;
 }

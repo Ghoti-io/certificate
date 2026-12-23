@@ -1487,24 +1487,26 @@ TEST(RevocationVerdict, TheDecisionIsMadeInOnePlace) {
   EXPECT_EQ(gcert_revocation_verdict(nullptr, 1, &hard), GCERT_ERR_INVALID);
 }
 
-TEST(RevocationVerdict, ALaterGoodAnswerSettlesOnlyAStaleRevocation) {
+/* A stale revocation is always a permanent one, and no conforming issuer or
+ * responder says good after it: neither the order of the answers nor their
+ * times, nor who gave them, makes a difference. */
+TEST(RevocationVerdict, NoGoodAnswerOutweighsARevocation) {
   for (int stale = 0; stale < 2; stale++) {
     for (int64_t later : {-1, 0, 1}) {
       for (int locals = 0; locals < 4; locals++) {
         GCERT_Revocation revoked = evidence(GCERT_REVOCATION_REVOKED, GCERT_REVOCATION_NONE);
         GCERT_Revocation good = evidence(GCERT_REVOCATION_GOOD, GCERT_REVOCATION_NONE);
         revoked.stale = stale;
-        revoked.as_of = 1000;
-        good.as_of = 1000 + later;
+        revoked.permanent = stale;
+        revoked.this_update = 1000;
+        good.this_update = 1000 + later;
         good.signer = locals & 1 ? GCERT_OCSP_SIGNER_LOCAL : GCERT_OCSP_SIGNER_ISSUER;
         revoked.signer = locals & 2 ? GCERT_OCSP_SIGNER_LOCAL : GCERT_OCSP_SIGNER_ISSUER;
-        const bool one_authority = locals == 0 || locals == 3;
-        const GCERT_Result want = stale && later == 1 && one_authority ? GCERT_OK : GCERT_ERR_MISMATCH;
         GCERT_Revocation both[2] = {revoked, good};
         GCERT_Revocation turned[2] = {good, revoked};
         SCOPED_TRACE(::testing::Message() << stale << " " << later << " " << locals);
-        EXPECT_EQ(gcert_revocation_verdict(both, 2, nullptr), want);
-        EXPECT_EQ(gcert_revocation_verdict(turned, 2, nullptr), want);
+        EXPECT_EQ(gcert_revocation_verdict(both, 2, nullptr), GCERT_ERR_MISMATCH);
+        EXPECT_EQ(gcert_revocation_verdict(turned, 2, nullptr), GCERT_ERR_MISMATCH);
       }
     }
   }
@@ -1534,8 +1536,8 @@ TEST(RevocationVerdict, FixturesEndToEnd) {
   EXPECT_EQ(for_good[1].status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(gcert_revocation_verdict(for_good, 2, nullptr), GCERT_ERR_MISMATCH);
   /* Soft fail lets the good one through and still refuses the revoked one:
-   * the list that names it says so past its date, and a good answer as of no
-   * later time does not settle that. */
+   * the list that names it says so past its date, and a later good answer
+   * does not take that back. */
   GCERT_RevocationPolicy soft;
   gcert_revocation_policy_default(&soft);
   soft.soft_fail = 1;
@@ -1544,7 +1546,7 @@ TEST(RevocationVerdict, FixturesEndToEnd) {
   EXPECT_EQ(for_revoked[0].stale, 1);
   EXPECT_EQ(gcert_revocation_verdict(for_revoked, 1, &soft), GCERT_ERR_MISMATCH);
   for_revoked[1] = evidence(GCERT_REVOCATION_GOOD, GCERT_REVOCATION_NONE);
-  for_revoked[1].as_of = for_revoked[0].as_of;
+  for_revoked[1].this_update = late;
   EXPECT_EQ(gcert_revocation_verdict(for_revoked, 2, &soft), GCERT_ERR_MISMATCH);
 }
 

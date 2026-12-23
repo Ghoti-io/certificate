@@ -1670,9 +1670,8 @@ TEST(CrlCheck, AStaleListBesideAFreshOne) {
   /* The current list of the same scope is the one that counts. */
   expect_good(both("newer"), "a newer list without the entry");
   /* With a number on one only, or under another scope, neither is the current
-   * list of the other's series. One in force that finds the certificate good
-   * as of a later time settles what the expired one says; one issued before it
-   * does not. */
+   * list of the other's series, and the expired one still revokes, whichever
+   * was issued later. */
   const crlb::Crl numbered = now;
   crlb::Idp user;
   user.only_user = true;
@@ -1681,7 +1680,7 @@ TEST(CrlCheck, AStaleListBesideAFreshOne) {
           std::vector<Bytes>{crlb::number_ext(4)}}) {
     now = numbered;
     now.extensions = extensions;
-    expect_good(both("later"), "beside a later list of another series");
+    expect_stale_revoked(both("later"), 1, "beside a later list of another series");
     now.this_update = old.this_update;
     expect_stale_revoked(both("same time"), 1, "beside a list issued at the same time");
     now.this_update = old.this_update - kDay;
@@ -1712,13 +1711,13 @@ TEST(CrlCheck, AFreshDeltaToAStaleList) {
   base.entries = {crlb::entry(5, 1)};
   crlb::Crl delta = ca_list();
   delta.extensions = {crlb::number_ext(6), crlb::delta_ext(5)};
-  /* No freshestCRL points at deltas, so the list stays stale and never says
-   * good; what the delta says of the certificate is current all the same. */
+  /* No freshestCRL points at deltas, so the delta does not update the list,
+   * which stays stale: what each says of the certificate counts apart. */
   k.lists = {crlb::build(base), crlb::build(delta)};
   expect_stale_revoked(k.run(w.leaf, w.ca), 1, "a delta that says nothing");
   delta.entries = {crlb::entry(5, 8)};
   k.lists = {crlb::build(base), crlb::build(delta)};
-  expect_unusable(k.run(w.leaf, w.ca), GCERT_REVOCATION_STALE, "removeFromCRL");
+  expect_stale_revoked(k.run(w.leaf, w.ca), 1, "removeFromCRL lifts only a hold");
   delta.entries = {crlb::entry(5, 6)};
   k.lists = {crlb::build(base), crlb::build(delta)};
   expect_stale_revoked(k.run(w.leaf, w.ca), 1, "a hold does not undo it");
@@ -1760,7 +1759,7 @@ TEST(CrlCheck, AStaleDeltaThatRevokes) {
   base = ca_list();
   base.extensions = {crlb::number_ext(5)};
   delta.entries = {crlb::entry(5, 1)};
-  expect_good(run(), "over a list in force issued after it");
+  expect_stale_revoked(run(), 1, "over a list with a lesser number, issued after it");
   base.this_update = kNow - 5 * kDay;
   /* Deltas off by policy, an older delta, one of another scope, a forged one:
    * not read. */
@@ -1945,13 +1944,13 @@ TEST(CrlCheck, ADeltaAloneAndTheIssuersLaterWord) {
     crlb::Crl next = ca_list();
     delta(next, 9, 5);
     expect_good(with({list, next}, "brought up"), "beside a list and a newer delta");
-    /* A newer delta alone: its removal answers, and its silence when it goes
-     * back as far; nothing else does. */
-    expect_unusable(with({next}, "silent"), GCERT_REVOCATION_SCOPE, "silent since the same base");
+    /* A newer delta alone answers nothing, by its silence or by a removal:
+     * with no complete list there is no current list. */
+    expect_delta_revoked(with({next}, "silent"), 1, stale, "silent since the same base");
     delta(next, 9, 7);
     expect_delta_revoked(with({next}, "later base"), 1, stale, "silent since a later base");
     next.entries = {crlb::entry(5, 8)};
-    expect_unusable(with({next}, "removed"), GCERT_REVOCATION_SCOPE, "removeFromCRL");
+    expect_delta_revoked(with({next}, "removed"), 1, stale, "removeFromCRL");
     expect_delta_revoked(with({stale_list(next)}, "stale removal"), 1, stale,
         "a stale removeFromCRL");
     delta(next, 7, 6);
@@ -1964,8 +1963,8 @@ TEST(CrlCheck, ADeltaAloneAndTheIssuersLaterWord) {
     r = with({next}, "both");
     expect_delta_revoked(r, stale ? 4 : 1, 0, "the fresh one, then the earlier, is reported");
   }
-  /* A list the newer delta brings past this one, though that delta alone goes
-   * back less far and answers nothing. */
+  /* A list the newer delta brings past this one, though that delta alone
+   * answers nothing. */
   d = ca_list();
   delta(d, 7, 5);
   d.entries = {crlb::entry(5, 1)};
@@ -2829,7 +2828,7 @@ int main(int argc, char ** argv) {
 
 /* A lone delta that revokes, and a newer one that would answer it if it were
  * the issuer's, of the same scope and readable. */
-TEST(CrlCheck, OnlyAUsableDeltaOfTheIssuerAndScopeAnswersADelta) {
+TEST(CrlCheck, ANewerDeltaAloneNeverAnswersADelta) {
   World w;
   Check k;
   for (int stale = 0; stale < 2; stale++) {
@@ -2851,7 +2850,10 @@ TEST(CrlCheck, OnlyAUsableDeltaOfTheIssuerAndScopeAnswersADelta) {
         EXPECT_EQ(k.run(w.leaf, w.ca).status, r.status);
         return r;
       };
-      expect_unusable(with(next), GCERT_REVOCATION_SCOPE, "the control: answered");
+      expect_delta_revoked(with(next), 1, stale, "a newer delta");
+      crlb::Crl whole = ca_list();
+      whole.extensions = {crlb::number_ext(9)};
+      expect_good(with(whole), "the control: the current list");
       crlb::Crl forged = next;
       forged.signer = kStrangerKey;
       expect_delta_revoked(with(forged), 1, stale, "a forged newer delta");

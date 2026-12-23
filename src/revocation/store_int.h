@@ -88,7 +88,9 @@ void gcert_revstore_unref(GCERT_RevocationStore * store, GCERT_RevEntry ** entri
 
 /* gcert_revstore_add_crl or _ocsp by @p kind (GCERT_EVIDENCE_*). When
  * @p entry is not NULL it receives a reference to the entry now holding these
- * bytes (the one added, or the one already held), or NULL when none does. */
+ * bytes (the one added, or the one already held), or NULL when none does; it
+ * is asked for by a caller that has verified them and remembers so at once
+ * (gcert_revstore_memo_put), and the entry makes room as a verified one. */
 GCERT_Result gcert_revstore_add(GCERT_RevocationStore * store, unsigned kind,
     const void * der, size_t len, unsigned origin, int64_t now, int * stored,
     GCERT_RevEntry ** entry);
@@ -106,6 +108,9 @@ const GCERT_Ocsp * gcert_reventry_ocsp(const GCERT_RevEntry * e);
  * is (gcert_revstore_memo_put). */
 int gcert_revstore_memo_get(GCERT_RevocationStore * store, GCERT_RevEntry * e,
     const unsigned char key[32], int64_t now, int * ok);
+
+/* Did the caller load @p e, or has some key verified its signature? */
+int gcert_revstore_trusted(GCERT_RevocationStore * store, const GCERT_RevEntry * e);
 
 /* Remember it. A CRL that verified, is in force at @p now under every policy
  * and could decide for every certificate removes the older lists it replaces

@@ -49,8 +49,10 @@ crlb::Crl ca_list(uint64_t number = 0) {
 
 struct Store {
   GCERT_RevocationStore * s = nullptr;
+  /* Serves the default policy, so that what has expired by it goes. */
   explicit Store(const GCERT_Limits * lim = nullptr, const GCERT_Allocator * a = nullptr) {
     EXPECT_EQ(gcert_revstore_new(lim, a, &s), GCERT_OK);
+    EXPECT_EQ(gcert_revstore_serve(s, nullptr), GCERT_OK);
   }
   ~Store() { gcert_revstore_free(s); }
   GCERT_Result add_crl(const Bytes & der, unsigned origin, int * stored, int64_t now = kNow) {
@@ -104,6 +106,7 @@ TEST(RevStore, Arguments) {
   EXPECT_EQ(gcert_revstore_stats(s, nullptr), GCERT_ERR_INVALID);
   EXPECT_EQ(gcert_revstore_stats(nullptr, nullptr), GCERT_ERR_INVALID);
   EXPECT_EQ(gcert_revstore_expire(nullptr, kNow), 0u);
+  EXPECT_EQ(gcert_revstore_serve(nullptr, nullptr), GCERT_ERR_INVALID);
   /* stored may be NULL. */
   EXPECT_EQ(gcert_revstore_add_crl(s, der.data(), der.size(), GCERT_STORE_LOADED, kNow,
       nullptr), GCERT_OK);
@@ -613,122 +616,276 @@ TEST(RevStore, AStaleAnswerIsKeptForAStatedPermanentReason) {
   }
 }
 
-TEST(RevStore, WhatHasExpiredNeverPushesOutWhatIsInForce) {
-  GCERT_Limits lim;
-  gcert_limits_default(&lim);
-  lim.max_store_entries = 12;
-  int stored = -1;
-  auto old = [](int i) {
-    return list_no("old" + std::to_string(i), 1, {crlb::entry(5, 1)}, 2);
-  };
-  auto now = [](int i) { return list_no("now" + std::to_string(i), 1, {}, 0); };
-  /* Any number of stale lists holds a quarter of the store, though the rest
-   * is empty: fetched ones leave first, then the least recently used. */
-  Store st(&lim);
-  for (int i = 0; i < 20; i++) {
-    ASSERT_EQ(st.add_crl(old(i), i % 2 ? GCERT_STORE_LOADED : GCERT_STORE_FETCHED, &stored),
-        GCERT_OK);
-    EXPECT_EQ(stored, 1);
-    EXPECT_LE(st.stats().entries, 3u);
-    EXPECT_EQ(st.stats().expired, st.stats().entries);
-  }
-  EXPECT_EQ(st.stats().evicted, 17u);
-  EXPECT_EQ(st.crls("old19").size(), 1u);
-  EXPECT_EQ(st.crls("old17").size(), 1u);
-  EXPECT_EQ(st.crls("old16").size(), 0u) << "fetched";
-  /* What is in force has the other three quarters, and then the stale ones'
-   * room; a stale one never takes its. */
-  for (int i = 0; i < 9; i++) {
-    ASSERT_EQ(st.add_crl(now(i), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  }
-  EXPECT_EQ(st.stats().expired, 3u);
-  for (int i = 9; i < 12; i++) {
-    ASSERT_EQ(st.add_crl(now(i), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  }
-  EXPECT_EQ(st.stats().expired, 0u);
-  EXPECT_EQ(st.add_crl(old(21), GCERT_STORE_LOADED, &stored), GCERT_ERR_LIMIT);
-  EXPECT_EQ(stored, 0);
-  EXPECT_EQ(st.stats().loaded, 12u);
-  /* The share of the bytes the same, except that one is always let stay. */
-  GCERT_Limits by;
-  gcert_limits_default(&by);
-  Store one;
-  ASSERT_EQ(one.add_crl(old(0), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  const size_t each = one.stats().bytes;
-  for (size_t quarters : {2u, 8u, 12u}) {
-    by.max_store_bytes = static_cast<uint32_t>(quarters * each + 40);
-    Store bs(&by);
-    for (int i = 0; i < 9; i++) {
-      ASSERT_EQ(bs.add_crl(old(i), GCERT_STORE_LOADED, &stored), GCERT_OK) << quarters;
-    }
-    EXPECT_EQ(bs.stats().entries, std::max<size_t>(1, quarters / 4)) << quarters;
-  }
-  /* Entries that expire where they are held come down to the share when next
-   * looked at, those with nothing left to say first. */
-  Store aged(&lim);
-  const int64_t then = kNow + 30 * kDay;
-  for (int i = 0; i < 6; i++) {
-    ASSERT_EQ(aged.add_crl(list_no("lasting" + std::to_string(i), 1, {crlb::entry(5, 1)}, 0),
-        GCERT_STORE_LOADED, &stored), GCERT_OK);
-    ASSERT_EQ(aged.add_crl(now(i), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  }
-  EXPECT_EQ(aged.stats().entries, 12u);
-  EXPECT_EQ(aged.crls("lasting5", then).size(), 1u);
-  EXPECT_EQ(aged.crls("lasting2", then).size(), 0u);
-  EXPECT_EQ(aged.stats().entries, 3u);
-}
-
-/* Who makes room for whom: a verified list outlives an unverified one of its
- * age, and one in force that nothing has verified goes before an expired one
- * that something has. */
-TEST(RevStore, WhatWasVerifiedOutlivesWhatWasNot) {
-  GCERT_Limits lim;
-  gcert_limits_default(&lim);
-  lim.max_store_entries = 8;
+/* Who makes room for whom: every kind of entry there is, and every kind of
+ * newcomer that needs one entry's room. */
+TEST(RevStore, TheOrderInWhichEntriesMakeRoom) {
   unsigned char k[32];
   std::memset(k, 1, sizeof k);
-  int stored = -1;
-  auto old = [](int i) {
-    return list_no("old" + std::to_string(i), 1, {crlb::entry(5, 1)}, 2);
+  const std::vector<crlb::Entry> five = {crlb::entry(5, 1)};
+  struct Kind {
+    const char * name;
+    bool permanent;
+    int days;       /* 0: in force; else it expired so many days ago */
+    unsigned origin;
+    bool verified;
   };
+  const unsigned L = GCERT_STORE_LOADED;
+  const unsigned F = GCERT_STORE_FETCHED;
+  /* The first five in the order they go, then those that never do. */
+  const Kind kinds[] = {
+      {"useless", false, 2, L, true},
+      {"old-fetched", true, 2, F, false},
+      {"new-fetched", true, 0, F, false},
+      {"old-loaded", true, 2, L, false},
+      {"new-verified", false, 0, F, true},
+      {"old-verified", true, 2, F, true},
+      {"permanent-verified", true, 0, F, true},
+      {"new-loaded", false, 0, L, false},
+  };
+  const size_t n = sizeof kinds / sizeof kinds[0];
+  auto add = [&](GCERT_RevocationStore * s, const Kind & kind, const std::string & cn) {
+    const Bytes der = list_no(cn, 1, kind.permanent ? five : std::vector<crlb::Entry>{},
+        kind.days);
+    GCERT_RevEntry * e = nullptr;
+    int stored = 0;
+    GCERT_Result r = gcert_revstore_add(s, GCERT_EVIDENCE_CRL, der.data(), der.size(),
+        kind.origin, kNow, &stored, kind.verified ? &e : nullptr);
+    if (e != nullptr) {
+      gcert_revstore_memo_put(s, e, k, 1, kNow);
+      gcert_revstore_unref(s, &e, 1);
+    }
+    return r;
+  };
+  struct New {
+    Kind kind;
+    size_t takes;   /* how many of the first five it may push out */
+    size_t lost;    /* and what the refusal after them counts */
+  };
+  const New news[] = {
+      {{"loaded, in force", false, 0, L, false}, 4, 0},
+      {{"loaded, permanent, in force", true, 0, L, false}, 4, 1},
+      {{"loaded, expired", true, 2, L, false}, 3, 1},
+      {{"fetched, in force", true, 0, F, false}, 3, 0},
+      {{"fetched, expired", true, 2, F, false}, 2, 0},
+      {{"verified, in force", false, 0, F, true}, 5, 0},
+      {{"verified, permanent, in force", true, 0, F, true}, 5, 1},
+      {{"verified, expired", true, 2, F, true}, 4, 1},
+  };
+  for (const New & in : news) {
+    /* One of each kind, and each one left out in turn: what is next in the
+     * order makes room, until nothing may. */
+    for (size_t gone = 0; gone <= in.takes; gone++) {
+      SCOPED_TRACE(::testing::Message() << in.kind.name << " " << gone);
+      GCERT_Limits lim;
+      gcert_limits_default(&lim);
+      lim.max_store_entries = static_cast<uint32_t>(n - gone);
+      /* Told of the policy last, so that the useless one is held. */
+      GCERT_RevocationStore * s = nullptr;
+      ASSERT_EQ(gcert_revstore_new(&lim, nullptr, &s), GCERT_OK);
+      /* What is loaded and has expired passes over the third, which is in
+       * force, and may take the fourth. */
+      std::vector<const Kind *> order;
+      for (const Kind & kind : kinds) {
+        order.push_back(&kind);
+      }
+      if (in.kind.origin == L && in.kind.days != 0) {
+        std::swap(order[2], order[3]);
+      }
+      const size_t may = in.takes;
+      for (size_t i = gone; i < n; i++) {
+        EXPECT_EQ(add(s, *order[i], order[i]->name), GCERT_OK);
+      }
+      EXPECT_EQ(gcert_revstore_serve(s, nullptr), GCERT_OK);
+      const GCERT_Result r = add(s, in.kind, "newcomer");
+      GCERT_RevocationStoreStats st;
+      EXPECT_EQ(gcert_revstore_stats(s, &st), GCERT_OK);
+      EXPECT_EQ(r, gone < may ? GCERT_OK : GCERT_ERR_LIMIT);
+      EXPECT_EQ(st.entries, n - gone);
+      EXPECT_EQ(st.evicted, gone < may ? 1u : 0u);
+      const bool old_loaded = gone < may && std::string(order[gone]->name) == "old-loaded";
+      EXPECT_EQ(st.lost, gone < may ? (old_loaded ? 1u : 0u) : in.lost);
+      for (size_t i = gone; i < n; i++) {
+        Bytes name = pki::name(order[i]->name);
+        const unsigned char * names[1] = {name.data()};
+        size_t lens[1] = {name.size()};
+        GCERT_RevEntry ** e = nullptr;
+        size_t found = 0;
+        EXPECT_EQ(gcert_revstore_find_crls(s, names, lens, 1, kNow, &e, &found), GCERT_OK);
+        gcert_revstore_release(s, e, found);
+        const bool useless = std::string(order[i]->name) == "useless";
+        EXPECT_EQ(found, useless || (gone < may && i == gone) ? 0u : 1u) << order[i]->name;
+      }
+      gcert_revstore_free(s);
+    }
+  }
+}
+
+/* A verified permanent revocation is not lost to the store's size: not a large
+ * list beside a small one, whichever was used last, nor either of them to what
+ * comes later. What does not fit is refused, and counted. */
+TEST(RevStore, AVerifiedPermanentRevocationIsNeverEvicted) {
+  unsigned char k[32];
+  std::memset(k, 1, sizeof k);
+  std::vector<crlb::Entry> many;
+  for (int i = 0; i < 500; i++) {
+    many.push_back(crlb::entry(100 + i, 1));
+  }
+  const Bytes big = list_no("big", 1, many, 2);
+  const Bytes small = list_no("small", 1, {crlb::entry(5, 1)}, 2);
+  int stored = -1;
+  Store probe;
+  ASSERT_EQ(probe.add_crl(big, GCERT_STORE_LOADED, &stored), GCERT_OK);
+  ASSERT_EQ(probe.add_crl(small, GCERT_STORE_LOADED, &stored), GCERT_OK);
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  lim.max_store_bytes = static_cast<uint32_t>(probe.stats().bytes + 300);
+  for (int order = 0; order < 2; order++) {
+    for (int verified = 0; verified < 2; verified++) {
+      SCOPED_TRACE(::testing::Message() << order << verified);
+      Store st(&lim);
+      std::vector<GCERT_RevEntry *> held;
+      for (int i = 0; i < 2; i++) {
+        GCERT_RevEntry * e = add_held(st.s, (i ^ order) ? small : big, GCERT_STORE_LOADED, held);
+        if (verified) {
+          gcert_revstore_memo_put(st.s, e, k, 1, kNow);
+        }
+      }
+      EXPECT_EQ(gcert_revstore_expire(st.s, kNow), 0u);
+      EXPECT_EQ(st.crls(order ? "small" : "big").size(), 1u);
+      EXPECT_EQ(st.crls(order ? "big" : "small").size(), 1u);
+      /* Then others, loaded and in force: nothing that verified gives way. */
+      for (int i = 0; i < 20; i++) {
+        (void)st.add_crl(list_no("now" + std::to_string(i), 1, {}, 0), GCERT_STORE_LOADED,
+            &stored);
+      }
+      if (verified) {
+        EXPECT_EQ(st.crls("big").size(), 1u);
+        EXPECT_EQ(st.crls("small").size(), 1u);
+        EXPECT_EQ(st.stats().lost, 0u);
+        EXPECT_EQ(st.stats().permanent, 2u);
+        /* One more that states a revocation has no room, and that is seen. */
+        EXPECT_EQ(st.add_crl(list_no("more", 1, many, 2), GCERT_STORE_LOADED, &stored),
+            GCERT_ERR_LIMIT);
+        EXPECT_EQ(stored, 0);
+        EXPECT_EQ(st.stats().lost, 1u);
+        /* A forged one is refused without a count: it is nobody's. */
+        EXPECT_EQ(st.add_crl(list_no("forged", 1, many, 2), GCERT_STORE_FETCHED, &stored),
+            GCERT_ERR_LIMIT);
+        EXPECT_EQ(st.stats().lost, 1u);
+      } else {
+        /* Loaded and never verified, they gave way, and that is seen too. */
+        EXPECT_EQ(st.stats().lost, 2u - st.crls("big").size() - st.crls("small").size());
+        EXPECT_GE(st.stats().lost, 1u);
+      }
+      gcert_revstore_unref(st.s, held.data(), held.size());
+    }
+  }
+}
+
+/* A full store first drops what a later list repeats. */
+TEST(RevStore, ARepeatedListMakesRoomForAnother) {
+  unsigned char k[32];
+  std::memset(k, 1, sizeof k);
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  lim.max_store_entries = 2;
   Store st(&lim);
   std::vector<GCERT_RevEntry *> held;
   for (int i = 0; i < 2; i++) {
-    gcert_revstore_memo_put(st.s, add_held(st.s, old(i), GCERT_STORE_FETCHED, held), k, 1, kNow);
+    GCERT_RevEntry * e = add_held(st.s, list_no("ca", 1 + i, {crlb::entry(5, 1)}, 4 - i),
+        GCERT_STORE_FETCHED, held);
+    ASSERT_NE(e, nullptr);
+    gcert_revstore_memo_put(st.s, e, k, 1, kNow);
   }
-  /* The share is full of verified lists: an unverified one does not get in,
-   * a verified one does. */
-  EXPECT_EQ(st.add_crl(old(2), GCERT_STORE_LOADED, &stored), GCERT_ERR_LIMIT);
-  gcert_revstore_memo_put(st.s, add_held(st.s, old(3), GCERT_STORE_FETCHED, held), k, 1, kNow);
-  EXPECT_EQ(st.crls("old0").size(), 0u);
-  EXPECT_EQ(st.crls("old1").size(), 1u);
-  EXPECT_EQ(st.crls("old3").size(), 1u);
-  /* A signature that failed is no verification. */
-  gcert_revstore_memo_put(st.s, add_held(st.s, old(4), GCERT_STORE_FETCHED, held), k, 0, kNow);
-  EXPECT_EQ(st.crls("old1").size(), 0u);
-  ASSERT_EQ(st.add_crl(old(5), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  EXPECT_EQ(st.crls("old4").size(), 0u);
-  EXPECT_EQ(st.crls("old3").size(), 1u);
-  /* Full: the unverified expired one goes, then the unverified fetched one in
-   * force, then the verified expired one, then verified fetched ones. */
-  auto fresh = [](int i) { return list_no("now" + std::to_string(i), 1, {}, 0); };
-  for (int i = 0; i < 6; i++) {
-    GCERT_RevEntry * e = add_held(st.s, fresh(i), GCERT_STORE_FETCHED, held);
-    if (i != 5) {
-      gcert_revstore_memo_put(st.s, e, k, 1, kNow);
-    }
-  }
-  const char * order[] = {"old5", "now5", "old3", "now0", "now1"};
-  EXPECT_EQ(st.stats().entries, 8u);
-  for (int i = 0; i < 5; i++) {
-    if (i < 3) {  /* looking at one makes it the last used of its kind */
-      EXPECT_EQ(st.crls(order[i]).size(), 1u) << i;
-    }
-    ASSERT_EQ(st.add_crl(fresh(10 + i), GCERT_STORE_LOADED, &stored), GCERT_OK);
-    EXPECT_EQ(st.crls(order[i]).size(), 0u) << i;
-    EXPECT_EQ(st.stats().entries, 8u) << i;
-  }
+  EXPECT_EQ(st.stats().entries, 2u);
+  GCERT_RevEntry * other = add_held(st.s, list_no("cb", 1, {crlb::entry(5, 1)}, 2),
+      GCERT_STORE_FETCHED, held);
+  ASSERT_NE(other, nullptr);
+  gcert_revstore_memo_put(st.s, other, k, 1, kNow);
+  EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{list_no("ca", 2, {crlb::entry(5, 1)}, 3)});
+  EXPECT_EQ(st.crls("cb").size(), 1u);
+  EXPECT_EQ(st.stats().lost, 0u);
   gcert_revstore_unref(st.s, held.data(), held.size());
+}
+
+/* The same for responses, as soon as the later one verifies. */
+TEST(RevStore, ALaterAnswerReplacesAnExpiredOneThatSaysTheSame) {
+  Ocsp w;
+  unsigned char k[32];
+  std::memset(k, 1, sizeof k);
+  auto answer = [&](int reason, int days, bool two) {
+    ocspb::Response r = w.about(w.leaf.x);
+    r.singles[0].status = GCERT_OCSP_REVOKED;
+    r.singles[0].reason = reason;
+    r.singles[0].this_update = kNow - (days + 1) * kDay;
+    r.singles[0].next_update = kNow - days * kDay;
+    if (two) {
+      ocspb::Single other = r.singles[0];
+      other.serial = ocspb::single_for(w.ca.x, w.leaf2.x).serial;
+      r.singles.push_back(other);
+    }
+    return ocspb::build(r);
+  };
+  struct Case {
+    const char * what;
+    Bytes first;
+    Bytes then;
+    int ok;
+    size_t left;
+  };
+  const Case cases[] = {
+      {"the same", answer(1, 9, false), answer(4, 2, false), 1, 1},
+      {"in force", answer(1, 9, false), answer(1, -1, false), 1, 1},
+      {"the first in force", answer(1, -1, false), answer(1, -2, false), 1, 2},
+      {"the first ends later", answer(1, 2, false), answer(1, 9, false), 1, 2},
+      {"about two certificates", answer(1, 9, true), answer(1, 2, false), 1, 2},
+      {"not verified", answer(1, 9, false), answer(1, 2, false), 0, 2},
+      {"then a hold", answer(1, 9, false), answer(6, -1, false), 1, 2},
+  };
+  for (const Case & c : cases) {
+    SCOPED_TRACE(c.what);
+    Store st;
+    GCERT_RevEntry * e[2] = {nullptr, nullptr};
+    for (int i = 0; i < 2; i++) {
+      const Bytes & der = i ? c.then : c.first;
+      ASSERT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_OCSP, der.data(), der.size(),
+          GCERT_STORE_FETCHED, kNow, nullptr, &e[i]), GCERT_OK);
+      ASSERT_NE(e[i], nullptr);
+      gcert_revstore_memo_put(st.s, e[i], k, i ? c.ok : 1, kNow);
+    }
+    EXPECT_EQ(st.stats().entries, c.left);
+    gcert_revstore_unref(st.s, e, 2);
+  }
+}
+
+/* What the store drops for its age goes by the longest times of the policies it
+ * has been told of, and by none before the first. */
+TEST(RevStore, ExpiryGoesByTheLongestPolicyServed) {
+  int stored = -1;
+  GCERT_RevocationStore * s = nullptr;
+  ASSERT_EQ(gcert_revstore_new(nullptr, nullptr, &s), GCERT_OK);
+  const Bytes dated = list_no("dated", 1, {}, 1);
+  crlb::Crl a = ca_list();
+  a.next_update = 0;
+  a.this_update = kNow - 20 * kDay;
+  const Bytes ageless = crlb::build(a);
+  for (const Bytes & l : {dated, ageless}) {
+    ASSERT_EQ(gcert_revstore_add_crl(s, l.data(), l.size(), GCERT_STORE_LOADED, kNow, &stored),
+        GCERT_OK);
+    EXPECT_EQ(stored, 1);
+  }
+  EXPECT_EQ(gcert_revstore_expire(s, kNow + 9999 * kDay), 0u) << "no policy known";
+  GCERT_RevocationPolicy p;
+  gcert_revocation_policy_default(&p);
+  p.clock_skew = 2 * kDay;
+  p.max_age = 30 * kDay;
+  EXPECT_EQ(gcert_revstore_serve(s, &p), GCERT_OK);
+  EXPECT_EQ(gcert_revstore_serve(s, nullptr), GCERT_OK) << "a shorter one changes nothing";
+  EXPECT_EQ(gcert_revstore_expire(s, kNow + kDay), 0u);
+  EXPECT_EQ(gcert_revstore_expire(s, kNow + kDay + 1), 1u) << "the one with a nextUpdate";
+  EXPECT_EQ(gcert_revstore_expire(s, kNow + 10 * kDay), 0u);
+  EXPECT_EQ(gcert_revstore_expire(s, kNow + 10 * kDay + 1), 1u) << "the other";
+  gcert_revstore_free(s);
 }
 
 /* An expired list whose permanent revocations are all on a later one of its
@@ -783,7 +940,7 @@ TEST(RevStore, ExpireDropsWhatALaterListRepeats) {
       size_t want = c.dropped - (keys != 0 && c.dropped != 0 ? 1 : 0);
       EXPECT_EQ(gcert_revstore_expire(st.s, kNow), want);
       EXPECT_EQ(st.stats().entries, c.lists.size() - want);
-      EXPECT_EQ(st.stats().expired, c.lists.size() - want);
+      EXPECT_EQ(st.stats().permanent, c.lists.size() - want);
       EXPECT_EQ(gcert_revstore_expire(st.s, kNow), 0u) << "nothing more";
       gcert_revstore_unref(st.s, held.data(), held.size());
     }

@@ -53,7 +53,7 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_chain_build` | A path from a leaf through a pool to a trust anchor. Search depth first, anchors before pool entries; every candidate that reaches an anchor is handed to `gcert_x509_path` and **that answer is the verdict**, so the builder cannot accept what the path check would refuse. Bounded by `GCERT_Limits::max_chain_pool` and `max_chain_attempts`; each name comparison is made once per build. A refusal carries the most informative reason found. A root the peer sent is never trusted for being sent. An intermediate may be an anchor. A candidate refused with `GCERT_ERR_LIMIT` does not end the search; if no other path is accepted the build is `GCERT_ERR_LIMIT`, so a caller can tell a bound from a bad chain. `gcert_chain_build_policy` takes the policy inputs and returns the set, and searches on past a path whose policies the inputs refuse. |
 | `gcert_x509_verify_dns`, `_ip`, `_uri`, `_email`, `_host`, `gcert_ip_parse` | RFC 9525. A reference of one type is matched against entries of that type only, so `192.0.2.1` never matches a dNSName that spells it. A wildcard is the whole leftmost label, matches exactly one label, and needs `wildcard_min_labels` (default 2) after the star; there is no public-suffix list. The common name is read only if the caller asks. |
 | `gcert_revocation_check_path`, `gcert_revocation_result_free` | A validated path's revocation status: every local source for every certificate but the anchor, one outcome each, one verdict, and what to fetch. See "Revocation: the path check and the store". |
-| `gcert_revstore_new`, `gcert_revstore_free`, `gcert_revstore_add_crl`, `gcert_revstore_add_ocsp`, `gcert_revstore_expire`, `gcert_revstore_stats` | A thread-safe store of CRLs and OCSP responses that the path check reads and adds fetched answers to. See "Revocation: the path check and the store". |
+| `gcert_revstore_new`, `gcert_revstore_free`, `gcert_revstore_add_crl`, `gcert_revstore_add_ocsp`, `gcert_revstore_add_fetched`, `gcert_revstore_serve`, `gcert_revstore_expire`, `gcert_revstore_stats` | A thread-safe store of CRLs and OCSP responses that the path check reads and adds fetched answers to. See "Revocation: the path check and the store". |
 | `gcert_revocation_id`, `gcert_revstore_may_be_revoked` | A certificate's revocation id (its issuer name's canonical digest, its issuer key's hashes and its serial, 105 bytes), and whether the store's evidence might revoke the certificate an id names, without its issuer: a hit means do a full check, and no hit is not a verdict. See "Asking without the issuer" under "Revocation: the path check and the store". |
 | `gcert_crl_check`, `gcert_ocsp_check`, `gcert_revocation_verdict` | The checks around crl.h and ocsp.h, which the path check is built from. Each returns good, revoked or unusable-with-a-reason and never an error for evidence it cannot use; the verdict is one function: any revoked refuses, otherwise any good accepts, otherwise the policy (hard fail by default). OCSP is checked as RFC 6960 says: the signer is the one the ResponderID names, looked for among the caller's local responders, then the issuer, then a delegated responder (the caller's, or one in the response's `certs`); a delegated responder must be signed by the issuer, name it, carry id-kp-OCSPSigning itself, allow digitalSignature when it carries keyUsage (RFC 5280 4.2.1.3; the issuer's own key is not held to this, because CA keys commonly lack the bit), and be in force within the clock skew, and its own revocation is read from id-pkix-ocsp-nocheck or from a CRL the caller passes (revoked there is `GCERT_REVOCATION_RESPONDER` with the responder's certificate; good there caps the result's expiry at that CRL's), and otherwise a good answer is reported as `GCERT_REVOCATION_RESPONDER_UNCHECKED` with the responder's certificate, so the caller can fetch and ask again. A revoked answer from such a responder stays revoked: believing it can only refuse, so a soft-fail caller cannot be led to accept a certificate an authorized responder called revoked. Every entry for the certificate is read, under any of the four CertID hashes, and two that disagree are `GCERT_REVOCATION_CONFLICT`, as are agreeing ones whose merged nextUpdate falls before their merged thisUpdate. The policy can require a nextUpdate and a nonce; when the caller sent a nonce, a nonce in the response must match it, and a response without one is refused only under `require_nonce`. The result carries thisUpdate, nextUpdate, when it stops being fresh, the reason a revocation gives, and which signer answered. A delegated responder's own CRLs are judged by one `gcert_crl_check` over all of them. CRLs are checked as RFC 5280 6.3 says, over a set of candidate lists for one certificate: see "CRLs". |
 | `gcert_key_from_pkcs8`, `gcert_key_from_pem`, `gcert_key_sign`, `gcert_key_matches`, `gcert_key_public`, `gcert_x509_verify_signature` | A private key and signing by TLS 1.3 scheme (RSA PKCS#1 and PSS, ECDSA P-256/P-384, Ed25519) with DER ECDSA signatures; the matching verify against a certificate; the key's public half, in the form `gcert_x509_issue` takes. The key is wiped on free and on a failed load; an RSA key is round-tripped at load. |
@@ -90,8 +90,8 @@ together by one `gcert_crl_check`, and then again with the fetched lists.
 A fresh good staple therefore cannot hide a revocation the caller already
 loaded. Signature results are remembered, so the extra cost is at most one
 verification per piece of evidence. **Any usable revoked answer in force
-wins** over every good one; one from stale evidence wins unless a later good
-answer settles it (below). Among several revoked answers one in force wins over
+wins** over every good one, and so does one from stale evidence, which is
+permanent (below). Among several revoked answers one in force wins over
 one from stale evidence, then a permanent one over one that may be lifted, then
 one a complete list states over one on a delta alone, then the
 earliest revocation, then the lesser reason code, then the earlier invalidity date. Among
@@ -137,10 +137,9 @@ else. The rules:
   entry may be a hold, and is not permanent; when it is not, the entry is.
   `permanent` on the result says which. A stale hold is no evidence, since it may have been lifted. A list that is
   not yet valid stays unusable for everything.
-- **Deltas.** A stale complete list's entry is lifted by a fresh delta that
-  qualifies for it and says removeFromCRL. A stale delta's permanent
-  revocation counts beside the complete list it updates, unless a fresh delta
-  at least as new is there; its removeFromCRL lifts nothing, because leaving
+- **Deltas.** A stale delta's permanent revocation counts as a stale list's
+  does, unless the issuer's current complete list, itself or with a fresh delta,
+  is at least as new. Its removeFromCRL lifts nothing, because leaving
   a hold in place is the safe reading of a delta that may itself have been
   overtaken. A delta with no complete list beside it is read as the next
   section says.
@@ -154,26 +153,26 @@ else. The rules:
   a permanent reason counts.
 - **It never makes anything good.** Stale evidence covers no reason and is
   never the reason a certificate is accepted.
-- **A later good answer settles it.** Against evidence in force the rule that
-  any revoked answer wins holds: good means only that no revocation is known
-  (RFC 6960 2.2), and two answers in force that differ leave the refusal. What
-  is stale has had its time, and the question is whether the issuer has spoken
-  since. A good answer in force, from the same authority and as of a later
-  time, says it has. The issuer's lists, its own OCSP responses and those of a
-  responder it delegated are one authority: they answer for the same records.
-  RFC 5280 3.3 keeps a revoked certificate on every list until it has expired,
-  and RFC 6960 2.2 lets no responder call one good, so an issuer that does
-  corrected a mistake, as its next complete list would. A local responder is
-  the caller's own authority and settles only what a local responder said. The
-  time is `as_of`: a response's thisUpdate, "the most recent time at which the
-  status being indicated is known by the responder to have been correct"
-  (RFC 6960 2.4), or the thisUpdate of a list, or of a delta that repeats it.
-  For a good answer from CRLs it is the earliest among the reasons, so one new
-  partition beside old ones settles nothing. An answer as of the same time or an
-  earlier one settles nothing: it may not have known. This compares times and
-  not cRLNumbers, because it asks when the issuer last said something of the
-  certificate, across scopes and formats that share no numbers; numbers still
-  decide which list of one series is the current one (step 4 under "CRLs").
+- **Nothing takes it back.** No conforming authority says good of a
+  certificate it has revoked for good: RFC 5280 3.3 keeps the entry on every
+  list until the certificate has expired, 5.3.1 has removeFromCRL lift only a
+  hold, and RFC 6960 2.2 lets no responder call one good. (A responder may say
+  good of a certificate that has expired, and a list may drop it; a path with an
+  expired certificate is refused before revocation is asked.) So an answer that
+  does say good is an authority contradicting itself, and the refusal stands. To
+  believe the later word instead would make the verdict depend on dates, on
+  which evidence was read first, and on who counts as the same authority. Each
+  of those is a place for a forged delta or an old answer to turn a revocation
+  into an acceptance, and none of them matters when any verified permanent
+  revocation refuses. An authority that revoked by mistake issues another
+  certificate.
+- **The one thing that stands apart is which list is read.** RFC 5280 6.3.3
+  reads the issuer's current list, and a complete list that has verified, that
+  is in force (or kept in force by a verified delta) and that could decide takes
+  the place of the same issuer's, scope's and key's older ones. That is not an
+  answer weighed against another: 3.3 obliges the current list to repeat what the
+  older ones say. Likewise a list and the delta that updates it are one statement
+  (6.3.3 (i) to (k)).
 - **A stale staple is still unsatisfactory** (RFC 6066 section 8), whatever
   it says, with `GCERT_REVOCATION_STALE` as its reason. When it states a
   permanent revocation the certificate is also revoked, which is the more
@@ -205,16 +204,13 @@ revoked all the same. The rules:
 - **It is never good, and covers no reason**, whether or not it names the
   certificate: silence on a delta means unchanged since the base, which nobody
   here has read.
-- **The issuer's later word answers it.** A complete list of the same issuer,
-  scope and key that could decide and has a cRLNumber no less, itself or with
-  the delta that updates it, replaces what the delta says, as it replaces an
+- **The issuer's current list takes its place.** A complete list of the same
+  issuer, scope and key that could decide and has a cRLNumber no less, itself or
+  with the delta that updates it, replaces what the delta says, as it replaces an
   older complete list. A complete list older than the delta does not, even one
-  the delta cannot be combined with because its base is later. (Once the delta
-  is stale, the rule above applies to it too.) A fresh delta
-  with a greater number answers it by naming the certificate with
-  removeFromCRL, or by not naming it when its own base is no later: it must
-  list every change since its base (5.2.4). With a later base, its silence says
-  nothing.
+  the delta cannot be combined with because its base is later. Another delta
+  never does: with no complete list there is no current list for it to be part
+  of, and neither its silence nor its removeFromCRL lifts what is permanent.
 
 `delta_only` on the result and on the outcome says that the revocation reported
 rests on such a delta; it is 0 when a complete list in force, or a delta beside
@@ -286,10 +282,9 @@ evidence about the staple's responder.
 **Fetch targets.** Each certificate left without a usable answer, whether
 unchecked or with nothing but a bad staple, gets a depth-0 target. So does one
 revoked by evidence that ought to be replaced, `stale` or `delta_only`: the
-verdict stands, and the target names what would confirm it or settle it.
-Without one, a caller that fetches only what it is told to would refuse a
-certificate for as long as it kept the old list, whatever its issuer has said
-since. One that another source decided good, or revoked by evidence in force,
+verdict stands, and the target names what would replace it: evidence in force
+that confirms it, or the issuer's newer complete list, which takes the older
+one's place. One that another source decided good, or revoked by evidence in force,
 gets none, even beside a bad staple:
 nothing fetched could change its outcome, and the bad staple is reported
 whatever is fetched (a pending staple's depth-1 target, below, is the one
@@ -333,15 +328,25 @@ force, from every source and for every certificate of the path; the second reads
 what is stale, latest first, and only for a certificate the first did not find
 revoked. In both, what could change nothing is passed over before its signature
 is asked about: a stale list that does not name the certificate for a permanent
-reason, one that a good answer already read settles, and one displaced by a
+reason, and one displaced by a
 later list that has verified. For that last question the key does not matter to
 the answer: a list signed by the same key is displaced, and one signed by any
 other does not count.
 
+*Who may spend it.* Evidence that nothing has verified costs whatever its
+sender chooses. So the staples, the fetched answers, and what lies in the store
+fetched and unverified get at most half of the budget each and three quarters
+together, rounded up. Evidence that has verified costs nothing itself, but a
+response from a delegated responder may still need the responder's certificate
+verified, and an indirect list its issuer's path; the last quarter is always
+there for them, and for what the caller loaded. Half for one source is a
+judgment: an ordinary path's fetched answers, three verifications for each
+certificate, are well within 32.
+
 *What is left unread.* When the budget is spent, evidence whose signature is
 remembered is still read. The rest is looked at without being believed, for one
 thing: does it say that the certificate is revoked, in force for any reason, or
-stale for a permanent one that nothing read settles? `unread` on the outcome
+stale for a permanent one? `unread` on the outcome
 says so. If nothing does, reading it could not have refused the certificate: a
 good answer stands, and without one the certificate is unchecked with
 `GCERT_REVOCATION_LIMIT`. If something does, the certificate is not good, and
@@ -449,41 +454,52 @@ never in the number of lists. Adding a list of an issuer name not yet seen
 costs the same comparisons once, at insertion. The lookup runs under the
 store's mutex.
 
-An entry expires at its nextUpdate plus `GCERT_REVOCATION_SKEW_DEFAULT`,
-or, with no nextUpdate, at its thisUpdate plus
-`GCERT_REVOCATION_MAX_AGE_DEFAULT`; each response key expires at its own
-SingleResponse's time. A lookup passes over an expired entry and
+*Expiry.* Whether evidence is fresh is a check's to say, by its policy. The
+store drops for its age only what no check could read: past its nextUpdate plus
+the longest clock skew, or without one past its thisUpdate plus the longest age
+limit, among the policies it has been told of. Each check tells it its own, under
+the store's lock, before it looks anything up, so there is nothing for a caller
+to remember; `gcert_revstore_serve` does the same when a policy is configured.
+Before the first, the store drops nothing for its age, because what it dropped
+could be what that check needs. (It used to go by the default policy. A
+certificateHold an hour past its list's nextUpdate then revoked from a list in
+hand and not from the same list in the store, under a policy with two days of
+skew.) A lookup passes over an expired entry and
 `gcert_revstore_expire` drops it, unless it states a permanent revocation: a
 list with such an entry, or a response key that says revoked with a permanent
-reason. Those stay until a newer list displaces them, they are evicted, or
-`gcert_revstore_expire` finds that a later list of the same scope, verified by
+reason. Those stay until a newer list displaces them, or until a later list of
+the same scope, or a later response about the same certificate, verified by
 the same key, repeats every permanent revocation on them, so that they can
-never matter again. A check still judges freshness by its own policy, and is
-held to the store's keeping when that is shorter: under a policy with more skew
-than the default, a certificateHold leaves the store before it leaves the
-policy's time. It never remembers that an answer was unavailable, so there is
+never matter again. It never remembers that an answer was unavailable, so there is
 no negative caching: a failed fetch is the caller's to retry.
 
 **Bounds.** The bounds are `GCERT_Limits::max_store_bytes` (256 MiB, the
 DER plus each list's index) and `max_store_entries` (65,536). Room is made in
 this order, each kind least recently used first (a lookup counts as a use):
-expired entries with nothing left to say; expired ones kept for a permanent
-revocation that nothing has verified, the fetched before the loaded; fetched
-ones in force that nothing has verified; expired ones that something has
-verified; fetched ones in force that something has. Loaded entries in force are
-never evicted. When they alone fill the store, adding anything is
-`GCERT_ERR_LIMIT`. Eviction runs only when it can make enough room, so a refused
+expired entries with nothing left to say; fetched ones that nothing has
+verified, first those expired and kept for a permanent revocation, then those in
+force; loaded ones that have expired, state a permanent revocation and never
+verified; fetched ones in force that have verified and state no permanent
+revocation. Eviction runs only when it can make enough room, so a refused
 add evicts nothing.
 
-*Expired evidence holds at most a quarter of either bound.* A certificate's
-issuer may publish a list a day for years, and with partitions no list displaces
-another, so without a share old lists would fill what is empty, and every check
-would read them all. The quarter is a judgment: enough for every issuer's last
-list to outlive a lapse, and never the larger part of the work. Within it, an
-entry that nothing has verified never pushes out one that something has, so a
-flood of forged old lists cannot make the store forget a genuine revocation. An
-evicted list's revocation is forgotten, and the certificate is then again
-unchecked; a caller that must not lose one keeps its lists current.
+*What is never evicted* is a loaded entry in force, and a permanent revocation
+that has verified, expired or not and however large its list. Forgetting one turns
+a revoked certificate into an unchecked one, which soft fail accepts. Nor does
+an entry that has not verified ever push out one that has, so a flood of forged
+lists costs only other unverified lists. The price is that a store can fill up:
+partitions that change their scope with every issue never displace one another.
+Then adding is `GCERT_ERR_LIMIT`, checks still judge what they are handed and
+only do not store it, and `lost` in the store's statistics counts the
+permanent revocations there was no room for. A full store that says so was
+preferred to one that forgets in silence.
+
+*What was fetched is verified first.* `gcert_revstore_add_crl` and
+`gcert_revstore_add_ocsp` authenticate nothing, and are for what the caller
+configured. Lists and responses are fetched over plain HTTP, so a fetched one is
+whatever the network says it is. `gcert_revstore_add_fetched` runs the path check
+over the certificates it was fetched for, as `gcert_revocation_check_path` does,
+and keeps only what that check could use.
 
 *Cost.* A lookup marks each entry it returns, and a path check finds its own
 record of one by a hash, so both are linear in what is returned. The store's
@@ -516,7 +532,7 @@ store's evidence revoke this certificate? **A hit means do a full check; no
 hit is not a verdict.** The answer must never miss, so nothing is
 authenticated and every stored entry not expired counts, as does a
 permanent revocation on an expired one, verified by a
-check or not, and settled by a later answer or not: a list or response loaded after the id was made is seen at
+check or not: a list or response loaded after the id was made is seen at
 once. A CRL hits when it lists the serial with any reason but
 removeFromCRL (a certificateHold included; removeFromCRL neither hits nor
 lifts another list's entry) and either its issuer name has the id's digest
