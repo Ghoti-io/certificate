@@ -5099,6 +5099,70 @@ TEST(RevPath, ASeparateCrlKeyCertifiedAboveTheIssuerIsAskedAboutFromTheStore) {
   }
 }
 
+/* A revoked CA, x, certifies a key under the name of another CA, or of the leaf's
+ * CRL issuer, and that key signs a list without the revoked leaf. The status of a
+ * list's signer is asked for, and here x's list calls it good; that of the CAs
+ * above the signer is not. So:
+ * - On a path that is checked whole, x is one of the certificates in question, and
+ *   the path is refused once x is known to be revoked.
+ * - The accepted cases are the documented behavior. The pool is the application's
+ *   choice, so nobody else can put the rogue certificate there. With only the leaf
+ *   in scope nobody asks about x at all, and x could as well issue a new leaf. */
+TEST(RevPath, AKeyThatARevokedCaNamedLikeAnotherCallsALeafGood) {
+  World w;
+  const pki::Key kX = pki::key(0x61);
+  const pki::Key kRogue = pki::key(0x62);
+  const Bytes x = pki::raw_cert(pki::name("x"), pki::name("root"), kX, kRootKey, {pki::ca_extension()}, 12);
+  for (int which = 0; which < 64; which++) {
+    const bool on_path = (which & 1) != 0;
+    const bool indirect = (which & 2) != 0;
+    const bool leaf_only = (which & 4) != 0;
+    const bool hard = (which & 8) != 0;
+    const bool fetched = (which & 16) != 0;
+    const bool x_known = (which & 32) != 0;    /* the root's list, which revokes x */
+    SCOPED_TRACE(::testing::Message() << (on_path ? "path" : "pool") << (indirect ? " indirect" : " direct")
+                                      << (leaf_only ? " leaf only" : "") << (hard ? " hard" : " soft")
+                                      << (fetched ? " fetched" : "") << (x_known ? " x known revoked" : ""));
+    const std::string name = indirect ? "ica" : "ca";
+    const Bytes rogue = pki::raw_cert(pki::name(name), pki::name("x"), kRogue, kX, {pki::ca_extension()}, 13);
+    PathRun r;
+    if (on_path) {   /* the CA's own key, which is public, certified again below the rogue */
+      r.path = {indirect ? w.indirect_leaf : w.leaf, pki::raw_cert(pki::name("ca"), pki::name(name), kCaKey,
+                    kRogue, {pki::ca_extension()}, 14), rogue, x, w.root};
+    } else {
+      r.path = {indirect ? w.indirect_leaf : w.leaf, w.ca, w.root};
+      r.pool = {rogue, x};
+    }
+    r.policy.soft_fail = hard ? 0 : 1;
+    r.scope = leaf_only ? GCERT_SCOPE_LEAF : GCERT_SCOPE_PATH;
+    IndirectList l;
+    l.from = kNow - 3600;
+    l.to = kNow + kDay;
+    l.signer = kRogue;
+    std::vector<Bytes> lists{crlb::build(list_of(name, kRogue)), crlb::build(list_of("x", kX))};
+    if (indirect) {
+      lists.push_back(l.der());
+    }
+    if (x_known) {
+      lists.push_back(root_list({crlb::entry(12, 1)}));
+    }
+    for (const Bytes & der : lists) {
+      if (!fetched) {
+        r.load_crl(der);
+        continue;
+      }
+      for (size_t at = 0; at + 1 < r.path.size(); at++) {
+        r.fetched.push_back(fetched_crl(at, der));
+      }
+    }
+    const GCERT_PathVerdict unknown = hard ? GCERT_PATH_UNCHECKED_HARD : GCERT_PATH_UNCHECKED_SOFT;
+    EXPECT_EQ(r.go().verdict, leaf_only ? GCERT_PATH_CHECKED
+                              : !x_known ? unknown
+                              : on_path ? GCERT_PATH_REVOKED : GCERT_PATH_CHECKED);
+    EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+  }
+}
+
 /* The status of a CRL issuer comes from lists whose own signer is asked nothing:
  * the check goes one level down and no further. Such a list decides there, and
  * takes the place of no other in the store, whichever way it came. */

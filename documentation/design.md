@@ -83,6 +83,19 @@ caller whose CAs publish no status for intermediates, and is documented as
 not meeting those sections. The anchor is trusted input (RFC 5280 6.1) and
 is never checked, even when a list revokes it.
 
+**What a revoked CA can still do.** A list's signer is asked about, and the CAs
+above the signer are not (step 7 of the CRL rules). So a revoked CA can certify a
+key under the name of another CA of the same anchor, or of a leaf's CRL issuer, and
+a list signed with that key calls a revoked leaf good, under hard fail too. The rogue
+certificate can reach the check in two ways. One is the pool, in either scope: it is
+to hold only certificates that the application chose for this purpose, never
+ones a peer sent. The other is the peer's own path, below the revoked CA. With the
+whole path in scope that CA is itself checked: known to be revoked, the path is
+refused, and with no status it is unchecked, as any other. Under
+`GCERT_SCOPE_LEAF` nobody asks about it and the leaf is good. No rule stands
+against that, since such a CA could as well issue a new leaf; a caller to whom it
+matters uses the whole path.
+
 **Every local source is evaluated, and none stops the others.** The staple,
 each response the store holds for the certificate, and each fetched
 response are checked by `gcert_ocsp_check`. The store's CRLs are read

@@ -1071,6 +1071,12 @@ typedef enum GCERT_RevocationScope {
    * The leaf only. This does **not** meet NIST SP 800-52r2 3.5.1 or 4.5.1;
    * it is for callers whose CAs publish no status for intermediates. The
    * intermediates are reported ::GCERT_OUTCOME_NOT_CHECKED.
+   *
+   * **A revoked CA on the path is not noticed**, under hard fail too, and it
+   * can vouch for any leaf below it: it can issue a new one, or certify a key
+   * under the name of the CA that a revoked leaf's list comes from, which then
+   * signs a list without that leaf. Use ::GCERT_SCOPE_PATH where that
+   * matters.
    */
   GCERT_SCOPE_LEAF
 } GCERT_RevocationScope;
@@ -1169,6 +1175,13 @@ typedef struct GCERT_RevocationCheck {
    * CRL's issuer, or a CA's other CRL-signing key. NULL only when
    * @p pool_count is 0. With the path's non-anchor certificates, at most
    * GCERT_Limits::max_chain_pool.
+   *
+   * **Only certificates that the application chose for this purpose, never
+   * ones that a peer sent.** The check asks for the status of a list's signer,
+   * and not for that of the CAs above the signer, in either scope. So a revoked
+   * CA under the same anchor can certify a key under another CA's name, and with
+   * that certificate and its own in the pool a list signed with the key makes a
+   * revoked leaf of the other CA good, under hard fail too.
    */
   const void * const * pool;
   const size_t * pool_lens;
