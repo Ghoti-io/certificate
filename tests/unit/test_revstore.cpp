@@ -15,6 +15,7 @@
 #include "test_helpers.h"
 #include "ocsp_build.h"
 #include "crl_build.h"
+#include "work_ratio.h"
 
 #include "../../src/revocation/store_int.h"
 
@@ -548,6 +549,17 @@ TEST(RevStore, AStaleListIsKeptForItsPermanentRevocations) {
   Store o;
   ASSERT_EQ(o.add_crl(crlb::build(odd), GCERT_STORE_LOADED, &stored), GCERT_OK);
   EXPECT_EQ(stored, 0);
+  /* Nor one that cannot be read whole: an entry with such an extension, and a
+   * certificateIssuer on a list that is not an indirect one. */
+  crlb::Entry strange = crlb::entry(9);
+  strange.extra = {crlb::unknown_ext(true)};
+  crlb::Entry foreign = crlb::entry(9);
+  foreign.cert_issuer = crlb::names({pki::gn_dir(pki::name("other"))});
+  for (const crlb::Entry & e : {strange, foreign}) {
+    ASSERT_EQ(o.add_crl(list_no("ca", 1, {crlb::entry(5, 1), e}, 2), GCERT_STORE_LOADED, &stored),
+        GCERT_OK);
+    EXPECT_EQ(stored, 0);
+  }
 }
 
 /* A delta states a permanent revocation by itself, so it is kept for that by
@@ -578,7 +590,7 @@ TEST(RevStore, AStaleAnswerIsKeptForAStatedPermanentReason) {
   int stored = -1;
   for (int code : {-1, 0, 1, 5, 6, 8}) {
     SCOPED_TRACE(code);
-    const int kept = code == 0 || code == 1 || code == 5;
+    const int kept = code == 1 || code == 5;
     ocspb::Response r = w.about(w.leaf.x);
     r.singles[0].status = GCERT_OCSP_REVOKED;
     r.singles[0].reason = code;
@@ -604,54 +616,220 @@ TEST(RevStore, AStaleAnswerIsKeptForAStatedPermanentReason) {
 TEST(RevStore, WhatHasExpiredNeverPushesOutWhatIsInForce) {
   GCERT_Limits lim;
   gcert_limits_default(&lim);
-  lim.max_store_entries = 3;
+  lim.max_store_entries = 12;
   int stored = -1;
   auto old = [](int i) {
     return list_no("old" + std::to_string(i), 1, {crlb::entry(5, 1)}, 2);
   };
   auto now = [](int i) { return list_no("now" + std::to_string(i), 1, {}, 0); };
-  /* Any number of stale lists stays within the bound, the oldest leaving
-   * first, loaded or not. */
+  /* Any number of stale lists holds a quarter of the store, though the rest
+   * is empty: fetched ones leave first, then the least recently used. */
   Store st(&lim);
   for (int i = 0; i < 20; i++) {
     ASSERT_EQ(st.add_crl(old(i), i % 2 ? GCERT_STORE_LOADED : GCERT_STORE_FETCHED, &stored),
         GCERT_OK);
     EXPECT_EQ(stored, 1);
     EXPECT_LE(st.stats().entries, 3u);
+    EXPECT_EQ(st.stats().expired, st.stats().entries);
   }
   EXPECT_EQ(st.stats().evicted, 17u);
   EXPECT_EQ(st.crls("old19").size(), 1u);
-  EXPECT_EQ(st.crls("old16").size(), 0u);
-  /* One in force, fetched or loaded, takes a stale one's place, and a stale
-   * one never takes its. */
-  ASSERT_EQ(st.add_crl(now(0), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  ASSERT_EQ(st.add_crl(now(1), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  EXPECT_EQ(st.crls("old19").size(), 1u) << "the most recently used of the stale";
-  ASSERT_EQ(st.add_crl(old(20), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  EXPECT_EQ(st.crls("old19").size(), 0u);
-  ASSERT_EQ(st.add_crl(now(2), GCERT_STORE_FETCHED, &stored), GCERT_OK);
-  EXPECT_EQ(st.crls("old20").size(), 0u);
+  EXPECT_EQ(st.crls("old17").size(), 1u);
+  EXPECT_EQ(st.crls("old16").size(), 0u) << "fetched";
+  /* What is in force has the other three quarters, and then the stale ones'
+   * room; a stale one never takes its. */
+  for (int i = 0; i < 9; i++) {
+    ASSERT_EQ(st.add_crl(now(i), GCERT_STORE_LOADED, &stored), GCERT_OK);
+  }
+  EXPECT_EQ(st.stats().expired, 3u);
+  for (int i = 9; i < 12; i++) {
+    ASSERT_EQ(st.add_crl(now(i), GCERT_STORE_LOADED, &stored), GCERT_OK);
+  }
+  EXPECT_EQ(st.stats().expired, 0u);
   EXPECT_EQ(st.add_crl(old(21), GCERT_STORE_LOADED, &stored), GCERT_ERR_LIMIT);
   EXPECT_EQ(stored, 0);
-  for (int i = 0; i < 3; i++) {
-    EXPECT_EQ(st.crls("now" + std::to_string(i)).size(), 1u) << i;
+  EXPECT_EQ(st.stats().loaded, 12u);
+  /* The share of the bytes the same, except that one is always let stay. */
+  GCERT_Limits by;
+  gcert_limits_default(&by);
+  Store one;
+  ASSERT_EQ(one.add_crl(old(0), GCERT_STORE_LOADED, &stored), GCERT_OK);
+  const size_t each = one.stats().bytes;
+  for (size_t quarters : {2u, 8u, 12u}) {
+    by.max_store_bytes = static_cast<uint32_t>(quarters * each + 40);
+    Store bs(&by);
+    for (int i = 0; i < 9; i++) {
+      ASSERT_EQ(bs.add_crl(old(i), GCERT_STORE_LOADED, &stored), GCERT_OK) << quarters;
+    }
+    EXPECT_EQ(bs.stats().entries, std::max<size_t>(1, quarters / 4)) << quarters;
   }
-  /* An expired list with nothing left to say goes before one that still
-   * revokes, whichever was used last. */
-  Store mix(&lim);
+  /* Entries that expire where they are held come down to the share when next
+   * looked at, those with nothing left to say first. */
+  Store aged(&lim);
   const int64_t then = kNow + 30 * kDay;
-  ASSERT_EQ(mix.add_crl(list_no("lasting", 1, {crlb::entry(5, 1)}, 0), GCERT_STORE_LOADED,
-      &stored), GCERT_OK);
-  ASSERT_EQ(mix.add_crl(now(0), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  ASSERT_EQ(mix.add_crl(now(1), GCERT_STORE_LOADED, &stored), GCERT_OK);
-  crlb::Crl later = ca_list(1);
-  later.this_update = then - 3600;
-  later.next_update = then + kDay;
-  Bytes der = crlb::build(later);
-  ASSERT_EQ(gcert_revstore_add_crl(mix.s, der.data(), der.size(), GCERT_STORE_LOADED, then,
-      &stored), GCERT_OK);
-  EXPECT_EQ(mix.crls("lasting", then).size(), 1u);
-  EXPECT_EQ(mix.stats().entries, 3u);
+  for (int i = 0; i < 6; i++) {
+    ASSERT_EQ(aged.add_crl(list_no("lasting" + std::to_string(i), 1, {crlb::entry(5, 1)}, 0),
+        GCERT_STORE_LOADED, &stored), GCERT_OK);
+    ASSERT_EQ(aged.add_crl(now(i), GCERT_STORE_LOADED, &stored), GCERT_OK);
+  }
+  EXPECT_EQ(aged.stats().entries, 12u);
+  EXPECT_EQ(aged.crls("lasting5", then).size(), 1u);
+  EXPECT_EQ(aged.crls("lasting2", then).size(), 0u);
+  EXPECT_EQ(aged.stats().entries, 3u);
+}
+
+/* Who makes room for whom: a verified list outlives an unverified one of its
+ * age, and one in force that nothing has verified goes before an expired one
+ * that something has. */
+TEST(RevStore, WhatWasVerifiedOutlivesWhatWasNot) {
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  lim.max_store_entries = 8;
+  unsigned char k[32];
+  std::memset(k, 1, sizeof k);
+  int stored = -1;
+  auto old = [](int i) {
+    return list_no("old" + std::to_string(i), 1, {crlb::entry(5, 1)}, 2);
+  };
+  Store st(&lim);
+  std::vector<GCERT_RevEntry *> held;
+  for (int i = 0; i < 2; i++) {
+    gcert_revstore_memo_put(st.s, add_held(st.s, old(i), GCERT_STORE_FETCHED, held), k, 1, kNow);
+  }
+  /* The share is full of verified lists: an unverified one does not get in,
+   * a verified one does. */
+  EXPECT_EQ(st.add_crl(old(2), GCERT_STORE_LOADED, &stored), GCERT_ERR_LIMIT);
+  gcert_revstore_memo_put(st.s, add_held(st.s, old(3), GCERT_STORE_FETCHED, held), k, 1, kNow);
+  EXPECT_EQ(st.crls("old0").size(), 0u);
+  EXPECT_EQ(st.crls("old1").size(), 1u);
+  EXPECT_EQ(st.crls("old3").size(), 1u);
+  /* A signature that failed is no verification. */
+  gcert_revstore_memo_put(st.s, add_held(st.s, old(4), GCERT_STORE_FETCHED, held), k, 0, kNow);
+  EXPECT_EQ(st.crls("old1").size(), 0u);
+  ASSERT_EQ(st.add_crl(old(5), GCERT_STORE_LOADED, &stored), GCERT_OK);
+  EXPECT_EQ(st.crls("old4").size(), 0u);
+  EXPECT_EQ(st.crls("old3").size(), 1u);
+  /* Full: the unverified expired one goes, then the unverified fetched one in
+   * force, then the verified expired one, then verified fetched ones. */
+  auto fresh = [](int i) { return list_no("now" + std::to_string(i), 1, {}, 0); };
+  for (int i = 0; i < 6; i++) {
+    GCERT_RevEntry * e = add_held(st.s, fresh(i), GCERT_STORE_FETCHED, held);
+    if (i != 5) {
+      gcert_revstore_memo_put(st.s, e, k, 1, kNow);
+    }
+  }
+  const char * order[] = {"old5", "now5", "old3", "now0", "now1"};
+  EXPECT_EQ(st.stats().entries, 8u);
+  for (int i = 0; i < 5; i++) {
+    if (i < 3) {  /* looking at one makes it the last used of its kind */
+      EXPECT_EQ(st.crls(order[i]).size(), 1u) << i;
+    }
+    ASSERT_EQ(st.add_crl(fresh(10 + i), GCERT_STORE_LOADED, &stored), GCERT_OK);
+    EXPECT_EQ(st.crls(order[i]).size(), 0u) << i;
+    EXPECT_EQ(st.stats().entries, 8u) << i;
+  }
+  gcert_revstore_unref(st.s, held.data(), held.size());
+}
+
+/* An expired list whose permanent revocations are all on a later one of its
+ * scope and key can never matter again. */
+TEST(RevStore, ExpireDropsWhatALaterListRepeats) {
+  unsigned char k[32];
+  unsigned char other[32];
+  std::memset(k, 0x40, sizeof k);
+  const crlb::Entry five = crlb::entry(5, 1);
+  struct Case {
+    const char * what;
+    std::vector<Bytes> lists;
+    size_t dropped;
+  };
+  const Case cases[] = {
+      {"the same list again", {list_no("ca", 1, {five}, 4), list_no("ca", 2, {five}, 2)}, 1},
+      {"thirty of them", [&] {
+         std::vector<Bytes> v;
+         for (int i = 0; i < 30; i++) {
+           v.push_back(list_no("ca", 1 + i, {five, crlb::entry(100 + i, 6)}, 40 - i));
+         }
+         return v;
+       }(), 29},
+      {"one more revocation", {list_no("ca", 1, {five}, 4),
+          list_no("ca", 2, {five, crlb::entry(9)}, 2)}, 1},
+      {"one fewer", {list_no("ca", 1, {five, crlb::entry(9)}, 4), list_no("ca", 2, {five}, 2)}, 0},
+      {"a hold in its place", {list_no("ca", 1, {five, crlb::entry(9)}, 4),
+          list_no("ca", 2, {five, crlb::entry(9, 6)}, 2)}, 0},
+      {"another issuer", {list_no("ca", 1, {five}, 4), list_no("cb", 2, {five}, 2)}, 0},
+      {"a delta", {list_no("ca", 1, {five}, 4), list_no("ca", 2, {five}, 2, 1)}, 0},
+      {"deltas of one base", {list_no("ca", 2, {five}, 4, 1), list_no("ca", 3, {five}, 2, 1)}, 1},
+      {"deltas of two bases", {list_no("ca", 2, {five}, 4, 1), list_no("ca", 3, {five}, 2, 2)}, 0},
+      {"equal numbers", {list_no("ca", 2, {five}, 4), list_no("ca", 2, {five}, 2)}, 0},
+  };
+  for (const Case & c : cases) {
+    for (int keys = 0; keys < 4; keys++) {
+      SCOPED_TRACE(::testing::Message() << c.what << " " << keys);
+      Store st;
+      std::vector<GCERT_RevEntry *> held;
+      for (size_t i = 0; i < c.lists.size(); i++) {
+        GCERT_RevEntry * e = add_held(st.s, c.lists[i], GCERT_STORE_LOADED, held);
+        /* All by one key; the first unverified; the first by another, whose
+         * bytes are the greater or the lesser. */
+        if (keys == 0 || i != 0) {
+          gcert_revstore_memo_put(st.s, e, k, 1, kNow);
+        } else if (keys >= 2) {
+          std::memset(other, keys == 2 ? 0x41 : 0x3f, sizeof other);
+          gcert_revstore_memo_put(st.s, e, other, 1, kNow);
+        }
+      }
+      ASSERT_EQ(st.stats().entries, c.lists.size());
+      size_t want = c.dropped - (keys != 0 && c.dropped != 0 ? 1 : 0);
+      EXPECT_EQ(gcert_revstore_expire(st.s, kNow), want);
+      EXPECT_EQ(st.stats().entries, c.lists.size() - want);
+      EXPECT_EQ(st.stats().expired, c.lists.size() - want);
+      EXPECT_EQ(gcert_revstore_expire(st.s, kNow), 0u) << "nothing more";
+      gcert_revstore_unref(st.s, held.data(), held.size());
+    }
+  }
+}
+
+/* A lookup, and asking what is remembered of each entry it returned, costs in
+ * proportion to the entries, also when each is a partition of its own that has
+ * expired. */
+TEST(RevStore, ALookupIsLinearInTheListsItReturns) {
+  unsigned char k[32];
+  std::memset(k, 1, sizeof k);
+  const size_t n = 400;
+  std::map<size_t, Store> stores;
+  for (size_t size : {n, 8 * n}) {
+    Store & st = stores[size];
+    for (size_t i = 0; i < size; i++) {
+      crlb::Crl c = ca_list(1);
+      crlb::Idp idp;
+      idp.name = crlb::full({pki::gn_uri("http://ca.example/" + std::to_string(i))});
+      c.extensions.push_back(crlb::idp_ext(idp));
+      c.entries = {crlb::entry(5, 1)};
+      c.this_update = kNow - 3 * kDay;
+      c.next_update = kNow - 2 * kDay;
+      std::vector<GCERT_RevEntry *> held;
+      gcert_revstore_memo_put(st.s, add_held(st.s, crlb::build(c), GCERT_STORE_LOADED, held), k,
+          1, kNow);
+      gcert_revstore_unref(st.s, held.data(), held.size());
+    }
+    ASSERT_EQ(st.stats().entries, size);
+  }
+  Bytes name = pki::name("ca");
+  const unsigned char * names[2] = {name.data(), name.data()};
+  size_t lens[2] = {name.size(), name.size()};
+  EXPECT_LT(work_ratio([&](size_t size) {
+    GCERT_RevocationStore * s = stores[size].s;
+    GCERT_RevEntry ** e = nullptr;
+    size_t got = 0;
+    int ok = 0;
+    ASSERT_EQ(gcert_revstore_find_crls(s, names, lens, 2, kNow, &e, &got), GCERT_OK);
+    ASSERT_EQ(got, size) << "each once, though its issuer is asked for twice";
+    for (size_t i = 0; i < got; i++) {
+      ASSERT_EQ(gcert_revstore_memo_get(s, e[i], k, kNow, &ok), 1);
+    }
+    gcert_revstore_release(s, e, got);
+  }, n), kLinearRatio);
 }
 
 namespace {
@@ -678,6 +856,50 @@ TEST(RevStore, OnlyAListInForceSupersedes) {
   early.next_update = kNow + 3 * kDay;
   crlb::Crl odd = ca_list(2);
   odd.extensions.push_back(crlb::unknown_ext(true));
+  crlb::Crl odd_entry = ca_list(2);
+  crlb::Entry strange = crlb::entry(9);
+  strange.extra = {crlb::unknown_ext(true)};
+  odd_entry.entries = {strange};
+  crlb::Entry foreign = crlb::entry(9);
+  foreign.cert_issuer = crlb::names({pki::gn_dir(pki::name("other"))});
+  crlb::Crl skewed = ca_list(2);
+  skewed.this_update = kNow + 1;
+  crlb::Crl just_past = ca_list(2);
+  just_past.next_update = kNow - 1;
+  crlb::Crl open_ended = ca_list(2);
+  open_ended.next_update = 0;
+  auto scoped = [](Bytes extension, uint64_t number, bool stale_delta) {
+    crlb::Crl c = ca_list(number);
+    c.extensions.push_back(extension);
+    if (stale_delta) {
+      c.extensions.push_back(crlb::delta_ext(1));
+      c.entries = {crlb::entry(5, 1)};
+      c.this_update = kNow - 3 * kDay;
+      c.next_update = kNow - 2 * kDay;
+    }
+    return crlb::build(c);
+  };
+  crlb::Idp ca_only;
+  ca_only.only_ca = true;
+  const Bytes idp = crlb::idp_ext(ca_only);
+  const Bytes key_id = crlb::aki_ext(Bytes(20, 7));
+  /* An indirect list, number 2 over number 1, that enters serial 9 under the
+   * issuer "other" and again under @p second. */
+  auto indirect = [&](uint64_t number, const Bytes & second) {
+    crlb::Crl c = ca_list(number);
+    crlb::Idp i;
+    i.indirect = true;
+    c.extensions.push_back(crlb::idp_ext(i));
+    c.entries = named;
+    if (number == 2) {
+      crlb::Entry one = crlb::entry(9);
+      one.cert_issuer = crlb::names({pki::gn_dir(pki::name("other"))});
+      crlb::Entry two = crlb::entry(9);
+      two.cert_issuer = second;
+      c.entries = {one, two};
+    }
+    return crlb::build(c);
+  };
   struct Case {
     const char * what;
     Bytes older;
@@ -694,6 +916,27 @@ TEST(RevStore, OnlyAListInForceSupersedes) {
       {"stale over fresh", list_no("ca", 1, named, 0), list_no("ca", 2, named, 2), F, F, 2},
       {"not yet valid", list_no("ca", 1, named, 0), crlb::build(early), F, F, 2},
       {"critical extension", list_no("ca", 1, named, 0), crlb::build(odd), F, F, 2},
+      {"critical entry extension", list_no("ca", 1, named, 0), crlb::build(odd_entry), F, F, 2},
+      {"certificateIssuer, not indirect", list_no("ca", 1, named, 0),
+          list_no("ca", 2, {foreign}, 0), F, F, 2},
+      {"a certificate twice", list_no("ca", 1, named, 0),
+          list_no("ca", 2, {crlb::entry(9), crlb::entry(9)}, 0), F, F, 2},
+      {"one serial of two issuers", indirect(1, {}),
+          indirect(2, crlb::names({pki::gn_dir(pki::name("third"))})), F, F, 1},
+      {"a certificate twice, its issuer written two ways", indirect(1, {}),
+          indirect(2, crlb::names({pki::gn_uri("http://ca.example/"),
+              pki::gn_dir(pki::name("other"))})), F, F, 2},
+      {"in force by a skew only", list_no("ca", 1, named, 0), crlb::build(skewed), F, F, 2},
+      {"still in force by a skew only", list_no("ca", 1, named, 0), crlb::build(just_past), F, F,
+          2},
+      {"in force by an age limit only", list_no("ca", 1, named, 0), crlb::build(open_ended), F, F,
+          2},
+      {"a stale delta, a complete list of another scope", scoped(idp, 2, true),
+          list_no("ca", 3, {}, 0), F, F, 2},
+      {"... of its scope", scoped(idp, 2, true), scoped(idp, 3, false), F, F, 1},
+      {"a stale delta, a complete list of another key identifier", scoped(key_id, 2, true),
+          list_no("ca", 3, {}, 0), F, F, 2},
+      {"... of its key identifier", scoped(key_id, 2, true), scoped(key_id, 3, false), F, F, 1},
       {"fetched over loaded", list_no("ca", 1, named, 0), list_no("ca", 2, {}, 0), L, F, 2},
       {"fetched over a stale loaded", list_no("ca", 1, named, 2), list_no("ca", 2, {}, 0), L, F,
           1},
@@ -1108,7 +1351,7 @@ TEST(RevStore, AFailedGrowthKeepsTheSmallerTable) {
     } while (false);
     EXPECT_TRUE(live.blocks.empty()) << at;
   }
-  EXPECT_EQ(survived, 2u) << "the name table's growth and the digest table's";
+  EXPECT_EQ(survived, 3u) << "the name table's growth, the digest table's and the scope table's";
 
   /* The serial table: 65 SingleResponses in one response. */
   ocspb::Response resp = w.about(w.leaf.x);

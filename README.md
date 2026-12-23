@@ -210,7 +210,7 @@ There is a small program for each format in [`examples/`](examples).
   download revocation lists and OCSP responses. A revocation check with no
   usable answer refuses the certificate unless you set `soft_fail`. Even with it
   set, a revoked certificate is refused, and so is one that an expired list says
-  was revoked for good.
+  was revoked for good, unless its issuer has said since that it is good.
 - **Say what the certificate is for.** Pass a purpose such as
   `GCERT_X509_EKU_SERVER_AUTH`. With 0, a certificate issued for e-mail passes
   as a server's.

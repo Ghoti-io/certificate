@@ -52,6 +52,13 @@ typedef struct GCERT_CrlEntry {
   size_t issuer_len;
   int has_cert_issuer;            /* this entry carries certificateIssuer itself */
   int critical_unknown;           /* it carries a critical extension not understood */
+  /* It revokes, and nothing lifts it: a reason other than certificateHold and
+   * removeFromCRL, or none (or unspecified, which RFC 5280 5.3.1 says to leave
+   * out), which is a revocation for an unspecified reason. But a list with
+   * onlySomeReasons lists only certificates revoked for those (5.2.5), so
+   * there an absent reason is one of them, and not permanent when
+   * certificateHold is among them, alone or beside others. */
+  int permanent;
   size_t at;                      /* its offset in GCERT_Crl::revoked */
 } GCERT_CrlEntry;
 
@@ -61,12 +68,12 @@ typedef struct GCERT_CrlEntry {
 GCERT_Result gcert_crl_entry_next(const GCERT_Crl * crl, size_t * cursor,
     const unsigned char ** carry, size_t * carry_len, GCERT_CrlEntry * out);
 
-/* Whether a revocation for @p reason (a CRLReason, or
- * GCERT_REVOCATION_NO_REASON) is permanent, so that it still holds once the
+/* Whether @p reason (a CRLReason, or GCERT_REVOCATION_NO_REASON) by itself
+ * says that a revocation is permanent, so that it still holds once the
  * evidence for it is stale. RFC 5280 defines two reasons that are not:
  * certificateHold, which a CA may lift, and removeFromCRL, which is the
- * lifting. A CRL entry with no reasonCode is a revocation for an unspecified
- * reason (5.3.1), which cannot be lifted. */
+ * lifting. No reason, and unspecified (0), say nothing by themselves: for an
+ * entry on a CRL, GCERT_CrlEntry::permanent decides with the list's scope. */
 int gcert_crl_reason_permanent(int reason);
 
 /** What a lookup found, and what the walk saw on the way. */
@@ -92,18 +99,37 @@ GCERT_Result gcert_crl_lookup(const GCERT_Crl * crl, const GCERT_CrlIndex * inde
  * for any issuer: 1 when an entry for that serial, with any reason but
  * removeFromCRL (8), is in a certificateIssuer group, or in the list's own
  * issuer's group when @p list_issuer. With @p permanent_only (a stale list),
- * only a gcert_crl_reason_permanent entry counts. One binary search per
+ * only a permanent entry counts. One binary search per
  * group. Without a usable index, 1. */
 int gcert_crl_index_may_list(const GCERT_Crl * crl, const GCERT_CrlIndex * index,
     int list_issuer, int permanent_only, const unsigned char * serial, size_t serial_len);
 
-/* Whether any entry of the indexed list is a permanent revocation, and none
- * carries a critical extension not understood, so that the list still says
- * something once it is stale. 0 for NULL. */
-int gcert_crl_index_has_permanent(const GCERT_CrlIndex * index);
+/* Whether @p crl's entries can be used, by what a walk over all of them saw:
+ * no critical extension not understood, and no certificateIssuer unless the
+ * list is indirect (RFC 5280 5.3.3). The one rule for the check, which asks it
+ * of a lookup, and the store, which asks it of an index. */
+int gcert_crl_entries_usable(const GCERT_Crl * crl, int critical_unknown, int cert_issuer_seen);
 
-/* Whether any entry of the indexed list is a certificateHold. 0 for NULL. */
-int gcert_crl_index_has_hold(const GCERT_CrlIndex * index);
+/* Whether @p crl, its times and its signature apart, could decide for every
+ * certificate: no critical extension not understood, its entries usable, and
+ * no certificate entered twice, which the lookup refuses for that certificate.
+ * What the store asks of a list before it lets it remove another; it does not
+ * know which certificate will be asked about, so where it cannot tell (two
+ * issuers' entries past a bound of comparisons) the answer is 0, and a check
+ * reads both lists. 0 without an index. */
+int gcert_crl_index_could_decide(const GCERT_Crl * crl, const GCERT_CrlIndex * index);
+
+/* Whether @p crl still says something once it is stale: some entry is
+ * permanent, and the list and its entries are usable. 0 without an index. */
+int gcert_crl_index_states_permanent(const GCERT_Crl * crl, const GCERT_CrlIndex * index);
+
+/* Whether any entry of the indexed list revokes and is not permanent. 0 for
+ * NULL. */
+int gcert_crl_index_has_liftable(const GCERT_CrlIndex * index);
+
+/* Whether every permanent entry of @p index is also one of @p later's, under
+ * the same issuer, by bytes. One pass over both. */
+int gcert_crl_index_repeats(const GCERT_CrlIndex * index, const GCERT_CrlIndex * later);
 
 /* Whether the delta @p d updates the complete list @p l as far as their
  * extensions say (RFC 5280 6.3.3 (c)): the same issuingDistributionPoint and

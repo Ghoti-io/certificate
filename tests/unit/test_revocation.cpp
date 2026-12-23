@@ -1258,11 +1258,12 @@ TEST(Ocsp6960, AStaleAnswerRevokesOnlyForAStatedPermanentReason) {
   r.singles[0].this_update = kNow - 3 * kDay;
   r.singles[0].next_update = kNow - 2 * kDay;
   /* No reason may hide a hold: a responder need not send one (RFC 6960
-   * 4.2.1), and answers a certificate never issued with a hold (2.2). */
+   * 4.2.1), and answers a certificate never issued with a hold (2.2).
+   * unspecified (0) says no more than that. */
   for (int code : {-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 10}) {
     r.singles[0].reason = code;
     GCERT_Revocation out = check(w, r);
-    if (code == -1 || code == 6 || code == 8) {
+    if (code <= 0 || code == 6 || code == 8) {
       EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE) << code;
       EXPECT_EQ(out.reason, GCERT_REVOCATION_STALE) << code;
       EXPECT_EQ(out.stale, 0) << code;
@@ -1321,8 +1322,15 @@ TEST(Ocsp6960, AStaleAnswerRevokesOnlyForAStatedPermanentReason) {
   x.singles[0].has_next = false;
   x.singles[0].reason = -1;
   EXPECT_EQ(check(w, x, &opt).reason, GCERT_REVOCATION_STALE);
+  /* It stopped counting when it was issued, and says so. */
+  EXPECT_EQ(check(w, x, &opt).expires, x.singles[0].this_update);
   x.singles[0].reason = 1;
   EXPECT_EQ(check(w, x, &opt).stale, 1);
+  EXPECT_EQ(check(w, x, &opt).expires, x.singles[0].this_update);
+  /* Issued ahead of this clock, within the skew: not after the check. */
+  x.singles[0].this_update = kNow + 60;
+  EXPECT_EQ(check(w, x, &opt).stale, 1);
+  EXPECT_EQ(check(w, x, &opt).expires, kNow);
 }
 
 TEST(Ocsp6960, CriticalSingleExtensionOnlyOnTheAnswer) {
@@ -1479,6 +1487,29 @@ TEST(RevocationVerdict, TheDecisionIsMadeInOnePlace) {
   EXPECT_EQ(gcert_revocation_verdict(nullptr, 1, &hard), GCERT_ERR_INVALID);
 }
 
+TEST(RevocationVerdict, ALaterGoodAnswerSettlesOnlyAStaleRevocation) {
+  for (int stale = 0; stale < 2; stale++) {
+    for (int64_t later : {-1, 0, 1}) {
+      for (int locals = 0; locals < 4; locals++) {
+        GCERT_Revocation revoked = evidence(GCERT_REVOCATION_REVOKED, GCERT_REVOCATION_NONE);
+        GCERT_Revocation good = evidence(GCERT_REVOCATION_GOOD, GCERT_REVOCATION_NONE);
+        revoked.stale = stale;
+        revoked.as_of = 1000;
+        good.as_of = 1000 + later;
+        good.signer = locals & 1 ? GCERT_OCSP_SIGNER_LOCAL : GCERT_OCSP_SIGNER_ISSUER;
+        revoked.signer = locals & 2 ? GCERT_OCSP_SIGNER_LOCAL : GCERT_OCSP_SIGNER_ISSUER;
+        const bool one_authority = locals == 0 || locals == 3;
+        const GCERT_Result want = stale && later == 1 && one_authority ? GCERT_OK : GCERT_ERR_MISMATCH;
+        GCERT_Revocation both[2] = {revoked, good};
+        GCERT_Revocation turned[2] = {good, revoked};
+        SCOPED_TRACE(::testing::Message() << stale << " " << later << " " << locals);
+        EXPECT_EQ(gcert_revocation_verdict(both, 2, nullptr), want);
+        EXPECT_EQ(gcert_revocation_verdict(turned, 2, nullptr), want);
+      }
+    }
+  }
+}
+
 TEST(RevocationVerdict, FixturesEndToEnd) {
   /* The CRL and the OCSP response agree about both certificates, and the
    * verdict over the pair is what a TLS client would act on. */
@@ -1503,8 +1534,8 @@ TEST(RevocationVerdict, FixturesEndToEnd) {
   EXPECT_EQ(for_good[1].status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(gcert_revocation_verdict(for_good, 2, nullptr), GCERT_ERR_MISMATCH);
   /* Soft fail lets the good one through and still refuses the revoked one:
-   * the list that names it says so past its date, and a fresh good answer
-   * beside it does not outweigh it. */
+   * the list that names it says so past its date, and a good answer as of no
+   * later time does not settle that. */
   GCERT_RevocationPolicy soft;
   gcert_revocation_policy_default(&soft);
   soft.soft_fail = 1;
@@ -1513,6 +1544,7 @@ TEST(RevocationVerdict, FixturesEndToEnd) {
   EXPECT_EQ(for_revoked[0].stale, 1);
   EXPECT_EQ(gcert_revocation_verdict(for_revoked, 1, &soft), GCERT_ERR_MISMATCH);
   for_revoked[1] = evidence(GCERT_REVOCATION_GOOD, GCERT_REVOCATION_NONE);
+  for_revoked[1].as_of = for_revoked[0].as_of;
   EXPECT_EQ(gcert_revocation_verdict(for_revoked, 2, &soft), GCERT_ERR_MISMATCH);
 }
 

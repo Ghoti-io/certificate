@@ -294,13 +294,14 @@ struct Item {
 };
 
 struct Outcome {
-  int status, reason, source, reason_code, bad_staple, staple_reason, stale, delta_only;
+  int status, reason, source, reason_code, bad_staple, staple_reason, stale, delta_only, unread;
   int64_t revoked_at, invalidity, expires;
   Bytes responder;
   bool operator==(const Outcome & o) const {
     return status == o.status && reason == o.reason && source == o.source &&
         reason_code == o.reason_code && bad_staple == o.bad_staple &&
         staple_reason == o.staple_reason && stale == o.stale && delta_only == o.delta_only &&
+        unread == o.unread &&
         revoked_at == o.revoked_at &&
         invalidity == o.invalidity && expires == o.expires && responder == o.responder;
   }
@@ -321,12 +322,13 @@ bool agree(const Seen & a, const Seen & b) {
 }
 
 bool refused(GCERT_PathVerdict v) {
-  return v == GCERT_PATH_REVOKED || v == GCERT_PATH_BAD_STAPLE || v == GCERT_PATH_UNCHECKED_HARD;
+  return v == GCERT_PATH_REVOKED || v == GCERT_PATH_BAD_STAPLE ||
+      v == GCERT_PATH_UNCHECKED_HARD || v == GCERT_PATH_UNREAD_REVOCATION;
 }
 
 /* Every value in @p r is a documented one. */
 void documented(const GCERT_RevocationResult & r, size_t n) {
-  trap_unless(r.verdict >= GCERT_PATH_CHECKED && r.verdict <= GCERT_PATH_UNCHECKED_HARD);
+  trap_unless(r.verdict >= GCERT_PATH_CHECKED && r.verdict <= GCERT_PATH_UNREAD_REVOCATION);
   trap_unless(r.outcome_count == n && r.outcomes != nullptr);
   trap_unless(r.target_count <= 3 * (n - 1));
   trap_unless((r.targets == nullptr) == (r.target_count == 0));
@@ -345,10 +347,12 @@ void documented(const GCERT_RevocationResult & r, size_t n) {
     }
     /* Stale evidence only ever revokes, and for good. */
     trap_unless(o.stale == 0 || (o.stale == 1 && o.status == GCERT_OUTCOME_REVOKED &&
-        o.reason_code != 6 && o.reason_code != 8));
+        o.reason_code != 6 && o.reason_code != 8 && o.expires <= kNow));
     /* And so does a delta alone. */
     trap_unless(o.delta_only == 0 || (o.delta_only == 1 && o.status == GCERT_OUTCOME_REVOKED &&
         o.reason_code != 6 && o.reason_code != 8));
+    trap_unless(o.unread >= GCERT_UNREAD_NONE && o.unread <= GCERT_UNREAD_REVOCATION);
+    trap_unless(o.unread != GCERT_UNREAD_REVOCATION || o.status != GCERT_OUTCOME_GOOD);
     if (o.status == GCERT_OUTCOME_BAD_STAPLE) {
       trap_unless(o.bad_staple == 1);
     }
@@ -430,6 +434,7 @@ Seen run(const std::vector<Item> & items, bool soft, GCERT_RevocationStore * sto
     c.staple_reason = o.staple_reason;
     c.stale = o.stale;
     c.delta_only = o.delta_only;
+    c.unread = o.unread;
     c.revoked_at = o.revoked_at;
     c.invalidity = o.invalidity_date;
     c.expires = o.expires;

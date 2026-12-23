@@ -42,6 +42,17 @@
 extern "C" {
 #endif
 
+/** What a check did not read, all of it unauthenticated: enough to tell a
+ *  check that was cut short from one that found nothing. */
+typedef struct GCERT_RevUnread {
+  int other;                  /* a verification was refused, and what it was for left unread */
+  int revocation;             /* ... evidence in force that names the certificate as revoked */
+  int stale;                  /* ... stale evidence that names it for a permanent reason */
+  int64_t stale_at;           /* the latest time such evidence can be as of */
+  int deferred;               /* stale evidence that would be read, and was not (defer_stale) */
+  int64_t deferred_at;        /* the latest time it can be as of; INT64_MAX when it bears on a signer */
+} GCERT_RevUnread;
+
 /**
  * Every signature a check verifies, asked of the caller instead. Each
  * function answers 1 when @p signer's key verifies the signature and 0
@@ -59,6 +70,15 @@ typedef struct GCERT_RevHook {
    * decided for the certificate it was read about; or a stale one that
    * revoked it for a permanent reason. NULL: not told. */
   void (*crl_used)(void * ctx, const GCERT_Crl * crl);
+  /* How many verifications the functions above have refused so far, read
+   * around each call to tell a refusal from a signature that does not verify.
+   * NULL: none ever is. */
+  const uint32_t * refused;
+  /* Nonzero: evidence past its freshness is not read, only reported in
+   * @p unread, so that a caller can read everything in force first. */
+  int defer_stale;
+  /* Receives what the check left unread; NULL: not told. */
+  GCERT_RevUnread * unread;
 } GCERT_RevHook;
 
 /* @p in with every field that is 0 replaced by gcert_limits_default's; NULL
@@ -67,15 +87,23 @@ typedef struct GCERT_RevHook {
 void gcert_revocation_limits(const GCERT_Limits * in, GCERT_Limits * out);
 
 /* The first part of the order in which revocations are reported: <0 when @p a
- * goes before @p b. A permanent one goes before a hold, which a check that was
- * cut short does not count; then a fresh one before a stale one; then one on a
- * complete list, or beside it, before one on a delta alone. */
+ * goes before @p b. One in force goes before a stale one, which is read only
+ * when nothing in force revokes; then a permanent one before one that may be
+ * lifted; then one on a complete list, or beside it, before one on a delta
+ * alone. */
 typedef struct GCERT_RevocationFooting {
-  int reason_code;
+  int permanent;
   int stale;
   int delta_only;
 } GCERT_RevocationFooting;
 int gcert_revocation_order(GCERT_RevocationFooting a, GCERT_RevocationFooting b);
+
+/* Does @p good, an answer in force, take the place of @p old, a revocation read
+ * from stale evidence? When the same authority gave it (the certificate's
+ * issuer, itself or through whom it names; or the caller's own local
+ * responders) and it is as of a later time: the issuer said it knowing what it
+ * had said before. Never of a revocation in force. */
+int gcert_revocation_settles(const GCERT_Revocation * good, const GCERT_Revocation * old);
 
 /* gcert_crl_check, with @p hook (NULL: verify directly). */
 GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * issuer,

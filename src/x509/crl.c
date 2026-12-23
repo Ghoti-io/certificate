@@ -530,6 +530,9 @@ GCERT_Result gcert_crl_aia_next(const GCERT_Crl * crl, size_t * cursor,
 
 /* --- Entries --------------------------------------------------------------- */
 
+/* ReasonFlags bit 6, certificateHold (RFC 5280 4.2.1.13). */
+#define REASON_FLAG_HOLD (1u << 6)
+
 /* A serial: any minimally encoded INTEGER (gcert_der_next has refused a
  * non-minimal one). A positive one is reported as its magnitude. */
 static GCERT_Result entry_serial(const GCERT_Der * num, GCERT_CrlEntry * out) {
@@ -631,6 +634,16 @@ static int is_v2(const GCERT_Crl * crl) {
       gcert_der_is(&first, GCERT_DER_UNIVERSAL, 0, 2);
 }
 
+/* Is an entry of @p crl with @p reason a permanent revocation: see
+ * GCERT_CrlEntry::permanent. */
+static int entry_permanent(const GCERT_Crl * crl, int reason) {
+  if (reason > 0) {
+    return gcert_crl_reason_permanent(reason);
+  }
+  return !(crl->idp_set && crl->idp.only_some_reasons_set &&
+      (crl->idp.only_some_reasons & REASON_FLAG_HOLD) != 0);
+}
+
 GCERT_Result gcert_crl_entry_next(const GCERT_Crl * crl, size_t * cursor,
     const unsigned char ** carry, size_t * carry_len, GCERT_CrlEntry * out) {
   const unsigned char * p;
@@ -674,6 +687,7 @@ GCERT_Result gcert_crl_entry_next(const GCERT_Crl * crl, size_t * cursor,
       return result;
     }
   }
+  got.permanent = entry_permanent(crl, got.reason_code);
   got.issuer = *carry;
   got.issuer_len = *carry_len;
   *out = got;
@@ -712,7 +726,8 @@ static int entry_is(const GCERT_Crl * crl, const GCERT_CrlEntry * e,
 
 typedef struct IndexEntry {
   const unsigned char * serial;   /* magnitude, leading zeros stripped */
-  uint32_t serial_len;
+  uint32_t serial_len : 31;
+  uint32_t permanent : 1;         /* GCERT_CrlEntry::permanent */
   uint32_t group;                 /* index into groups */
   size_t at;                      /* offset of the entry in GCERT_Crl::revoked */
 } IndexEntry;
@@ -734,12 +749,19 @@ struct GCERT_CrlIndex {
   size_t group_count;
   int critical_unknown;
   int cert_issuer_seen;
-  int has_permanent;              /* some entry is gcert_crl_reason_permanent */
-  int has_hold;                   /* some entry is a certificateHold */
+  int has_permanent;              /* some entry is permanent */
+  int has_liftable;               /* some entry revokes, and may be lifted */
+  int twice;                      /* some certificate may have two entries */
 };
 
+/* Name comparisons an index build may spend on finding a certificate entered
+ * twice under two encodings of one issuer: past it the list is taken to have
+ * one. The list is not authenticated yet, so its author must not choose the
+ * cost. */
+#define TWICE_COMPARES 1024u
+
 int gcert_crl_reason_permanent(int reason) {
-  return reason != 6 /* certificateHold */ && reason != 8 /* removeFromCRL */;
+  return reason > 0 && reason != 6 /* certificateHold */ && reason != 8 /* removeFromCRL */;
 }
 
 #define bytes_cmp gcert_crl_bytes_cmp
@@ -770,6 +792,72 @@ static int entry_order(const void * x, const void * y) {
     return a->group < b->group ? -1 : 1;
   }
   return serial_cmp(a->serial, a->serial_len, b->serial, b->serial_len);
+}
+
+/* By serial alone, then by group. */
+static int entry_serial_order(const void * x, const void * y) {
+  const IndexEntry * a = (const IndexEntry *)x;
+  const IndexEntry * b = (const IndexEntry *)y;
+  int c = serial_cmp(a->serial, a->serial_len, b->serial, b->serial_len);
+  return c != 0 ? c : a->group < b->group ? -1 : a->group > b->group ? 1 : 0;
+}
+
+/* May a certificate's issuer be named by both groups? */
+static int groups_meet(const GCERT_Crl * crl, const Group * a, const Group * b, size_t * spent) {
+  size_t cursor = 0;
+  unsigned choice;
+  const unsigned char * v;
+  size_t vlen;
+  if (a->issuer == NULL) {
+    const Group * t = a;
+    a = b;
+    b = t;
+  }
+  if (a->issuer == NULL) {
+    return 1;
+  }
+  while (gcert_general_names_next(a->issuer, a->issuer_len, &cursor, &choice, &v, &vlen) ==
+      GCERT_OK) {
+    size_t bc = 0;
+    unsigned other;
+    const unsigned char * bv = crl->issuer;
+    size_t blen = crl->issuer_len;
+    if (choice != GCERT_SAN_DIRECTORY) {
+      continue;
+    }
+    while (b->issuer == NULL ||
+        gcert_general_names_next(b->issuer, b->issuer_len, &bc, &other, &bv, &blen) == GCERT_OK) {
+      if (++*spent > TWICE_COMPARES ||
+          ((b->issuer == NULL || other == GCERT_SAN_DIRECTORY) &&
+              gcert_dn_same(v, vlen, bv, blen))) {
+        return 1;
+      }
+      if (b->issuer == NULL) {
+        break;
+      }
+    }
+  }
+  return 0;
+}
+
+/* With the entries of @p idx in entry_serial_order: may two of them, in
+ * different groups, be one certificate's? */
+static int twice_across(const GCERT_Crl * crl, const GCERT_CrlIndex * idx) {
+  size_t spent = 0;
+  size_t i;
+  size_t j;
+  for (i = 0; i < idx->count; i++) {
+    for (j = i + 1; j < idx->count && serial_cmp(idx->entries[i].serial,
+             idx->entries[i].serial_len, idx->entries[j].serial,
+             idx->entries[j].serial_len) == 0; j++) {
+      if (++spent > TWICE_COMPARES || idx->entries[i].group == idx->entries[j].group ||
+          groups_meet(crl, &idx->groups[idx->entries[i].group],
+              &idx->groups[idx->entries[j].group], &spent)) {
+        return 1;
+      }
+    }
+  }
+  return 0;
 }
 
 size_t gcert_crl_index_bytes(const GCERT_CrlIndex * index) {
@@ -874,8 +962,8 @@ GCERT_Result gcert_crl_index_build(const GCERT_Crl * crl, const GCERT_Limits * l
     if (e.negative) {
       continue;  /* checked, and matches no certificate */
     }
-    idx->has_permanent |= gcert_crl_reason_permanent(e.reason_code);
-    idx->has_hold |= e.reason_code == 6;
+    idx->has_permanent |= e.permanent;
+    idx->has_liftable |= !e.permanent && e.reason_code != 8;
     if (idx->count == cap) {
       size_t next = cap == 0 ? 64 : cap * 2;
       IndexEntry * v;
@@ -895,7 +983,12 @@ GCERT_Result gcert_crl_index_build(const GCERT_Crl * crl, const GCERT_Limits * l
       cap = next;
     }
     strip_zeros(&e.serial, &e.serial_len);
+    if (e.serial_len > 0x7fffffffu) {
+      result = GCERT_ERR_LIMIT;
+      goto fail;
+    }
     idx->entries[idx->count].serial = e.serial;
+    idx->entries[idx->count].permanent = e.permanent != 0;
     idx->entries[idx->count].serial_len = (uint32_t)e.serial_len;
     idx->entries[idx->count].group = (uint32_t)(idx->group_count - 1);
     idx->entries[idx->count].at = e.at;
@@ -930,7 +1023,14 @@ GCERT_Result gcert_crl_index_build(const GCERT_Crl * crl, const GCERT_Limits * l
     remap = NULL;
   }
   if (idx->count != 0) {
+    if (idx->group_count > 1) {
+      qsort(idx->entries, idx->count, sizeof *idx->entries, entry_serial_order);
+      idx->twice = twice_across(crl, idx);
+    }
     qsort(idx->entries, idx->count, sizeof *idx->entries, entry_order);
+    for (i = 1; i < idx->count; i++) {
+      idx->twice |= entry_order(&idx->entries[i - 1], &idx->entries[i]) == 0;
+    }
   }
   for (i = 0; i < idx->group_count; i++) {
     idx->groups[i].first = 0;
@@ -943,9 +1043,9 @@ GCERT_Result gcert_crl_index_build(const GCERT_Crl * crl, const GCERT_Limits * l
     }
     g->count++;
   }
-  /* Two entries for one issuer and serial are found by the lookup that asks
-   * about that certificate, as the walk finds them: a list is not refused
-   * here for a duplicate nobody asked about. */
+  /* Two entries for one certificate are refused by the lookup that asks about
+   * it, as the walk refuses them: a list is not refused here for a duplicate
+   * nobody asked about, only marked (gcert_crl_index_could_decide). */
   *out = idx;
   return GCERT_OK;
 
@@ -1058,12 +1158,62 @@ GCERT_Result gcert_crl_lookup(const GCERT_Crl * crl, const GCERT_CrlIndex * inde
   }
 }
 
-int gcert_crl_index_has_permanent(const GCERT_CrlIndex * index) {
-  return index != NULL && index->has_permanent && !index->critical_unknown;
+int gcert_crl_entries_usable(const GCERT_Crl * crl, int critical_unknown, int cert_issuer_seen) {
+  return !critical_unknown && (!cert_issuer_seen || (crl->idp_set && crl->idp.indirect_crl));
 }
 
-int gcert_crl_index_has_hold(const GCERT_CrlIndex * index) {
-  return index != NULL && index->has_hold;
+int gcert_crl_index_could_decide(const GCERT_Crl * crl, const GCERT_CrlIndex * index) {
+  return index != NULL && !crl->unusable_critical && !index->twice &&
+      gcert_crl_entries_usable(crl, index->critical_unknown, index->cert_issuer_seen);
+}
+
+int gcert_crl_index_states_permanent(const GCERT_Crl * crl, const GCERT_CrlIndex * index) {
+  return index != NULL && index->has_permanent && !crl->unusable_critical &&
+      gcert_crl_entries_usable(crl, index->critical_unknown, index->cert_issuer_seen);
+}
+
+int gcert_crl_index_has_liftable(const GCERT_CrlIndex * index) {
+  return index != NULL && index->has_liftable;
+}
+
+int gcert_crl_index_repeats(const GCERT_CrlIndex * index, const GCERT_CrlIndex * later) {
+  size_t g;
+  size_t h = 0;
+  if (index == NULL || later == NULL || later->twice) {
+    return 0;
+  }
+  for (g = 0; g < index->group_count; g++) {
+    const Group * a = &index->groups[g];
+    const Group * b = NULL;
+    size_t i;
+    size_t j;
+    /* Both indexes have their groups in the order of their bytes. */
+    while (h < later->group_count && bytes_cmp(later->groups[h].issuer,
+               later->groups[h].issuer_len, a->issuer, a->issuer_len) < 0) {
+      h++;
+    }
+    if (h < later->group_count && bytes_cmp(later->groups[h].issuer,
+            later->groups[h].issuer_len, a->issuer, a->issuer_len) == 0) {
+      b = &later->groups[h];
+    }
+    j = b != NULL ? b->first : 0;
+    for (i = a->first; i < a->first + a->count; i++) {
+      const IndexEntry * e = &index->entries[i];
+      if (!e->permanent) {
+        continue;
+      }
+      while (b != NULL && j < b->first + b->count && serial_cmp(later->entries[j].serial,
+                 later->entries[j].serial_len, e->serial, e->serial_len) < 0) {
+        j++;
+      }
+      if (b == NULL || j == b->first + b->count || !later->entries[j].permanent ||
+          serial_cmp(later->entries[j].serial, later->entries[j].serial_len, e->serial,
+              e->serial_len) != 0) {
+        return 0;
+      }
+    }
+  }
+  return 1;
 }
 
 int gcert_crl_delta_fits(const GCERT_Crl * d, const GCERT_Crl * l) {
@@ -1114,8 +1264,7 @@ int gcert_crl_index_may_list(const GCERT_Crl * crl, const GCERT_CrlIndex * index
              serial_cmp(index->entries[mid + 1].serial, index->entries[mid + 1].serial_len,
                  serial, serial_len) == 0) ||
             entry_at(crl, e->at, grp->issuer, grp->issuer_len, &got) != GCERT_OK ||
-            (permanent_only ? gcert_crl_reason_permanent(got.reason_code)
-                            : got.reason_code != 8)) {
+            (permanent_only ? got.permanent : got.reason_code != 8)) {
           return 1;
         }
         break;

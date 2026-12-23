@@ -107,8 +107,9 @@ const GCERT_Ocsp * gcert_reventry_ocsp(const GCERT_RevEntry * e);
 int gcert_revstore_memo_get(GCERT_RevocationStore * store, GCERT_RevEntry * e,
     const unsigned char key[32], int64_t now, int * ok);
 
-/* Remember it. A CRL that verified, is in force at @p now and has no critical
- * extension that makes it unusable removes the older lists it replaces. */
+/* Remember it. A CRL that verified, is in force at @p now under every policy
+ * and could decide for every certificate removes the older lists it replaces
+ * (revocation.h, gcert_revstore_add_crl). */
 void gcert_revstore_memo_put(GCERT_RevocationStore * store, GCERT_RevEntry * e,
     const unsigned char key[32], int ok, int64_t now);
 

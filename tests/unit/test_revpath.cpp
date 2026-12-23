@@ -903,16 +903,27 @@ TEST(RevPath, TheSignatureBudget) {
   rv.load_crl(ca_list());
   rv.max_checks = 1;
   EXPECT_EQ(rv.go().verdict, GCERT_PATH_REVOKED);
-  /* A good one is not enough: the store's list might revoke. */
+  /* A good one stands beside a list that does not name the leaf, which was
+   * left unread, and says that it was. One that names it is what it is not
+   * enough against. */
   PathRun gd;
   gd.path = {w.leaf, w.ca, w.root};
   gd.staples = {staple(0, good_staple(w))};
   gd.load_crl(ca_list());
   gd.max_checks = 1;
   gd.go();
+  EXPECT_EQ(gd.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(gd.at(0).unread, GCERT_UNREAD_OTHER);
+  EXPECT_EQ(gd.at(0).bad_staple, 0);
+  crlb::Crl names = list_of("ca", kCaKey);
+  names.entries = {crlb::entry(5, 1)};
+  gd.load_crl(crlb::build(names));
+  gd.policy.soft_fail = 1;
+  EXPECT_EQ(gd.go().verdict, GCERT_PATH_UNREAD_REVOCATION);
   EXPECT_EQ(gd.at(0).status, GCERT_OUTCOME_UNCHECKED);
   EXPECT_EQ(gd.at(0).reason, GCERT_REVOCATION_LIMIT);
-  EXPECT_EQ(gd.at(0).bad_staple, 0);
+  EXPECT_EQ(gd.at(0).unread, GCERT_UNREAD_REVOCATION);
+  EXPECT_EQ(gd.at(0).staple_status, GCERT_STAPLE_USABLE);
   /* A delegated responder's staple the budget cut short is not
    * unsatisfactory: it is unchecked for the limit, soft under soft fail. */
   PathRun ds;
@@ -1068,17 +1079,17 @@ TEST(RevPath, AHoldTheBudgetCutShortIsNotARevocation) {
   h.go();
   EXPECT_EQ(h.at(0).status, GCERT_OUTCOME_GOOD);
   /* With the budget spent on the complete list, the delta is never read:
-   * the hold is not reported revoked, only unchecked. */
+   * the hold is not reported revoked, and not passed over either: a hold that
+   * nothing read lifts refuses in soft mode too. */
   PathRun c;
   c.path = {w.leaf, w.ca, w.root};
   c.load_crl(crlb::build(full));
   c.load_crl(crlb::build(delta));
   c.max_checks = 1;
-  EXPECT_EQ(c.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+  EXPECT_EQ(c.go().verdict, GCERT_PATH_UNREAD_REVOCATION);
   EXPECT_EQ(c.at(0).status, GCERT_OUTCOME_UNCHECKED);
   EXPECT_EQ(c.at(0).reason, GCERT_REVOCATION_LIMIT);
-  c.policy.soft_fail = 1;
-  EXPECT_EQ(c.go().verdict, GCERT_PATH_UNCHECKED_SOFT);
+  EXPECT_EQ(c.at(0).unread, GCERT_UNREAD_REVOCATION);
   /* Any other reason stands, cut short or not: nothing lifts it. */
   full.entries = {crlb::entry(5, 1)};
   delta.entries = {};
@@ -1121,8 +1132,9 @@ TEST(RevPath, AForgedNewerListDoesNotDisplaceTheGenuine) {
   PathRun n;
   n.path = {w.leaf, w.ca, w.root};
   n.load_crl(crlb::build(genuine));
-  n.load_crl(crlb::build(newer));
   n.load_crl(root_list());
+  EXPECT_EQ(n.go().verdict, GCERT_PATH_REVOKED);
+  n.load_crl(crlb::build(newer));
   n.go();
   EXPECT_EQ(n.entries(), 2u);
   EXPECT_EQ(n.go().verdict, GCERT_PATH_CHECKED);
@@ -1284,8 +1296,8 @@ TEST(RevPath, AStaleListThatRevokesRefusesInBothModes) {
 TEST(RevPath, AStaleListBesideFreshEvidence) {
   World w;
   Bytes old = numbered(1, {crlb::entry(5, 1)}, true);
-  /* A fresh good staple, and a fresh good answer from the store, do not
-   * outweigh it: any revocation refuses. */
+  /* A good staple, and a good answer from the store, as of a later time than
+   * the list settle it; as of its own time, or before, they do not. */
   PathRun r;
   r.path = {w.leaf, w.ca, w.root};
   r.policy.soft_fail = 1;
@@ -1293,11 +1305,26 @@ TEST(RevPath, AStaleListBesideFreshEvidence) {
   r.load_ocsp(good_staple(w));
   r.load_crl(old);
   r.load_crl(root_list());
-  EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
-  EXPECT_EQ(r.at(0).stale, 1);
-  EXPECT_EQ(r.at(0).source, GCERT_SOURCE_STORE);
-  EXPECT_EQ(r.at(0).staple_status, GCERT_STAPLE_USABLE);
-  EXPECT_EQ(r.at(0).bad_staple, 0);
+  EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(r.at(0).stale, 0);
+  for (int64_t days : {3, 4}) {
+    ocspb::Response before = by_issuer(w.ca, kCaKey, w.leaf);
+    before.singles[0].this_update = kNow - days * kDay;
+    before.produced_at = before.singles[0].this_update;
+    PathRun e;
+    e.path = {w.leaf, w.ca, w.root};
+    e.policy.soft_fail = 1;
+    e.staples = {staple(0, ocspb::build(before))};
+    e.load_ocsp(ocspb::build(before));
+    e.load_crl(old);
+    e.load_crl(root_list());
+    EXPECT_EQ(e.go().verdict, GCERT_PATH_REVOKED) << days;
+    EXPECT_EQ(e.at(0).stale, 1) << days;
+    EXPECT_EQ(e.at(0).source, GCERT_SOURCE_STORE) << days;
+    EXPECT_EQ(e.at(0).staple_status, GCERT_STAPLE_USABLE) << days;
+    EXPECT_EQ(e.at(0).bad_staple, 0) << days;
+  }
   /* A hold on the stale list beside the good staple is nothing. */
   PathRun h;
   h.path = {w.leaf, w.ca, w.root};
@@ -1312,6 +1339,7 @@ TEST(RevPath, AStaleListBesideFreshEvidence) {
     n.path = {w.leaf, w.ca, w.root};
     n.load_crl(old);
     n.load_crl(root_list());
+    EXPECT_EQ(n.go().verdict, GCERT_PATH_REVOKED) << fetch;
     Bytes newer = numbered(2, {}, false);
     if (fetch) {
       n.fetched = {fetched_crl(0, newer)};
@@ -1463,6 +1491,7 @@ TEST(RevPath, WithoutNumbersTheLaterListDecides) {
       r.policy.soft_fail = 1;
       r.load_crl(list({crlb::entry(5, 1)}, -3, -2));
       r.load_crl(root_list());
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
       Bytes clean = list({}, gone ? -1 : -5, 1);
       if (fetch) {
         r.fetched = {fetched_crl(0, clean)};
@@ -1493,7 +1522,7 @@ TEST(RevPath, AFetchedStaleDeltaIsStoredForWhatItRevokes) {
     r.fetched = {fetched_crl(0, flip ? delta : base), fetched_crl(0, flip ? base : delta)};
     EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << flip;
     EXPECT_EQ(r.at(0).stale, 1) << flip;
-    EXPECT_EQ(r.at(0).delta_only, 0) << flip;
+    EXPECT_EQ(r.at(0).delta_only, 1) << flip << ": no complete list in force";
     EXPECT_EQ(r.entries(), 2u) << flip;
     r.fetched.clear();
     EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << flip;
@@ -1545,8 +1574,8 @@ TEST(RevPath, AStaleOcspAnswerThatRevokes) {
 TEST(RevPath, ABudgetNeverHidesAPermanentRevocationBehindAHold) {
   World w;
   /* The store holds a list with the leaf on hold and a stale answer that
-   * revokes it for good. A check cut short does not count the hold; the
-   * permanent revocation it read still counts. */
+   * revokes it for good. The hold is in force and is what is reported,
+   * whatever is left for the other. */
   PathRun r;
   r.path = {w.leaf, w.ca, w.root};
   r.policy.soft_fail = 1;
@@ -1555,9 +1584,23 @@ TEST(RevPath, ABudgetNeverHidesAPermanentRevocationBehindAHold) {
   for (uint32_t checks : {0u, 2u, 1u}) {
     r.max_checks = checks;
     EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << checks;
-    EXPECT_EQ(r.at(0).reason_code, 1) << checks;
-    EXPECT_EQ(r.at(0).stale, 1) << checks;
+    EXPECT_EQ(r.at(0).reason_code, 6) << checks;
+    EXPECT_EQ(r.at(0).stale, 0) << checks;
   }
+  /* A delta that might lift the hold is left unread, so the hold does not
+   * count; the stale answer, verified by a check before, does. */
+  PathRun c;
+  c.path = {w.leaf, w.ca, w.root};
+  c.policy.soft_fail = 1;
+  c.load_ocsp(revoked_ocsp(w, 1, true));
+  EXPECT_EQ(c.go().verdict, GCERT_PATH_REVOKED);
+  c.load_crl(numbered(1, {crlb::entry(5, 6)}, false));
+  c.load_crl(delta_no(2, 1, {crlb::entry(9, 1)}, false));
+  c.max_checks = 1;
+  EXPECT_EQ(c.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(c.at(0).reason_code, 1);
+  EXPECT_EQ(c.at(0).stale, 1);
+  EXPECT_EQ(c.at(0).unread, GCERT_UNREAD_REVOCATION);
 }
 
 TEST(RevPath, WhatIsStoredDoesNotDependOnTheOrderOfTheAnswers) {
@@ -3105,4 +3148,481 @@ TEST(RevId, Arguments) {
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+/* --- What is read first, and what a spent budget may say ------------------- */
+
+namespace {
+
+/* ca's list number @p number, long expired: issued @p days ago. */
+Bytes expired_list(uint64_t number, std::vector<crlb::Entry> entries, int days,
+    const pki::Key & key = kCaKey) {
+  crlb::Crl c = list_of("ca", key);
+  c.extensions = {crlb::number_ext(number)};
+  c.entries = entries;
+  c.this_update = kNow - days * kDay;
+  c.next_update = kNow - (days - 1) * kDay;
+  return crlb::build(c);
+}
+
+/* A response about the leaf that expired @p days - 1 days ago. */
+Bytes expired_ocsp(const World & w, int reason, int days, const pki::Key & key = kCaKey) {
+  ocspb::Response r = by_issuer(w.ca, kCaKey, w.leaf);
+  r.signer = key;
+  r.singles[0].status = GCERT_OCSP_REVOKED;
+  r.singles[0].reason = reason;
+  r.singles[0].this_update = kNow - days * kDay;
+  r.singles[0].next_update = kNow - (days - 1) * kDay;
+  return ocspb::build(r);
+}
+
+}  // namespace
+
+/* An archive of expired lists, none of them verified yet, each of which would
+ * cost a signature: what is in force is read whatever their number. */
+TEST(RevPath, ExpiredListsNeverSpendWhatTheListsInForceNeed) {
+  World w;
+  for (int many : {70, 200}) {
+    for (int names_leaf = 0; names_leaf < 2; names_leaf++) {
+      SCOPED_TRACE(::testing::Message() << many << (names_leaf ? " naming the leaf" : ""));
+      auto archive = [&](PathRun & r) {
+        r.path = {w.leaf, w.ca, w.root};
+        for (int k = 0; k < many; k++) {
+          std::vector<crlb::Entry> e = {crlb::entry(200 + k, 1)};
+          if (names_leaf) {
+            e.push_back(crlb::entry(5, 1));
+          }
+          r.load_crl(expired_list(1 + k, e, 2 + many - k));
+        }
+        r.load_crl(root_list());
+      };
+      /* Soft, and the leaf revoked by a fetched list in force. */
+      PathRun rv;
+      archive(rv);
+      rv.policy.soft_fail = 1;
+      rv.fetched = {fetched_crl(0, numbered(1000, {crlb::entry(5, 1)}, false))};
+      EXPECT_EQ(rv.go().verdict, GCERT_PATH_REVOKED);
+      EXPECT_EQ(rv.at(0).stale, 0);
+      EXPECT_EQ(rv.at(1).status, GCERT_OUTCOME_GOOD) << "the CA's status is read too";
+      EXPECT_LE(rv.out->checks, 2u);
+      EXPECT_EQ(rv.at(0).unread, GCERT_UNREAD_NONE);
+      /* Hard, and the leaf good by the current list in the store. */
+      PathRun gd;
+      archive(gd);
+      gd.load_crl(numbered(1000, {}, false));
+      EXPECT_EQ(gd.go().verdict, GCERT_PATH_CHECKED);
+      EXPECT_EQ(gd.at(0).status, GCERT_OUTCOME_GOOD);
+      EXPECT_LE(gd.out->checks, 2u);
+      /* Hard, and good by a staple: what the archive says of the leaf is older
+       * than the staple. */
+      PathRun st;
+      archive(st);
+      st.staples = {staple(0, good_staple(w))};
+      EXPECT_EQ(st.go().verdict, GCERT_PATH_CHECKED);
+      EXPECT_LE(st.out->checks, 2u);
+      /* Nothing in force: the newest expired list that names the leaf is
+       * enough, and costs one check. */
+      PathRun al;
+      archive(al);
+      al.policy.soft_fail = 1;
+      EXPECT_EQ(al.go().verdict, names_leaf ? GCERT_PATH_REVOKED : GCERT_PATH_UNCHECKED_SOFT);
+      EXPECT_LE(al.out->checks, 2u);
+      EXPECT_EQ(al.at(0).unread, GCERT_UNREAD_NONE);
+    }
+  }
+}
+
+/* Older lists that are still in force, more than the budget has checks: the
+ * current one replaces each before a signature is spent on it, and the holds
+ * they have on the leaf are lifted. */
+TEST(RevPath, AReplacedListCostsNoCheck) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.load_crl(root_list());
+  for (int k = 0; k < 70; k++) {
+    r.load_crl(numbered(1 + k, {crlb::entry(5, 6)}, false));
+  }
+  r.load_crl(numbered(1000, {}, false));
+  EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(r.at(0).unread, GCERT_UNREAD_NONE);
+  EXPECT_EQ(r.out->checks, 2u) << "the current list of each issuer";
+}
+
+/* The same for expired answers, which the store keeps when they revoke. */
+TEST(RevPath, ExpiredAnswersNeverSpendWhatTheListsInForceNeed) {
+  World w;
+  PathRun r;
+  r.path = {w.leaf, w.ca, w.root};
+  r.policy.soft_fail = 1;
+  for (int k = 0; k < 70; k++) {
+    r.load_ocsp(expired_ocsp(w, 1, 2 + k, kStrangerKey));
+  }
+  r.load_crl(root_list());
+  r.fetched = {fetched_crl(0, numbered(1000, {crlb::entry(5, 4)}, false))};
+  EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(r.at(0).reason_code, 4);
+  EXPECT_EQ(r.at(0).stale, 0);
+  EXPECT_LE(r.out->checks, 2u);
+}
+
+/* The other direction. However much evidence there is, a revocation the budget
+ * leaves unread is never reported as nothing found, and never accepted. */
+TEST(RevPath, ABudgetSpentWithARevocationUnreadRefuses) {
+  World w;
+  /* Forged lists in force stand before the genuine one: each has a greater
+   * number, so each is tried first. */
+  auto forged = [&](uint64_t number, std::vector<crlb::Entry> e, bool stale) {
+    crlb::Crl c = list_of("ca", kStrangerKey);
+    c.extensions = {crlb::number_ext(number)};
+    c.entries = e;
+    if (stale) {
+      c.this_update = kNow - 40 * kDay;
+      c.next_update = kNow - 39 * kDay;
+    }
+    return crlb::build(c);
+  };
+  for (int stale = 0; stale < 2; stale++) {
+    SCOPED_TRACE(stale);
+    PathRun r;
+    r.path = {w.leaf, w.ca, w.root};
+    r.policy.soft_fail = 1;
+    r.load_crl(root_list());
+    for (int k = 0; k < 100; k++) {
+      r.load_crl(forged(100 + k, {crlb::entry(5, 1)}, stale != 0));
+    }
+    r.load_crl(expired_list(7, {crlb::entry(5, 1)}, 60));
+    r.go();
+    EXPECT_NE(r.out->verdict, GCERT_PATH_UNCHECKED_SOFT) << "not accepted";
+    EXPECT_NE(r.out->verdict, GCERT_PATH_CHECKED) << "not accepted";
+    EXPECT_EQ(r.at(0).unread, GCERT_UNREAD_REVOCATION);
+    EXPECT_EQ(r.out->verdict, GCERT_PATH_UNREAD_REVOCATION);
+    EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+    EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_LIMIT);
+    EXPECT_EQ(r.out->checks, 64u);
+    /* Every forgery is tried once: the store remembers, and the revocation
+     * is reached. */
+    r.go();
+    EXPECT_EQ(r.out->verdict, GCERT_PATH_REVOKED);
+    EXPECT_EQ(r.at(0).unread, GCERT_UNREAD_NONE);
+    EXPECT_EQ(r.at(0).stale, 1);
+  }
+  /* Beside a good staple, newer than what is left unread: that settles an
+   * expired list. One in force it does not. */
+  for (int stale = 0; stale < 2; stale++) {
+    SCOPED_TRACE(stale);
+    PathRun r;
+    r.path = {w.leaf, w.ca, w.root};
+    r.policy.soft_fail = 1;
+    r.staples = {staple(0, good_staple(w))};
+    r.load_crl(root_list());
+    for (int k = 0; k < 100; k++) {
+      r.load_crl(forged(100 + k, {crlb::entry(5, 1)}, stale != 0));
+    }
+    r.go();
+    EXPECT_EQ(r.out->verdict, stale ? GCERT_PATH_CHECKED : GCERT_PATH_UNREAD_REVOCATION);
+    EXPECT_EQ(r.at(0).staple_status, GCERT_STAPLE_USABLE);
+  }
+  /* What is left unread does not name the leaf: nothing in it could have
+   * revoked it, so soft fail accepts, and the outcome says that the check was
+   * cut short. */
+  PathRun q;
+  q.path = {w.leaf, w.ca, w.root};
+  q.policy.soft_fail = 1;
+  q.load_crl(root_list());
+  for (int k = 0; k < 100; k++) {
+    q.load_crl(forged(100 + k, {crlb::entry(9, 1)}, false));
+  }
+  EXPECT_EQ(q.go().verdict, GCERT_PATH_UNCHECKED_SOFT);
+  EXPECT_EQ(q.at(0).reason, GCERT_REVOCATION_LIMIT);
+  EXPECT_EQ(q.at(0).unread, GCERT_UNREAD_OTHER);
+  PathRun hq;
+  hq.path = {w.leaf, w.ca, w.root};
+  hq.load_crl(root_list());
+  hq.max_checks = 1;
+  hq.load_crl(forged(100, {crlb::entry(9, 1)}, false));
+  hq.load_crl(forged(101, {crlb::entry(9, 1)}, false));
+  EXPECT_EQ(hq.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+  /* An answer left unread counts by the same rule. */
+  for (int reason : {-1, 1, 6}) {
+    for (int old = 0; old < 2; old++) {
+      SCOPED_TRACE(::testing::Message() << "reason " << reason << " old " << old);
+      PathRun o;
+      o.path = {w.leaf, w.ca, w.root};
+      o.policy.soft_fail = 1;
+      o.max_checks = 1;
+      o.fetched = {fetched_ocsp(0, ocspb::build([&] {
+        ocspb::Response f = by_issuer(w.ca, kCaKey, w.leaf);
+        f.signer = kStrangerKey;
+        f.singles[0].this_update = kNow - 1;
+        return f;
+      }())), fetched_ocsp(0, revoked_ocsp(w, reason, old != 0))};
+      o.go();
+      if (o.at(0).status == GCERT_OUTCOME_REVOKED) {
+        continue;  /* read first: nothing was left unread */
+      }
+      EXPECT_EQ(o.out->verdict, old && reason != 1 ? GCERT_PATH_UNCHECKED_SOFT
+                                                   : GCERT_PATH_UNREAD_REVOCATION);
+    }
+  }
+}
+
+/* --- A list that cannot decide never displaces one that can ---------------- */
+
+TEST(RevPath, AListThatCannotDecideNeverRemovesOneThatRevokes) {
+  World w;
+  crlb::Entry strange = crlb::entry(9);
+  strange.extra = {crlb::unknown_ext(true)};
+  crlb::Entry other_issuer = crlb::entry(9);
+  other_issuer.cert_issuer = crlb::names({pki::gn_dir(pki::name("other"))});
+  const std::vector<std::pair<std::string, std::vector<crlb::Entry>>> faults = {
+      {"a critical entry extension", {strange}},
+      {"certificateIssuer, not indirect", {other_issuer}},
+      {"the leaf twice", {crlb::entry(5, 1), crlb::entry(5, 1)}},
+  };
+  for (const auto & f : faults) {
+    for (int delta = 0; delta < 2; delta++) {
+      for (int stale = 0; stale < 2; stale++) {
+        SCOPED_TRACE(::testing::Message() << f.first << (delta ? " delta" : "")
+                                          << (stale ? " stale" : ""));
+        PathRun r;
+        r.path = {w.leaf, w.ca, w.root};
+        r.policy.soft_fail = 1;
+        r.load_crl(delta ? delta_no(7, 6, {crlb::entry(5, 1)}, stale != 0)
+                         : numbered(7, {crlb::entry(5, 1)}, stale != 0));
+        r.load_crl(delta ? delta_no(8, 6, f.second, false) : numbered(8, f.second, false));
+        r.load_crl(root_list());
+        for (int again = 0; again < 3; again++) {
+          EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << again;
+          EXPECT_EQ(r.entries(), 3u) << again;
+        }
+      }
+    }
+  }
+}
+
+/* --- The store displaces only for what every policy calls in force --------- */
+
+TEST(RevPath, AListNotYetInForceUnderThePolicyRemovesNothing) {
+  World w;
+  for (int stale = 0; stale < 2; stale++) {
+    PathRun r;
+    r.path = {w.leaf, w.ca, w.root};
+    r.policy.soft_fail = 1;
+    r.policy.clock_skew = 1;
+    r.load_crl(numbered(7, {crlb::entry(5, 1)}, stale != 0));
+    crlb::Crl next = list_of("ca", kCaKey);
+    next.extensions = {crlb::number_ext(8)};
+    next.this_update = kNow + 200;
+    r.load_crl(crlb::build(next));
+    r.load_crl(root_list());
+    for (int again = 0; again < 3; again++) {
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << stale << again;
+      EXPECT_EQ(r.entries(), 3u) << stale << again;
+    }
+    /* Its time comes: it decides, and the older list goes. */
+    r.go(kNow + 200);
+    EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD) << stale;
+    EXPECT_EQ(r.entries(), 2u) << stale;
+  }
+}
+
+/* --- A refusal that newer evidence could undo names that evidence ---------- */
+
+TEST(RevPath, AStaleOrLoneRevocationStillSaysWhatToFetch) {
+  World w;
+  const std::vector<std::pair<std::string, Bytes>> held = {
+      {"stale list", numbered(1, {crlb::entry(5, 1)}, true)},
+      {"stale delta", delta_no(7, 6, {crlb::entry(5, 1)}, true)},
+      {"delta alone", delta_no(7, 6, {crlb::entry(5, 1)}, false)},
+  };
+  for (const auto & h : held) {
+    for (int soft = 0; soft < 2; soft++) {
+      SCOPED_TRACE(::testing::Message() << h.first << " soft " << soft);
+      PathRun r;
+      r.path = {w.leaf, w.ca, w.root};
+      r.policy.soft_fail = soft;
+      r.load_crl(h.second);
+      r.load_crl(root_list());
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+      ASSERT_EQ(r.out->target_count, 1u);
+      EXPECT_EQ(r.out->targets[0].position, 0u);
+      EXPECT_EQ(r.out->targets[0].depth, 0);
+      EXPECT_EQ(r.out->targets[0].url_count, 4u);
+      /* What the target names decides. */
+      r.fetched = {fetched_crl(0, numbered(9, {}, false))};
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+      EXPECT_EQ(r.out->target_count, 0u);
+    }
+  }
+  /* A stale answer the same; a revocation in force has nothing to fetch. */
+  PathRun o;
+  o.path = {w.leaf, w.ca, w.root};
+  o.load_ocsp(revoked_ocsp(w, 1, true));
+  o.load_crl(root_list());
+  EXPECT_EQ(o.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(o.out->target_count, 1u);
+  PathRun n;
+  n.path = {w.leaf, w.ca, w.root};
+  n.load_crl(numbered(1, {crlb::entry(5, 1)}, false));
+  n.load_crl(root_list());
+  EXPECT_EQ(n.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(n.out->target_count, 0u);
+}
+
+/* --- Stale evidence, and a newer answer in force --------------------------- */
+
+TEST(RevPath, ANewerAnswerInForceSettlesAStaleRevocation) {
+  World w;
+  auto good_at = [&](int64_t at, const pki::Key & key = kCaKey, const Bytes * who = nullptr) {
+    ocspb::Response r = by_issuer(w.ca, kCaKey, w.leaf);
+    if (who != nullptr) {
+      r.responder_id = ocspb::by_subject(x509(*who));
+      r.signer = key;
+    }
+    r.singles[0].this_update = at;
+    return ocspb::build(r);
+  };
+  const std::vector<std::pair<std::string, Answer>> stale = {
+      {"list", fetched_crl(0, numbered(1, {crlb::entry(5, 1)}, true))},
+      {"answer", fetched_ocsp(0, revoked_ocsp(w, 1, true))},
+      {"delta", fetched_crl(0, delta_no(7, 6, {crlb::entry(5, 1)}, true))},
+  };
+  for (const auto & s : stale) {
+    for (int stored = 0; stored < 2; stored++) {
+      SCOPED_TRACE(::testing::Message() << s.first << (stored ? " stored" : " handed in"));
+      auto start = [&](PathRun & r) {
+        r.path = {w.leaf, w.ca, w.root};
+        r.policy.soft_fail = 1;
+        r.load_crl(root_list());
+        if (!stored) {
+          r.fetched = {s.second};
+        } else if (s.second.kind == GCERT_EVIDENCE_CRL) {
+          r.load_crl(s.second.der);
+        } else {
+          r.load_ocsp(s.second.der);
+        }
+      };
+      /* The control: it revokes. */
+      PathRun c;
+      start(c);
+      EXPECT_EQ(c.go().verdict, GCERT_PATH_REVOKED);
+      /* A good staple as of a later time, a good answer from the store, and a
+       * list of another scope that covers the leaf for every reason. */
+      PathRun a;
+      start(a);
+      a.staples = {staple(0, good_staple(w))};
+      EXPECT_EQ(a.go().verdict, GCERT_PATH_CHECKED);
+      EXPECT_EQ(a.at(0).source, GCERT_SOURCE_STAPLE);
+      EXPECT_EQ(a.at(0).stale, 0);
+      /* The same when the caller has a responder of its own, so that the
+       * expired evidence is read before it is known whose it is. */
+      a.locals = {w.local};
+      EXPECT_EQ(a.go().verdict, GCERT_PATH_CHECKED);
+      EXPECT_EQ(a.at(0).stale, 0);
+      PathRun b;
+      start(b);
+      b.load_ocsp(good_staple(w));
+      EXPECT_EQ(b.go().verdict, GCERT_PATH_CHECKED);
+      PathRun d;
+      start(d);
+      crlb::Crl user = list_of("ca", kCaKey);
+      crlb::Idp idp;
+      idp.only_user = true;
+      user.extensions = {crlb::number_ext(1), crlb::idp_ext(idp)};
+      d.load_crl(crlb::build(user));
+      EXPECT_EQ(d.go().verdict, GCERT_PATH_CHECKED);
+      /* As of the same time, or an earlier one, it settles nothing, though it
+       * is in force. */
+      for (int64_t at : {kNow - 3 * kDay, kNow - 4 * kDay}) {
+        PathRun e;
+        start(e);
+        e.staples = {staple(0, good_at(at))};
+        EXPECT_EQ(e.go().verdict, GCERT_PATH_REVOKED) << at;
+        EXPECT_EQ(e.at(0).stale, 1);
+      }
+      /* The caller's own responder does not speak for the CA. */
+      PathRun l;
+      start(l);
+      l.locals = {w.local};
+      l.load_ocsp(good_at(kNow - 3600, kLocalKey, &w.local));
+      EXPECT_EQ(l.go().verdict, GCERT_PATH_REVOKED);
+    }
+  }
+  /* In force, a revocation wins whatever is newer, for any reason. */
+  for (int reason : {-1, 0, 1, 6}) {
+    PathRun f;
+    f.path = {w.leaf, w.ca, w.root};
+    f.policy.soft_fail = 1;
+    f.load_crl(root_list());
+    f.staples = {staple(0, good_at(kNow - 60))};
+    f.load_ocsp(revoked_ocsp(w, reason, false));
+    EXPECT_EQ(f.go().verdict, GCERT_PATH_REVOKED) << reason;
+    EXPECT_EQ(f.at(0).stale, 0) << reason;
+  }
+  /* A list in force that covers the leaf for some reasons only settles
+   * nothing. */
+  PathRun p;
+  p.path = {w.leaf, w.ca, w.root};
+  p.policy.soft_fail = 1;
+  p.load_crl(root_list());
+  p.load_crl(numbered(1, {crlb::entry(5, 1)}, true));
+  crlb::Crl part = list_of("ca", kCaKey);
+  crlb::Idp some;
+  some.some_reasons_set = true;
+  some.some_reasons = crlb::kKeyCompromise;
+  part.extensions = {crlb::number_ext(1), crlb::idp_ext(some)};
+  p.load_crl(crlb::build(part));
+  EXPECT_EQ(p.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(p.at(0).stale, 1);
+}
+
+/* A responder that states "unspecified" says no more than one that states no
+ * reason, and neither proves that the revocation is permanent. */
+TEST(RevPath, AStaleUnspecifiedAnswerIsNoEvidence) {
+  World w;
+  for (int reason : {-1, 0}) {
+    PathRun r;
+    r.path = {w.leaf, w.ca, w.root};
+    r.load_crl(root_list());
+    r.load_crl(ca_list());
+    r.staples = {staple(0, good_staple(w))};
+    r.fetched = {fetched_ocsp(0, expired_ocsp(w, reason, 30))};
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED) << reason;
+    r.staples.clear();
+    r.fetched.push_back(fetched_ocsp(0, revoked_ocsp(w, reason, false)));
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED) << reason << ": in force it revokes";
+  }
+}
+
+/* A list for the reason certificateHold only can say nothing permanent. */
+TEST(RevPath, AStaleListOfHoldsIsNoEvidence) {
+  World w;
+  for (int reason : {-1, 0, 6}) {
+    for (int delta = 0; delta < 2; delta++) {
+      SCOPED_TRACE(::testing::Message() << reason << (delta ? " delta" : ""));
+      crlb::Crl c = list_of("ca", kCaKey);
+      crlb::Idp idp;
+      idp.some_reasons_set = true;
+      idp.some_reasons = crlb::kHold;
+      c.extensions = {crlb::number_ext(7), crlb::idp_ext(idp)};
+      if (delta) {
+        c.extensions.push_back(crlb::delta_ext(6));
+      } else {
+        c.this_update = kNow - 3 * kDay;
+        c.next_update = kNow - 2 * kDay;
+      }
+      c.entries = {crlb::entry(5, reason)};
+      PathRun r;
+      r.path = {w.leaf, w.ca, w.root};
+      r.policy.soft_fail = 1;
+      r.staples = {staple(0, good_staple(w))};
+      r.load_crl(root_list());
+      r.fetched = {fetched_crl(0, crlb::build(c))};
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+      r.staples.clear();
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_UNCHECKED_SOFT);
+    }
+  }
 }

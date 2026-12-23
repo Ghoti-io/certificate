@@ -92,6 +92,7 @@ static void inside(const uint8_t * data, size_t size, const void * view,
 
 static void same_entry(const GCERT_CrlEntry & a, const GCERT_CrlEntry & b) {
   if (a.revoked_at != b.revoked_at || a.reason_code != b.reason_code ||
+      a.permanent != b.permanent ||
       a.invalidity_date != b.invalidity_date ||
       gcert_crl_bytes_cmp(a.serial, a.serial_len, b.serial, b.serial_len) != 0) {
     __builtin_trap();
@@ -106,6 +107,12 @@ static void agree(const GCERT_Crl * crl, const GCERT_CrlIndex * index, const uns
   GCERT_Result w = gcert_crl_lookup(crl, nullptr, name, name_len, serial, serial_len, &walked);
   GCERT_Result x = gcert_crl_lookup(crl, index, name, name_len, serial, serial_len, &indexed);
   if (w != x) {
+    __builtin_trap();
+  }
+  /* A list the store lets take another's place could decide about anyone. */
+  if (gcert_crl_index_could_decide(crl, index) &&
+      (w != GCERT_OK ||
+          !gcert_crl_entries_usable(crl, walked.critical_unknown, walked.cert_issuer_seen))) {
     __builtin_trap();
   }
   if (w == GCERT_OK) {
@@ -277,7 +284,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
           plain.invalidity_date != fast.invalidity_date ||
           plain.this_update != fast.this_update || plain.next_update != fast.next_update ||
           plain.expires != fast.expires || plain.stale != fast.stale ||
-          plain.delta_only != fast.delta_only) {
+          plain.delta_only != fast.delta_only || plain.permanent != fast.permanent ||
+          plain.as_of != fast.as_of) {
         __builtin_trap();
       }
     } else {
