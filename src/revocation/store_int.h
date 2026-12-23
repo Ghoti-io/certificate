@@ -119,6 +119,14 @@ int gcert_revstore_memo_get(GCERT_RevocationStore * store, GCERT_RevEntry * e,
  * revokes stands; it says good of nothing. */
 int gcert_revstore_outdated(GCERT_RevocationStore * store, const GCERT_RevEntry * e);
 
+/* A check accepted @p e while its signer was in force. Remembered as long as
+ * the entry lives. */
+void gcert_revstore_accept(GCERT_RevocationStore * store, GCERT_RevEntry * e);
+
+/* Did the caller load @p e, or has a check accepted it in time
+ * (gcert_revstore_accept)? */
+int gcert_revstore_known(GCERT_RevocationStore * store, const GCERT_RevEntry * e);
+
 /* Did the caller load @p e, or has some key verified its signature? */
 int gcert_revstore_trusted(GCERT_RevocationStore * store, const GCERT_RevEntry * e);
 

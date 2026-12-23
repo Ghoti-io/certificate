@@ -4312,8 +4312,9 @@ TEST(RevPath, EvidenceWhoseSuccessorFindsNoMemoryNoLongerSaysGood) {
 /* --- A responder whose certificate has expired ----------------------------- */
 
 /* A permanent revocation outlives the certificate of the responder that signed
- * it, which was in force at the answer's thisUpdate; nothing else does, and
- * nothing else asked of the responder is let go. */
+ * it, which was in force at the answer's thisUpdate, when it was accepted by
+ * then or the application loads it; nothing else does, and nothing else asked
+ * of the responder is let go. */
 TEST(RevPath, APermanentRevocationOutlivesItsRespondersCertificate) {
   World w;
   const Bytes signing = ocspb::eku_extension({ocspb::kOidOcspSigning});
@@ -4330,27 +4331,44 @@ TEST(RevPath, APermanentRevocationOutlivesItsRespondersCertificate) {
     r.singles[0].next_update = kNow + 7 * kDay;
     return ocspb::build(r);
   };
-  auto status = [&](PathRun & r, const Bytes & der, int64_t day) {
+  auto status = [&](PathRun & r, const Bytes & der, int64_t day, bool load = false) {
     r.path = {w.leaf, w.ca};
     r.policy.soft_fail = 1;
     r.s();
-    r.fetched = {fetched_ocsp(0, der)};
+    if (load) {
+      r.load_ocsp(der);
+    } else {
+      r.fetched = {fetched_ocsp(0, der)};
+    }
     r.go(kNow + day * kDay);
     return r.at(0).status;
   };
   const Bytes two_days = responder(kNow - kDay, kNow + 2 * kDay, kCaKey, {signing, nocheck});
   for (int64_t day : {0, 1, 3, 6, 9}) {   /* the answer's own week ends between the last two */
     SCOPED_TRACE(day);
-    PathRun r;
-    EXPECT_EQ(status(r, answer(two_days, GCERT_OCSP_REVOKED, 1), day), GCERT_OUTCOME_REVOKED);
-    EXPECT_EQ(r.at(0).stale, day > 2);
-    if (day > 2) {
-      EXPECT_LE(r.at(0).expires, kNow + day * kDay);
-      EXPECT_EQ(r.out->target_count, 1u);
+    const Bytes says = answer(two_days, GCERT_OCSP_REVOKED, 1);
+    for (int how = 0; how < 2; how++) {
+      PathRun r;
+      if (how) {
+        EXPECT_EQ(status(r, says, day, true), GCERT_OUTCOME_REVOKED) << "loaded";
+      } else {
+        EXPECT_EQ(status(r, says, 0), GCERT_OUTCOME_REVOKED) << "accepted on day 0";
+        r.fetched.clear();
+        EXPECT_EQ(r.go(kNow + day * kDay).verdict, GCERT_PATH_REVOKED);
+      }
+      EXPECT_EQ(r.at(0).stale, day > 2);
+      if (day > 2) {
+        EXPECT_LE(r.at(0).expires, kNow + day * kDay);
+        EXPECT_EQ(r.out->target_count, 1u);
+      }
+      EXPECT_EQ(r.go(kNow + 20 * kDay).verdict, GCERT_PATH_REVOKED);
     }
-    r.fetched.clear();   /* and from the store */
-    EXPECT_EQ(r.go(kNow + day * kDay).verdict, GCERT_PATH_REVOKED);
-    EXPECT_EQ(r.go(kNow + 20 * kDay).verdict, GCERT_PATH_REVOKED);
+    /* First seen that day. */
+    PathRun r;
+    EXPECT_EQ(status(r, says, day), day > 2 ? GCERT_OUTCOME_UNCHECKED : GCERT_OUTCOME_REVOKED);
+    r.fetched.clear();
+    EXPECT_EQ(r.go(kNow + 20 * kDay).verdict, day > 2 ? GCERT_PATH_UNCHECKED_SOFT : GCERT_PATH_REVOKED);
+    EXPECT_EQ(stats_of(r).entries, day > 2 ? 0u : 1u);
   }
   struct Said {
     const char * what;
@@ -4366,7 +4384,7 @@ TEST(RevPath, APermanentRevocationOutlivesItsRespondersCertificate) {
     PathRun r;
     EXPECT_EQ(status(r, answer(two_days, c.status, c.reason), 0), c.at_once);
     PathRun later;
-    EXPECT_EQ(status(later, answer(two_days, c.status, c.reason), 3), GCERT_OUTCOME_UNCHECKED);
+    EXPECT_EQ(status(later, answer(two_days, c.status, c.reason), 3, true), GCERT_OUTCOME_UNCHECKED);
   }
   const std::vector<std::pair<std::string, Bytes>> never = {
       {"expired before the answer", responder(kNow - 9 * kDay, kNow - kDay, kCaKey, {signing, nocheck})},
@@ -4377,13 +4395,13 @@ TEST(RevPath, APermanentRevocationOutlivesItsRespondersCertificate) {
   for (const auto & n : never) {
     SCOPED_TRACE(n.first);
     PathRun r;
-    EXPECT_EQ(status(r, answer(n.second, GCERT_OCSP_REVOKED, 1), 3), GCERT_OUTCOME_UNCHECKED);
+    EXPECT_EQ(status(r, answer(n.second, GCERT_OCSP_REVOKED, 1), 3, true), GCERT_OUTCOME_UNCHECKED);
   }
   /* Its own revocation counts as before. */
   PathRun k;
   k.load_crl(responder_list({crlb::entry(4, 1)}));
   EXPECT_EQ(status(k, answer(responder(kNow - kDay, kNow + 2 * kDay, kCaKey,
-      {signing, cdp({"http://ca.example/resp.crl"})}), GCERT_OCSP_REVOKED, 1), 3),
+      {signing, cdp({"http://ca.example/resp.crl"})}), GCERT_OCSP_REVOKED, 1), 3, true),
       GCERT_OUTCOME_UNCHECKED);
 }
 
@@ -4429,14 +4447,14 @@ Bytes ica_cert(int64_t from, int64_t to, const std::string & issuer = "root",
       {crlb::ku_extension(usage), cdp({"http://root.example/ica.crl"})}, serial, from, to);
 }
 
-/* The indirect leaf under a soft policy: root's list in force, @p pool, @p lists fetched. */
+/* The indirect leaf under a soft policy: @p pool, @p lists loaded. */
 void indirect_run(PathRun & r, const std::vector<Bytes> & pool, const std::vector<Bytes> & lists) {
   World w;
   r.path = {w.indirect_leaf, w.ca, w.root};
   r.policy.soft_fail = 1;
   r.pool = pool;
   for (const Bytes & l : lists) {
-    r.fetched.push_back(fetched_crl(0, l));
+    r.load_crl(l);
   }
   r.go();
 }
@@ -4445,7 +4463,7 @@ void indirect_run(PathRun & r, const std::vector<Bytes> & pool, const std::vecto
 
 /* A permanent revocation outlives the certificate of the CRL issuer that
  * signed it, whose path was valid at the list's thisUpdate, whether the list
- * itself has expired or not. */
+ * itself has expired or not, when it was accepted by then or is loaded. */
 TEST(RevPath, APermanentRevocationOutlivesItsCrlIssuersCertificate) {
   const Bytes ended = ica_cert(kNow - 30 * kDay, kNow - kDay);
   const int64_t until[] = {kNow - 2 * kDay, kNow + 4 * kDay};
@@ -4467,8 +4485,6 @@ TEST(RevPath, APermanentRevocationOutlivesItsCrlIssuersCertificate) {
         EXPECT_EQ(r.at(0).delta_only, base != 0);
         EXPECT_LE(r.at(0).expires, kNow);
         EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_GOOD);
-        r.fetched.clear();   /* and from the store */
-        EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
         /* With a forged one, later, beside it. */
         IndirectList forged = l;
         forged.signer = kStrangerKey;
@@ -4477,11 +4493,43 @@ TEST(RevPath, APermanentRevocationOutlivesItsCrlIssuersCertificate) {
         r.fetched = {fetched_crl(0, forged.der())};
         EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
         /* No verification to be had for it is said. */
-        r.fetched = {fetched_crl(0, l.der())};
-        gcert_revstore_free(r.store);
-        r.store = nullptr;
-        r.max_checks = 1;
-        EXPECT_EQ(r.go().verdict, GCERT_PATH_UNREAD_REVOCATION);
+        PathRun few;
+        few.max_checks = 1;
+        indirect_run(few, {ended}, {l.der()});
+        EXPECT_EQ(few.out->verdict, GCERT_PATH_UNREAD_REVOCATION);
+        /* Fetched: in time, and only now. */
+        PathRun f;
+        crlb::Crl long_since = list_of("root", kRootKey);
+        long_since.this_update = kNow - 4 * kDay;
+        f.load_crl(crlb::build(long_since));
+        f.path = r.path;
+        f.pool = r.pool;
+        f.policy.soft_fail = 1;
+        size_t held = 0;
+        EXPECT_EQ(keep(f, {fetched_crl(0, l.der())}, &held), GCERT_OK);
+        EXPECT_EQ(held, 0u);
+        f.fetched = {fetched_crl(0, l.der())};
+        EXPECT_EQ(f.go().verdict, GCERT_PATH_UNCHECKED_SOFT);
+        f.fetched.clear();
+        const Bytes in_time = l.der();
+        for (int raw = 0; raw < 2; raw++) {   /* fetched for a check, or in the store for it to verify */
+          SCOPED_TRACE(raw);
+          PathRun early;
+          early.path = f.path;
+          early.pool = f.pool;
+          early.load_crl(crlb::build(long_since));
+          if (raw) {
+            EXPECT_EQ(gcert_revstore_add_crl(early.s(), in_time.data(), in_time.size(), GCERT_STORE_FETCHED,
+                kNow - 5 * kDay / 2, nullptr), GCERT_OK);
+          } else {
+            early.fetched = {fetched_crl(0, in_time)};
+          }
+          EXPECT_EQ(early.go(kNow - 5 * kDay / 2).verdict, GCERT_PATH_REVOKED);
+          EXPECT_EQ(early.at(0).stale, 0);
+          early.fetched.clear();
+          EXPECT_EQ(early.go().verdict, GCERT_PATH_REVOKED);
+          EXPECT_EQ(early.at(0).stale, 1);
+        }
       }
     }
   }
@@ -4503,10 +4551,10 @@ TEST(RevPath, APermanentRevocationOutlivesItsCrlIssuersCertificate) {
     indirect_run(r, {under, mid(kNow - 30 * kDay, then ? kNow - kDay : kNow - 4 * kDay)}, {l.der()});
     EXPECT_EQ(r.at(0).status, then ? GCERT_OUTCOME_REVOKED : GCERT_OUTCOME_UNCHECKED);
     if (then) {
-      gcert_revstore_free(r.store);
-      r.store = nullptr;
-      r.max_checks = 1;   /* the path alone takes two */
-      EXPECT_EQ(r.go().verdict, GCERT_PATH_UNREAD_REVOCATION);
+      PathRun few;
+      few.max_checks = 1;   /* the path alone takes two */
+      indirect_run(few, r.pool, {l.der()});
+      EXPECT_EQ(few.out->verdict, GCERT_PATH_UNREAD_REVOCATION);
     }
   }
 }
@@ -4745,6 +4793,120 @@ TEST(RevPath, ARevokedCrlIssuersLaterListHidesNoRevocation) {
     EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
     r.fetched.clear();
     EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+  }
+}
+
+/* --- The key of an expired signer ------------------------------------------ */
+
+/* Whoever has the key of an expired responder or CRL issuer dates what they
+ * sign as they like. Evidence that comes only after the certificate ended
+ * revokes nothing, however it comes; loaded by the application it does. */
+TEST(RevPath, TheKeyOfAnExpiredSignerRevokesNothingNew) {
+  World w;
+  for (int crl = 0; crl < 2; crl++) {
+    for (int nocheck = 0; nocheck < 2 - crl; nocheck++) {
+      Answer forged;
+      PathRun r;
+      if (crl) {
+        IndirectList l;
+        l.from = kNow - 5 * kDay;
+        l.to = kNow + 4 * kDay;
+        l.entries = {crlb::entry(5, 1)};
+        forged = fetched_crl(0, l.der());
+        r.path = {w.indirect_leaf, w.ca, w.root};
+        r.pool = {ica_cert(kNow - 30 * kDay, kNow - 2 * kDay)};
+      } else {
+        const Bytes cert = pki::raw_cert(pki::name("responder"), pki::name("ca"), kResponderKey, kCaKey,
+            {ocspb::eku_extension({ocspb::kOidOcspSigning}),
+             nocheck ? ocspb::nocheck_extension() : cdp({"http://ca.example/resp.crl"})}, 4,
+            kNow - 30 * kDay, kNow - 2 * kDay);
+        ocspb::Response a = delegated(w);
+        a.certs = {cert};
+        a.singles[0].status = GCERT_OCSP_REVOKED;
+        a.singles[0].reason = 1;
+        a.singles[0].this_update = kNow - 5 * kDay;
+        a.singles[0].next_update = kNow + 4 * kDay;
+        forged = fetched_ocsp(0, ocspb::build(a));
+        r.path = {w.leaf, w.ca, w.root};
+      }
+      const auto add = crl ? gcert_revstore_add_crl : gcert_revstore_add_ocsp;
+      for (int soft = 0; soft < 2; soft++) {
+        SCOPED_TRACE(::testing::Message() << (crl ? "crl" : "ocsp") << " nocheck " << nocheck << " soft " << soft);
+        gcert_revstore_free(r.store);
+        r.store = nullptr;
+        r.policy.soft_fail = soft;
+        r.staples.clear();
+        r.fetched.clear();
+        r.load_crl(root_list());
+        r.load_crl(ca_list());   /* in force, and it does not list the responder */
+        const GCERT_PathVerdict before = r.go().verdict;
+        EXPECT_EQ(before, !crl ? GCERT_PATH_CHECKED : soft ? GCERT_PATH_UNCHECKED_SOFT
+                                                           : GCERT_PATH_UNCHECKED_HARD);
+        size_t held = 9;
+        EXPECT_EQ(keep(r, {forged}, &held), GCERT_OK);
+        EXPECT_EQ(held, 0u);
+        EXPECT_EQ(r.go().verdict, before) << "add_fetched";
+        r.fetched = {forged};
+        EXPECT_EQ(r.go().verdict, before) << "fetched";
+        r.staples = {staple(0, good_staple(w))};
+        EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED) << "fetched, beside a good staple";
+        r.staples.clear();
+        r.fetched.clear();
+        if (!crl) {
+          r.staples = {staple(0, forged.der)};
+          r.go();
+          EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD) << "a staple";
+          EXPECT_EQ(r.at(0).staple_status, GCERT_STAPLE_BAD);
+          r.staples.clear();
+        }
+        EXPECT_EQ(add(r.s(), forged.der.data(), forged.der.size(), GCERT_STORE_FETCHED, kNow, nullptr),
+            GCERT_OK);
+        EXPECT_EQ(r.go().verdict, before) << "in the store, as fetched";
+        /* The application's word for it. */
+        EXPECT_EQ(add(r.s(), forged.der.data(), forged.der.size(), GCERT_STORE_LOADED, kNow, nullptr),
+            GCERT_OK);
+        EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+        EXPECT_EQ(r.at(0).stale, 1);
+      }
+    }
+  }
+}
+
+/* What a check refused while the signer was in force, since it was revoked, is
+ * not known by that: its CA drops the entry once the certificate has ended.
+ * What it took is, also when its budget left the signer's own status unread. */
+TEST(RevPath, WhatARevokedResponderSaidIsNotKnown) {
+  World w;
+  for (int listed = 0; listed < 2; listed++) {
+    SCOPED_TRACE(listed);
+    ocspb::Response a = delegated(w);
+    a.certs = {pki::raw_cert(pki::name("responder"), pki::name("ca"), kResponderKey, kCaKey,
+        {ocspb::eku_extension({ocspb::kOidOcspSigning}), cdp({"http://ca.example/resp.crl"})}, 4, kNow - kDay,
+        kNow + kDay)};
+    a.singles[0].status = GCERT_OCSP_REVOKED;
+    a.singles[0].reason = 1;
+    a.singles[0].this_update = kNow - 60;
+    a.singles[0].next_update = kNow + 9 * kDay;
+    const Bytes der = ocspb::build(a);
+    PathRun r;
+    r.path = {w.leaf, w.ca};
+    r.policy.soft_fail = 1;
+    const Bytes list = numbered(7, listed ? std::vector<crlb::Entry>{crlb::entry(4, 1)} : std::vector<crlb::Entry>{},
+        false);
+    EXPECT_EQ(gcert_revstore_add_crl(r.s(), list.data(), list.size(),
+        listed ? GCERT_STORE_LOADED : GCERT_STORE_FETCHED, kNow, nullptr), GCERT_OK);
+    EXPECT_EQ(gcert_revstore_add_ocsp(r.s(), der.data(), der.size(), GCERT_STORE_FETCHED, kNow, nullptr), GCERT_OK);
+    r.max_checks = listed ? 0 : 4;   /* half of it for what the store has not verified */
+    r.go();
+    EXPECT_EQ(r.at(0).status, listed ? GCERT_OUTCOME_GOOD : GCERT_OUTCOME_REVOKED);
+    r.max_checks = 0;
+    crlb::Crl next = list_of("ca", kCaKey);
+    next.extensions = {crlb::number_ext(8)};
+    next.this_update = kNow + 2 * kDay;
+    next.next_update = kNow + 5 * kDay;
+    r.load_crl(crlb::build(next));
+    r.go(kNow + 3 * kDay);
+    EXPECT_EQ(r.at(0).status, listed ? GCERT_OUTCOME_GOOD : GCERT_OUTCOME_REVOKED);
   }
 }
 

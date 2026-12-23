@@ -157,11 +157,30 @@ else. The rules:
   answer whose signer is currently authorized, and (6) one that has not
   expired. Stale evidence is what sets (6) aside for a permanent revocation, and
   (4) goes with it: the delegated responder's certificate has to have been in
-  force at the answer's thisUpdate, and not now. Responders' certificates
+  force at the answer's thisUpdate, and the answer has to have been known before
+  the certificate ended (next point). Responders' certificates
   often live days, so to ask for now would have the revocation lapse with
   them. The rest of 4.2.2.2 holds: issued by the CA, for OCSP signing,
   and not itself revoked. A good answer, a hold, and one without a permanent
   reason still need a responder in force now.
+- **Only what was known when the signer's certificate ended.** Whoever signs
+  writes thisUpdate, so "in force at thisUpdate" is the word of whoever has the
+  key. A key stolen after its certificate ended, or before, could sign a
+  revocation of any of the CA's certificates, dated back, and it would never
+  lapse. Asking for the signer's own revocation does not help: RFC 5280 3.3 lets
+  a CA drop an entry once it has been on one list past the certificate's end, and
+  a responder with id-pkix-ocsp-nocheck is trusted for its certificate's lifetime
+  (RFC 6960 4.2.2.2.1), which was the bound on a stolen key. The rule is there so
+  that a revocation is not forgotten, not to take new ones. So the store
+  remembers with an entry that a check accepted it while its signer was in force,
+  and what the application loads is the application's word. A staple, a fetched
+  answer, an entry nothing accepted in time, and evidence handed to
+  `gcert_crl_check` or `gcert_ocsp_check` do not count. What remains: a key
+  stolen while its certificate is in force can revoke until its CA revokes the
+  certificate, and what was accepted by then counts whenever no list says that
+  the signer is revoked, so again once the CA has dropped that entry; and a
+  genuine revocation
+  first seen after its signer's certificate ended is not counted.
 - **Nothing takes it back.** No conforming authority says good of a
   certificate it has revoked for good: RFC 5280 3.3 keeps the entry on every
   list until the certificate has expired, 5.3.1 has removeFromCRL lift only a
@@ -197,9 +216,9 @@ else. The rules:
   whose 6.1.3 (a)(2) asks that each validity period include the current time.
   So the end of the CRL issuer's certificate used to take its permanent
   revocations with it. For those alone the path is validated as of the list's
-  thisUpdate instead, within the clock skew: a signature made while the
-  certificate was good does not become untrue when it ends, and 3.3 leaves the
-  entry standing. Everything else (f) and (g) ask is asked: the same trust
+  thisUpdate instead, within the clock skew, when the list was known before the
+  certificate ended (above): a signature made while the certificate was good does
+  not become untrue when it ends, and 3.3 leaves the entry standing. Everything else (f) and (g) ask is asked: the same trust
   anchor, cRLSign, the signature; and the CRL issuer's own revocation is still
   asked as of now. A hold, an absent reason on a partition that includes holds,
   and a list's silence stay subject to (f) as written. A list still fresh by

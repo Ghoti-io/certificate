@@ -1139,7 +1139,8 @@ static const GCERT_Revocation * signer_status(Ctx * c, size_t k) {
  * certificate's path comes before the list's signature, so that no key
  * without one is ever remembered as having signed a list.
  *
- * @p late: the list is read for a permanent revocation only. When no signer
+ * @p late: the list is read for a permanent revocation only, and was accepted
+ * before its signer's certificate ended (GCERT_RevHook::known). When no signer
  * has a path now, one that had a path at the list's thisUpdate is taken, with
  * Memo::signer_outlived: RFC 5280 6.3.3 (f) validates the path as of now, and
  * the revocation was final when it was signed.
@@ -1532,9 +1533,11 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
  * (displaced).
  *
  * The signer's certificate may have expired too, provided it was in force when
- * the list was issued (find_signer). A list still fresh by its own dates whose
- * signer's has is read here for the same: what it revokes for good must not
- * depend on which of the two ended first. Why it failed is said already. */
+ * the list was issued (find_signer) and the list was accepted by then
+ * (GCERT_RevHook::known): whoever has the key of an expired one can date a list
+ * back. A list still fresh by its own dates whose signer's has is read here for
+ * the same: what it revokes for good must not depend on which of the two ended
+ * first. Why it failed is said already. */
 static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
     const Point * at, size_t i, Gather * g) {
   const GCERT_Crl * l = c->crls[i].crl;
@@ -1546,8 +1549,13 @@ static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
   int64_t floor = INT64_MAX;
   int alone = l->delta;
   const int fresh_yet = list_fresh(c, i) == GCERT_REVOCATION_NONE;
+  const int late = c->hook != NULL && c->hook->known != NULL &&
+      c->hook->known(c->hook->ctx, l, NULL);
   size_t w;
 
+  if (fresh_yet && !late) {
+    return;  /* read already, as a list in force */
+  }
   if (in_scope(c, cert, at, i, g) == 0) {
     return;
   }
@@ -1564,7 +1572,7 @@ static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
     }
     return;
   }
-  why = find_signer(c, i, cert, at->dp.crl_issuer != NULL, issuer, depth, 1, g, &signer,
+  why = find_signer(c, i, cert, at->dp.crl_issuer != NULL, issuer, depth, late, g, &signer,
       &pool_at);
   if (c->error != GCERT_OK) {
     return;
@@ -2365,13 +2373,15 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
       &signer, &kind, &why);
   if (result == GCERT_OK && signer == NULL && found == GCERT_OK &&
       says == GCERT_REVOCATION_NONE && answer.status == GCERT_OCSP_REVOKED &&
-      gcert_crl_reason_permanent(answer.reason_code)) {
+      gcert_crl_reason_permanent(answer.reason_code) && hook != NULL && hook->known != NULL &&
+      hook->known(hook->ctx, NULL, ocsp)) {
     /* A permanent revocation outlives the answer that states it (step 6), and
      * so the certificate of the responder that signed it, which had to be in
      * force when the answer was: RFC 6960 3.2 asks for a signer authorized now
-     * as it asks for an answer that has not expired. So it is read when what
-     * has expired is. */
-    if (hook != NULL && hook->defer_stale) {
+     * as it asks for an answer that has not expired. Only one known before the
+     * certificate ended: whoever has the key of an expired one can date an
+     * answer back. It is read when what has expired is. */
+    if (hook->defer_stale) {
       left->deferred = 1;
       unusable(out, GCERT_REVOCATION_STALE);
       set_times(out, answer.this_update, answer.have_next_update, answer.next_update, &p);

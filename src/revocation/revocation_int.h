@@ -71,6 +71,11 @@ typedef struct GCERT_RevHook {
    * the check is not handed? Then it still revokes, and says good of nothing.
    * NULL: never. */
   int (*outdated)(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp);
+  /* Was @p crl or @p ocsp (the other is NULL) accepted while its signer was in
+   * force, or loaded by the application? Only then does what it revokes for
+   * good count once its signer's certificate has expired: the holder of an
+   * expired key dates what they sign as they like. NULL: never. */
+  int (*known)(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp);
   /* How many verifications the functions above have refused so far, read
    * around each call to tell a refusal from a signature that does not verify.
    * NULL: none ever is. */

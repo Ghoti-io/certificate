@@ -242,7 +242,8 @@ typedef struct GCERT_Revocation {
    * certificate good, nor covers a reason. RFC 5280 has two reasons that are
    * not permanent, certificateHold and removeFromCRL; for an absent one see
    * @p permanent. Evidence whose signer's certificate has expired since it was
-   * issued is past its freshness too, whatever its own dates. 0 for any other
+   * issued is past its freshness too, whatever its own dates, and counts only
+   * if it was known by then (::GCERT_STORE_LOADED). 0 for any other
    * result. A caller that sees 1 is reading evidence it should have replaced.
    */
   int stale;
@@ -485,8 +486,13 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    hold is no evidence, a stale removeFromCRL lifts nothing, and a stale
  *    list covers no reason. The same rule reads the lists about a CRL
  *    issuer (step 7) and a delegated OCSP responder.
- *    **Past its CRL issuer's certificate** a list revokes for the same
- *    permanent reasons, also while it is fresh, and says nothing else. RFC
+ *    **Past its CRL issuer's certificate** a list in a store that was known
+ *    before the certificate ended revokes for the same permanent reasons, also
+ *    while it is fresh, and says nothing else. Known is a list a check of ::gcert_revocation_check_path accepted while its CRL
+ *    issuer's path was valid, or one the application loaded
+ *    (::GCERT_STORE_LOADED). A list in @p crls here, a fetched one, or one stored
+ *    as ::GCERT_STORE_FETCHED that no check accepted in time is not known: whoever
+ *    holds the key of an expired certificate can date a list back. RFC
  *    5280 6.3.3 (f) validates the CRL issuer's path as of the current time; a
  *    pool certificate with no path at @p now is taken here when it had one at
  *    the list's thisUpdate, or within GCERT_RevocationPolicy::clock_skew of it,
@@ -566,11 +572,16 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509
  *      digitalSignature when it carries keyUsage (RFC 5280 4.2.1.3; the
  *      issuer's own key is not held to this, since CA keys commonly lack
  *      it), and be in force at @p now within the clock skew either side.
- *      **For an answer that says revoked and gives a permanent reason, in
- *      force at its thisUpdate is enough** (within the same skew): the
- *      revocation outlives the responder's certificate as it outlives the
- *      answer (step 6), and is reported as stale. Everything else asked of
- *      the certificate stays asked.
+ *      **For an answer in a store that says revoked and gives a permanent
+ *      reason, in force at its thisUpdate is enough** (within the same skew)
+ *      when the answer was known before the certificate ended: a check of
+ *      ::gcert_revocation_check_path accepted it by then, or the application
+ *      loaded it (::GCERT_STORE_LOADED). The revocation outlives the
+ *      responder's certificate as it outlives the answer (step 6), and is
+ *      reported as stale. Everything else asked of the certificate stays
+ *      asked. An answer handed to this function, a
+ *      staple or a fetched answer is not known: whoever holds the key of an
+ *      expired certificate can date an answer back.
  *
  *    The first whose key verifies the response's signature signs it.
  *    ::GCERT_REVOCATION_BAD_SIGNATURE when some candidate qualified and none
@@ -773,12 +784,16 @@ GCERT_API GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidenc
 typedef struct GCERT_RevocationStore GCERT_RevocationStore;
 
 /** ::gcert_revstore_add_crl, ::gcert_revstore_add_ocsp: evidence the caller
- *  configured, never evicted while it is in force. */
+ *  configured, never evicted while it is in force. **The caller vouches that it
+ *  was issued when it says it was**: a permanent revocation in it counts also
+ *  when its delegated responder's or CRL issuer's certificate has expired by the
+ *  time it is first read. Its signature and its signer are checked as ever. */
 #define GCERT_STORE_LOADED 1u
 
 /** ::gcert_revstore_add_crl, ::gcert_revstore_add_ocsp: evidence fetched, and not
- *  verified, so evicted before any that is. Prefer ::gcert_revstore_add_fetched,
- *  which verifies it first. */
+ *  verified, so evicted before any that is. Once its signer's certificate has
+ *  expired it revokes only if a check accepted it before that. Prefer
+ *  ::gcert_revstore_add_fetched, which verifies it first. */
 #define GCERT_STORE_FETCHED 2u
 
 /** @brief What a store holds; see ::gcert_revstore_stats. */
@@ -852,7 +867,10 @@ GCERT_API GCERT_Result gcert_revstore_serve(GCERT_RevocationStore * store,
  *
  * For evidence the caller configured. **What was fetched goes through
  * ::gcert_revstore_add_fetched**: CRLs and OCSP responses travel over plain
- * HTTP, so anyone on the way may have written them.
+ * HTTP, so anyone on the way may have written them. Loading a list
+ * (::GCERT_STORE_LOADED) vouches for when it was issued, which matters once the
+ * certificate of its signer has expired: the signature alone then no longer
+ * shows it, since whoever holds that key by now can date a list back.
  *
  * The list is parsed and indexed; ::GCERT_ERR_CORRUPT, ::GCERT_ERR_LIMIT and
  * ::GCERT_ERR_UNSUPPORTED from either leave nothing stored. A list with a
@@ -1444,6 +1462,8 @@ GCERT_API GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck *
  * What does not pass is not an error: it is not kept, and @p *held does not
  * count it. A delta passes beside its complete list, in the store or handed in
  * with it, or alone for a permanent revocation of a certificate on the path.
+ * What a signer signed whose certificate has ended by @p now does not pass,
+ * whatever its dates; what passed before that stays, and goes on revoking.
  *
  * @param in Its store must not be NULL.
  * @param now The caller's clock, in seconds since 1970-01-01 UTC.

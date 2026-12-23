@@ -165,6 +165,7 @@ struct GCERT_RevEntry {
   size_t refs;
   int in_store;
   int verified;                   /* some key verified its signature, remembered or not */
+  int accepted;                   /* gcert_revstore_accept */
   int outdated;                   /* newer evidence verified that the store does not hold (outdate) */
   unsigned char newer[NEWER_MAX][32];  /* the keys that verified such, while none has this entry */
   size_t newer_count;
@@ -1869,6 +1870,20 @@ int gcert_revstore_outdated(GCERT_RevocationStore * s, const GCERT_RevEntry * e)
   outdated = e->outdated;
   GCU_MUTEX_UNLOCK(s->lock);
   return outdated;
+}
+
+void gcert_revstore_accept(GCERT_RevocationStore * s, GCERT_RevEntry * e) {
+  GCU_MUTEX_LOCK(s->lock);
+  e->accepted = 1;
+  GCU_MUTEX_UNLOCK(s->lock);
+}
+
+int gcert_revstore_known(GCERT_RevocationStore * s, const GCERT_RevEntry * e) {
+  int known;
+  GCU_MUTEX_LOCK(s->lock);
+  known = e->accepted || e->origin == GCERT_STORE_LOADED;
+  GCU_MUTEX_UNLOCK(s->lock);
+  return known;
 }
 
 int gcert_revstore_trusted(GCERT_RevocationStore * s, const GCERT_RevEntry * e) {

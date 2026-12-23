@@ -354,10 +354,28 @@ static int hook_outdated(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * o
   return rec->entry != NULL && gcert_revstore_outdated(c->in->store, rec->entry);
 }
 
+/* Was this accepted while its signer was in force, or loaded? What is only in
+ * hand, a staple or a fetched answer, was not. */
+static int hook_known(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp) {
+  const Ctx * c = (const Ctx *)ctx;
+  const Rec * rec = crl != NULL ? rec_of(crl, offsetof(Rec, crl))
+                                : rec_of(ocsp, offsetof(Rec, ocsp));
+  return rec->entry != NULL && gcert_revstore_known(c->in->store, rec->entry);
+}
+
+/* The checks accepted @p rec: its signer is in force, or it was known already
+ * (hook_known). */
+static void accepted(Ctx * c, Rec * rec) {
+  if (rec->entry != NULL) {
+    gcert_revstore_accept(c->in->store, rec->entry);
+  }
+}
+
 /* A CRL passed every step and decided: worth keeping, if it was fetched. */
 static void hook_used(void * ctx, const GCERT_Crl * crl) {
-  (void)ctx;
-  rec_of(crl, offsetof(Rec, crl))->usable = 1;
+  Rec * rec = rec_of(crl, offsetof(Rec, crl));
+  rec->usable = 1;
+  accepted((Ctx *)ctx, rec);
 }
 
 /* --- Evidence -------------------------------------------------------------- */
@@ -721,9 +739,10 @@ static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X50
   it->source = source_of(&it->r, channel);
   /* Usable for this path, so worth keeping if it was fetched: a response
    * refused for its nonce, its signer or its times is not. */
-  if (r == GCERT_OK && !it->limited && (it->r.status == GCERT_REVOCATION_GOOD ||
+  if (r == GCERT_OK && (it->r.status == GCERT_REVOCATION_GOOD ||
           it->r.status == GCERT_REVOCATION_REVOKED)) {
-    rec->usable = 1;
+    rec->usable |= !it->limited;
+    accepted(c, rec);
   }
   if (r == GCERT_ERR_LIMIT) {
     return GCERT_OK;  /* the response is unusable: it->r says MALFORMED */
@@ -1416,6 +1435,7 @@ static void store_fetched(Ctx * c, Kept * kept) {
     for (m = 0; m < f->memo_count; m++) {
       gcert_revstore_memo_put(c->in->store, e, f->memo[m].key, f->memo[m].ok, c->now);
     }
+    gcert_revstore_accept(c->in->store, e);
     gcert_revstore_unref(c->in->store, &e, 1);
   }
 }
@@ -1465,6 +1485,7 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   c.hook.cert_sig = hook_cert;
   c.hook.crl_used = hook_used;
   c.hook.outdated = hook_outdated;
+  c.hook.known = hook_known;
   c.hook.refused = &c.refused;
   n = in->path_len;
   checked = in->scope == GCERT_SCOPE_LEAF ? (n > 1 ? 1 : 0) : n - 1;
