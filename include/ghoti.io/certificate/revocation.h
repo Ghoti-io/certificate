@@ -403,8 +403,10 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    entries usable (step 6). So a certificateHold the newer list lifted
  *    does not revoke from the older, in either order of the candidates. A
  *    newer list signed by another key, or one that could not decide,
- *    displaces nothing. Later is the greater cRLNumber; a list without one
- *    neither displaces nor is displaced. Deltas are chosen by step 8's own rules.
+ *    displaces nothing. Later is the greater cRLNumber, or, of two lists
+ *    that both lack one, the later thisUpdate; when only one has a number,
+ *    or two dates are equal, neither is later, and an entry on either
+ *    revokes. Deltas are chosen by step 8's own rules.
  * 5. **Fresh** at @p now, by the rules of ::gcert_ocsp_check
  *    (::GCERT_REVOCATION_STALE, ::GCERT_REVOCATION_NOT_YET_VALID). A stale
  *    complete list stays usable (a)(1)(i) when deltas are in use, @p cert or
@@ -658,7 +660,8 @@ GCERT_API GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidenc
  * a list of a new issuer name costs the same once. CRLs of one issuer and
  * one scope (the issuer, the issuingDistributionPoint's bytes, the
  * authorityKeyIdentifier, and for a delta its BaseCRLNumber) supersede each
- * other by cRLNumber, but only once verified: see ::gcert_revstore_add_crl.
+ * other by cRLNumber, or by thisUpdate when neither has one, but only once
+ * verified: see ::gcert_revstore_add_crl.
  *
  * **Expiry.** An entry expires at its nextUpdate plus
  * ::GCERT_REVOCATION_SKEW_DEFAULT, or without one at its thisUpdate plus
@@ -752,15 +755,16 @@ GCERT_API void gcert_revstore_free(GCERT_RevocationStore * store);
  * (see ::GCERT_RevocationStore), within the bounds, so that a forged list
  * with a greater number, added directly, cannot push a genuine one out. A
  * list is superseded later, when a check has verified both it and a list of
- * its issuer and scope with a greater cRLNumber against the same issuer key:
+ * its issuer and scope with a greater cRLNumber (or, when neither has one, a
+ * later thisUpdate) against the same issuer key:
  * then the lesser leaves the store, once the greater is in force (neither
  * expired nor ahead of the clock) and if it has no critical extension that
  * makes it unusable, the lists that ::gcert_crl_check would take for the
  * current one. A complete list also takes the place of an expired delta
  * with a cRLNumber no greater than its own. A fetched list never displaces a
  * loaded one that has not expired (both stay), and a list's origin is never
- * handed to another. Lists without a cRLNumber never supersede or are
- * superseded, nor does a delta that puts any certificate on hold supersede
+ * handed to another. A list with a cRLNumber and one without never supersede
+ * each other, nor does a delta that puts any certificate on hold supersede
  * one that states a permanent revocation, which a hold does not undo.
  *
  * **Add what was fetched through ::gcert_revocation_check_path**, which

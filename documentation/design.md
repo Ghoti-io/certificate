@@ -197,6 +197,22 @@ revoked all the same. The rules:
 rests on such a delta; it is 0 when a complete list, or a delta beside one,
 says the same.
 
+**Which list is later, without numbers.** A later list of the same issuer,
+scope and key replaces an earlier one, whatever either says: RFC 5280 6.3.3
+reads the current list, and an entry leaves it for three reasons only. The
+certificate's validity ended (3.3), and then the path is refused before
+revocation is asked; a hold was lifted; or the issuer corrected a mistake, which
+is the issuer's to do. 5.2.3 requires a cRLNumber on every list and orders lists
+by it. Of two lists that both lack one, the later thisUpdate is the later list:
+the date is signed too, and 5.2.4 itself falls back on it between deltas.
+So a stale list's entry does not stand beside a fresh complete list issued
+after it that lacks the entry, and it does stand beside one issued before it,
+however long that one stays fresh. Equal dates order nothing, and the entry
+stands. Nor is either later when only one of the two has a number: an issuer
+that starts to number its lists has not said where the old ones belong, and
+numbers and dates together could order three lists in a circle, each passed over
+for the next, with the revocation read from none.
+
 `stale` on the result and on the outcome says that the revocation reported
 rests on such evidence, and `expires` is then in the past. When fresh and
 stale evidence both revoke, the fresh is reported and `stale` is 0. A caller
@@ -313,14 +329,15 @@ is kept beside the others of its issuer and scope, within the bounds. The
 scope is the issuer, the issuingDistributionPoint's bytes, the
 authorityKeyIdentifier, and for a delta its BaseCRLNumber. When a check has
 verified two lists of one issuer and scope against the same issuer key, the
-one with the lesser cRLNumber leaves the store, once the other is in force and if no critical extension makes it unusable. Those are the lists the check
+earlier one, by cRLNumber or, when neither has one, by thisUpdate, leaves the
+store, once the other is in force and if no critical extension makes it unusable. Those are the lists the check
 takes for the current one; anything less would let a list that cannot decide
 remove one that can. A fetched list never displaces a loaded one that has not
 expired, and a list's origin is never handed to another. A complete list in
 force also displaces an expired delta it is at least as new as. A forged list with a greater cRLNumber,
 added directly, therefore never verifies and never displaces the genuine
-one, which goes on deciding. Lists without a cRLNumber never supersede one
-another. Nor does a delta with any certificateHold on it supersede
+one, which goes on deciding. A list with a cRLNumber and one without never
+supersede each other. Nor does a delta with any certificateHold on it supersede
 one that states a permanent revocation, because the check lets a hold undo
 none. Responses never supersede: two responses for one certificate are both
 kept and both read.
@@ -524,7 +541,8 @@ has none), every complete list is taken through the steps in order:
    Only the current list counts: a complete list is passed over when
    another complete candidate of the same issuer,
    issuingDistributionPoint and authorityKeyIdentifier has a greater
-   cRLNumber, is verified by the same key, and could decide itself
+   cRLNumber (or, when neither has one, a later thisUpdate), is verified by the
+   same key, and could decide itself
    (steps 3, 5 and 6: usable, fresh or kept by a delta, entries usable).
    RFC 5280 checks against the current CRL, and without this a
    certificateHold that a newer list lifted would still revoke from the

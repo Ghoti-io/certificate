@@ -258,7 +258,8 @@ TEST(RevStore, Supersede) {
   EXPECT_EQ(st.stats().entries, 5u);
   EXPECT_EQ(st.crls("ca").size(), 4u);
   EXPECT_EQ(st.crls("other").size(), 1u);
-  /* Lists without a cRLNumber neither supersede nor are superseded. */
+  /* Two lists without a cRLNumber issued at one time, and one with a number:
+   * nothing orders them. */
   Store plain;
   crlb::Crl p1 = ca_list();
   crlb::Crl p2 = ca_list();
@@ -653,6 +654,20 @@ TEST(RevStore, WhatHasExpiredNeverPushesOutWhatIsInForce) {
   EXPECT_EQ(mix.stats().entries, 3u);
 }
 
+namespace {
+
+/* ca's list without a cRLNumber, issued @p from days and an hour ago, in
+ * force for @p span days. */
+Bytes undated(std::vector<crlb::Entry> entries, int from, int span = 1) {
+  crlb::Crl c = ca_list();
+  c.entries = entries;
+  c.this_update = kNow - from * kDay - 3600;
+  c.next_update = c.this_update + span * kDay;
+  return crlb::build(c);
+}
+
+}  // namespace
+
 TEST(RevStore, OnlyAListInForceSupersedes) {
   unsigned char k[32];
   std::memset(k, 1, sizeof k);
@@ -685,6 +700,11 @@ TEST(RevStore, OnlyAListInForceSupersedes) {
       {"a complete list over a stale delta", list_no("ca", 2, named, 2, 1),
           list_no("ca", 2, {}, 0), F, F, 1},
       {"an older complete list", list_no("ca", 3, named, 2, 1), list_no("ca", 2, {}, 0), F, F, 2},
+      {"no numbers", undated(named, 3), undated({}, 0), F, F, 1},
+      {"no numbers, one issued later expired", undated({}, 5, 9), undated(named, 3), F, F, 2},
+      {"no numbers, issued together", undated(named, 0), undated({}, 0), F, F, 2},
+      {"a number on one", list_no("ca", 1, named, 2), undated({}, 0), F, F, 2},
+      {"a number on the other", undated(named, 3), list_no("ca", 1, {}, 0), F, F, 2},
       {"a delta over one of its base", list_no("ca", 2, named, 0, 1), list_no("ca", 3, {}, 0, 1),
           F, F, 1},
       {"one with a hold", list_no("ca", 2, named, 0, 1),

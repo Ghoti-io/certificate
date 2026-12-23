@@ -112,7 +112,11 @@ int gcert_crl_index_has_hold(const GCERT_CrlIndex * index);
 int gcert_crl_delta_fits(const GCERT_Crl * d, const GCERT_Crl * l);
 
 /* Whether @p n is later than @p l, two lists of one issuer, scope and key:
- * both have a cRLNumber (RFC 5280 5.2.3) and @p n's is the greater. */
+ * the greater cRLNumber, or, when neither has one, the later thisUpdate.
+ * RFC 5280 5.2.3 makes the number the order and requires it of every list; an
+ * issuer that leaves it out has still dated them. With a number on one only,
+ * neither is later: numbers and dates together could order three lists in a
+ * circle, each passed over for the next. */
 int gcert_crl_later(const GCERT_Crl * n, const GCERT_Crl * l);
 
 /* The memory @p index holds, in bytes; 0 for NULL. */

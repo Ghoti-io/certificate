@@ -1966,6 +1966,66 @@ TEST(CrlCheck, ADeltaAloneAndTheIssuersLaterWord) {
   EXPECT_EQ(r.delta_only, 0);
 }
 
+/* Without cRLNumbers thisUpdate says which of two lists is the later. */
+TEST(CrlCheck, WithoutNumbersTheLaterThisUpdateIsCurrent) {
+  World w;
+  Check k;
+  crlb::Crl named = stale_list(ca_list());
+  named.entries = {crlb::entry(5, 1)};
+  crlb::Crl clean = ca_list();
+  auto both = [&] {
+    k.lists = {crlb::build(named), crlb::build(clean)};
+    GCERT_Revocation r = k.run(w.leaf, w.ca);
+    k.lists = {crlb::build(clean), crlb::build(named)};
+    GCERT_Revocation s = k.run(w.leaf, w.ca);
+    EXPECT_EQ(r.status, s.status);
+    EXPECT_EQ(r.stale, s.stale);
+    return r;
+  };
+  expect_good(both(), "a stale list's entry, gone from a later list");
+  /* The other direction: the list in force was issued first, and is long
+   * lived. What the stale one says came after. */
+  clean.this_update = named.this_update - kDay;
+  expect_stale_revoked(both(), 1, "a stale list issued after the one in force");
+  clean.this_update = named.this_update;
+  expect_stale_revoked(both(), 1, "issued at one time");
+  clean.this_update = named.this_update + 1;
+  expect_good(both(), "one second later");
+  /* Not by a list that could not decide, that another key signed, or that is
+   * of another scope. */
+  clean.this_update = kNow - 3600;
+  crlb::Crl keep = clean;
+  clean.signer = kStrangerKey;
+  expect_stale_revoked(both(), 1, "forged");
+  clean = keep;
+  clean.this_update = kNow - 2 * kDay;
+  clean.next_update = kNow - kDay;
+  expect_stale_revoked(both(), 1, "stale too");
+  clean = keep;
+  clean.this_update = kNow + 2 * kDay;
+  clean.next_update = kNow + 3 * kDay;
+  expect_stale_revoked(both(), 1, "not yet valid");
+  clean = keep;
+  crlb::Idp user;
+  user.only_user = true;
+  clean.extensions = {crlb::idp_ext(user)};
+  expect_stale_revoked(both(), 1, "another scope");
+  /* A number on one of them only orders nothing. */
+  clean.extensions = {crlb::number_ext(9)};
+  expect_stale_revoked(both(), 1, "a number on the later");
+  clean.extensions.clear();
+  named.extensions = {crlb::number_ext(9)};
+  expect_stale_revoked(both(), 1, "a number on the earlier");
+  /* Two lists in force: a hold the later one lifted, and one it made. */
+  named = ca_list();
+  named.this_update = kNow - 7200;
+  named.entries = {crlb::entry(5, 6)};
+  clean = keep;
+  expect_good(both(), "a hold lifted");
+  named.this_update = kNow - 1800;
+  expect_revoked(both(), 6, "a hold made");
+}
+
 TEST(CrlCheck, TheIssuerFailureIsTheReason) {
   /* The issuer may not sign lists; a certificate of its name and key in the
    * pool verifies the list but has no path. The issuer's failure says more. */
@@ -2630,6 +2690,28 @@ TEST(CrlOracle, WriteThePopulations) {
     add(std::string("stale list, ") + what, {ca, leaf},
         {root_crl, file("stale-" + std::to_string(serial) + "-" + std::to_string(reason) + ".der",
                        crlb::build(old))},
+        {}, want);
+  }
+
+  /* Two complete lists without cRLNumbers: thisUpdate orders them. One names
+   * the leaf and the other does not. */
+  for (const auto & [what, named_from, named_to, clean_from, want] :
+      {std::make_tuple("both in force, entry gone", -2, 1, -1, "good"),
+          std::make_tuple("both in force, entry new", -1, 1, -2, "revoked 1"),
+          std::make_tuple("one expired, entry gone", -5, -4, -1, "good"),
+          std::make_tuple("one expired, entry new", -3, -2, -5, "revoked 1 stale")}) {
+    crlb::Crl named = ca_list();
+    named.this_update = pki::kNow + named_from * pki::kDay;
+    named.next_update = pki::kNow + named_to * pki::kDay;
+    named.entries = {crlb::entry(5, 1)};
+    crlb::Crl clean = ca_list();
+    clean.this_update = pki::kNow + clean_from * pki::kDay;
+    std::string tag(what);
+    /* cases.txt separates files with commas. */
+    std::replace_if(tag.begin(), tag.end(), [](char ch) { return ch == ' ' || ch == ','; }, '-');
+    add(std::string("no numbers, ") + what, {ca, leaf},
+        {root_crl, file(tag + "-named.der", crlb::build(named)),
+            file(tag + "-clean.der", crlb::build(clean))},
         {}, want);
   }
 

@@ -2091,6 +2091,9 @@ def diff_crls(binary, scratch, pki, declared):
             declared.differ("stale-crl-hold", label)
         elif label == "delta alone" and ours == "revoked" and theirs == "unusable":
             declared.differ("delta-alone", label)
+        elif label == "no numbers, one expired, entry new" and ours == "revoked" and \
+                theirs == "good":
+            declared.differ("stale-crl-later", label)
         elif label == "delta, no freshestCRL" and theirs == "good":
             declared.differ("delta-without-freshest", label)
         else:
@@ -2192,6 +2195,11 @@ def diff_revocation():
             # reads one it is handed (GCERT_RevocationPolicy::use_deltas);
             # OpenSSL reads a delta only when freshestCRL points at deltas.
             "delta-without-freshest": "a delta offered without freshestCRL: read, or ignored",
+            # An expired list that revokes the certificate, beside one issued
+            # before it that is still in force and does not name it. The later
+            # list is the issuer's later word, and a permanent revocation does
+            # not expire; OpenSSL prefers the list in force.
+            "stale-crl-later": "a later expired list that revokes, beside an older in force",
             # A delta that revokes the certificate, with no complete list. The
             # delta is searched first (RFC 5280 6.3.3 (i)), so its entry
             # stands whatever that list holds; OpenSSL looks for a complete

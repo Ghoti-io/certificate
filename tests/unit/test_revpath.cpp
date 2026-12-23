@@ -1443,6 +1443,42 @@ TEST(RevPath, ADeltaAloneBesideOtherEvidence) {
   EXPECT_EQ(b.at(0).reason_code, 4);
 }
 
+/* Without cRLNumbers the later thisUpdate is the current list, in the check
+ * and in the store, which drops the other. */
+TEST(RevPath, WithoutNumbersTheLaterListDecides) {
+  World w;
+  auto list = [](std::vector<crlb::Entry> entries, int from, int to) {
+    crlb::Crl c = list_of("ca", kCaKey);
+    c.extensions.clear();
+    c.entries = entries;
+    c.this_update = kNow + from * kDay;
+    c.next_update = kNow + to * kDay;
+    return crlb::build(c);
+  };
+  for (bool fetch : {false, true}) {
+    for (bool gone : {true, false}) {
+      SCOPED_TRACE(::testing::Message() << (fetch ? "fetched" : "loaded") << (gone ? " gone" : ""));
+      PathRun r;
+      r.path = {w.leaf, w.ca, w.root};
+      r.policy.soft_fail = 1;
+      r.load_crl(list({crlb::entry(5, 1)}, -3, -2));
+      r.load_crl(root_list());
+      Bytes clean = list({}, gone ? -1 : -5, 1);
+      if (fetch) {
+        r.fetched = {fetched_crl(0, clean)};
+      } else {
+        r.load_crl(clean);
+      }
+      for (int again = 0; again < 2; again++) {
+        EXPECT_EQ(r.go().verdict, gone ? GCERT_PATH_CHECKED : GCERT_PATH_REVOKED);
+        EXPECT_EQ(r.at(0).stale, gone ? 0 : 1);
+        EXPECT_EQ(r.entries(), gone ? 2u : 3u);
+        r.fetched.clear();
+      }
+    }
+  }
+}
+
 TEST(RevPath, AFetchedStaleDeltaIsStoredForWhatItRevokes) {
   World w;
   /* Fetched with its stale complete list, which revokes nothing and is not

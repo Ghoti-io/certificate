@@ -1077,9 +1077,11 @@ int gcert_crl_delta_fits(const GCERT_Crl * d, const GCERT_Crl * l) {
 }
 
 int gcert_crl_later(const GCERT_Crl * n, const GCERT_Crl * l) {
-  return n->crl_number_set && l->crl_number_set &&
-      gcert_crl_number_cmp(n->crl_number, n->crl_number_len, l->crl_number,
-          l->crl_number_len) > 0;
+  if (n->crl_number_set && l->crl_number_set) {
+    return gcert_crl_number_cmp(n->crl_number, n->crl_number_len, l->crl_number,
+        l->crl_number_len) > 0;
+  }
+  return !n->crl_number_set && !l->crl_number_set && n->this_update > l->this_update;
 }
 
 int gcert_crl_index_may_list(const GCERT_Crl * crl, const GCERT_CrlIndex * index,
