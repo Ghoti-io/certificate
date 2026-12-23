@@ -1869,6 +1869,10 @@ def diff_crls(binary, scratch, pki, declared):
             args += ["-CRLfile", pem]
         done = ossl(args + [leaf_pem], scratch)
         text = (done.stdout + done.stderr).decode()
+        if done.returncode == 0 and "[CRL path] error" in text:
+            # `openssl verify` goes on after an error to report every one, and
+            # so prints OK after refusing the CRL issuer.
+            return "unusable", text
         if done.returncode == 0:
             return "good", text
         if "certificate revoked" in text:
@@ -2048,7 +2052,8 @@ def diff_crls(binary, scratch, pki, declared):
     def built_pem(name):
         out = os.path.join(built, name + ".pem")
         if not os.path.exists(out):
-            if name not in ("root.der", "ca.der", "leaf.der", "ica.der", "indirect-leaf.der"):
+            if name not in ("root.der", "ca.der", "leaf.der", "ica.der", "indirect-leaf.der") and \
+                    not name.startswith("signer-"):
                 must(ossl(["crl", "-inform", "DER", "-in", os.path.join(built, name), "-out",
                            out], scratch), "crl pem " + name)
             else:
@@ -2094,6 +2099,12 @@ def diff_crls(binary, scratch, pki, declared):
         elif label == "no numbers, one expired, entry new" and ours == "revoked" and \
                 theirs == "good":
             declared.differ("stale-crl-later", label)
+        elif label.startswith("signer no keyUsage, no CA, ") and ours == "unusable" and \
+                theirs == label.rsplit(", ", 1)[1]:
+            declared.differ("crl-signer-no-ca", label)
+        elif label.startswith("signer ") and ours == "unusable" and theirs == "revoked" and \
+                "[CRL path] error" in theirs_text:
+            declared.differ("crl-signer-refused", label)
         elif label == "delta, no freshestCRL" and theirs == "good":
             declared.differ("delta-without-freshest", label)
         else:
@@ -2205,6 +2216,17 @@ def diff_revocation():
             # stands whatever that list holds; OpenSSL looks for a complete
             # list before it reads any delta.
             "delta-alone": "a delta alone that revokes: revoked, or no list",
+            # A CRL signer with no keyUsage whose basicConstraints says that it
+            # is no CA. RFC 5280 6.3.3 (f): "If a key usage extension is
+            # present in the CRL issuer's certificate, verify that the
+            # cRLSign bit is set", and nothing when it is absent. This library
+            # refuses it on purpose, or any end entity's certificate of the
+            # right name could sign lists; OpenSSL follows the RFC.
+            "crl-signer-no-ca": "a CRL signer with no keyUsage that is no CA: refused, or taken",
+            # A list that revokes, whose signer has a keyUsage without cRLSign.
+            # Both refuse the signer; `openssl verify` goes on and reports the
+            # certificate revoked as well.
+            "crl-signer-refused": "a revoking list whose signer may not sign it: unusable, or revoked",
             # An expired list that has the certificate on hold. A CA may
             # have lifted the hold since (RFC 5280 5.3.1), so this library
             # calls the list no evidence. `openssl verify` reports both that

@@ -145,7 +145,7 @@ typedef enum GCERT_RevocationStatus {
 typedef enum GCERT_RevocationReason {
   GCERT_REVOCATION_NONE = 0,         ///< The evidence was usable.
   GCERT_REVOCATION_WRONG_ISSUER,     ///< It is not from this certificate's issuer.
-  GCERT_REVOCATION_CANNOT_SIGN,      ///< The issuer's keyUsage or basicConstraints forbids signing it.
+  GCERT_REVOCATION_CANNOT_SIGN,      ///< The issuer's keyUsage, or without one its basicConstraints, forbids signing it.
   GCERT_REVOCATION_BAD_SIGNATURE,    ///< The signature does not verify.
   GCERT_REVOCATION_NOT_YET_VALID,    ///< Its thisUpdate is in the future beyond the skew.
   GCERT_REVOCATION_STALE,            ///< Past its nextUpdate, or older than the age limit, and stating no permanent revocation of the certificate (::GCERT_Revocation::stale).
@@ -394,8 +394,7 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * 4. **The CRL issuer** (e), (f), (g). @p issuer, when the list names it
  *    and the list's authorityKeyIdentifier (if any) is @p issuer's
  *    subjectKeyIdentifier (if any); it must be allowed to sign lists
- *    (cRLSign when keyUsage is present, a CA when basicConstraints is:
- *    ::GCERT_REVOCATION_CANNOT_SIGN) and its key must verify the list
+ *    (::GCERT_REVOCATION_CANNOT_SIGN) and its key must verify the list
  *    (::GCERT_REVOCATION_BAD_SIGNATURE). Otherwise, or when that fails, a
  *    certificate in GCERT_CrlOptions::pool whose subject is the list's issuer
  *    (and whose subjectKeyIdentifier is the list's authorityKeyIdentifier when
@@ -411,7 +410,22 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    a cRLIssuer: there the list speaks for @p cert's issuer, and a key of
  *    that name certified as @p cert would vouch for its own status. Through
  *    a point that names a cRLIssuer, @p cert's issuer said where its status
- *    is kept, and @p cert may be that CRL issuer.
+ *    is kept, and @p cert may be that CRL issuer. But no list signed by
+ *    @p cert's own key makes @p cert good, whichever certificate the key is
+ *    read from (::GCERT_REVOCATION_SIGNER): whoever has the key could say so,
+ *    @p cert revoked or not. (One that names @p cert, read from @p cert itself,
+ *    has a revoked signer and is not used either: step 7.) The one exception
+ *    is a CA's key in another certificate of its issuer's name, through a
+ *    point without a cRLIssuer, since a CA that changes keys signs the list about its own certificates.
+ *    (A CRL issuer that this check asks about in step 7 may be good by its own
+ *    list, when its distribution point says so.)
+ *
+ *    **Who may sign a list.** With a keyUsage extension, one that has cRLSign,
+ *    whatever basicConstraints says: a CRL issuer need not be a CA (RFC 5280
+ *    6.3.3 (f), 4.2.1.9). Without a keyUsage extension, one with no
+ *    basicConstraints or with cA. That is deliberately stricter than RFC 5280,
+ *    which asks for cRLSign only when keyUsage is present: otherwise an ordinary
+ *    end entity's certificate without a keyUsage could sign lists.
  *    **Only the current list counts**: a complete list is
  *    passed over, neither deciding nor failing, when another complete
  *    candidate has the same issuer, the same issuingDistributionPoint and

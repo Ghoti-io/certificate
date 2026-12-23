@@ -4921,6 +4921,104 @@ TEST(RevPath, AListLoadedAfterItsSignerEndedRemovesNoRevocation) {
   EXPECT_EQ(r.entries(), 3u);
 }
 
+/* A CRL signer with cRLSign that says it is no CA, on the path: only the leaf can
+ * be one, and it signs the list that ca's distribution point sends to it. */
+TEST(RevPath, ALeafWithCrlSignSignsTheListOfAnotherCertificate) {
+  World w;
+  crlb::Dp dp;
+  dp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+  dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("ica"))});
+  const Bytes ca = pki::raw_cert(pki::name("ca"), pki::name("root"), kCaKey, kRootKey,
+      {pki::ca_extension(), crlb::cdp_extension({dp})}, 2);
+  for (unsigned usage : {crlb::kKuCrlSign | crlb::kKuDigitalSignature, crlb::kKuDigitalSignature}) {
+    for (bool revokes : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "usage " << usage << (revokes ? " revokes" : ""));
+      PathRun r;
+      r.path = {pki::raw_cert(pki::name("ica"), pki::name("ca"), kIcaKey, kCaKey,
+                    {pki::not_ca_extension(), crlb::ku_extension(usage)}, 5),
+          ca, w.root};
+      IndirectList l;
+      l.of = "root";
+      l.from = kNow - 7200;
+      l.to = kNow + kDay;
+      if (revokes) {
+        l.entries = {crlb::entry(2, 1)};
+      }
+      r.load_crl(crlb::build(list_of("ca", kCaKey)));
+      r.load_crl(l.der());
+      const bool may = (usage & crlb::kKuCrlSign) != 0;
+      r.go();
+      EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+      EXPECT_EQ(r.at(1).status, !may ? GCERT_OUTCOME_UNCHECKED
+                                     : revokes ? GCERT_OUTCOME_REVOKED : GCERT_OUTCOME_GOOD);
+    }
+  }
+}
+
+/* The certificate under check is not good by a list its own key signed, whether
+ * its own distribution point names it as the CRL issuer or its name is its
+ * issuer's, and whether the list is read from it or from another certificate
+ * with its key. Nor does one that names it, read from the certificate itself:
+ * its signer is then revoked. */
+TEST(RevPath, NoCertificateIsGoodByItsOwnKeysList) {
+  World w;
+  for (int which = 0; which < 24; which++) {
+    const bool direct = (which & 1) != 0;       /* the leaf has its CA's name, no cRLIssuer */
+    const bool twin = (which & 2) != 0;
+    const bool revokes = (which & 4) != 0;
+    const int basic = which / 8;                /* none; no CA; a CA */
+    SCOPED_TRACE(::testing::Message() << (direct ? "direct" : "indirect") << (twin ? " twin" : "")
+                                      << (revokes ? " revokes" : "") << " basic " << basic);
+    std::vector<Bytes> ext{crlb::ku_extension(crlb::kKuCrlSign | crlb::kKuDigitalSignature)};
+    if (basic != 0) {
+      ext.push_back(basic == 1 ? pki::not_ca_extension() : pki::ca_extension());
+    }
+    std::vector<Bytes> plain = ext;
+    if (!direct) {
+      crlb::Dp dp;
+      dp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+      dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("ica"))});
+      ext.push_back(crlb::cdp_extension({dp}));
+    }
+    const pki::Key key = kIcaKey;
+    const std::string name = direct ? "ca" : "ica";
+    PathRun r;
+    r.path = {pki::raw_cert(pki::name(name), pki::name("ca"), key, kCaKey, ext, 5), w.ca, w.root};
+    if (twin) {
+      r.pool = {pki::raw_cert(pki::name(name), pki::name("root"), key, kRootKey, plain, 9)};
+    }
+    IndirectList l;
+    l.from = kNow - 7200;
+    l.to = kNow + kDay;
+    crlb::Crl by_name = list_of("ca", key);
+    if (revokes) {
+      l.entries = {crlb::entry(5, 1)};
+      by_name.entries = {crlb::entry(5, 1)};
+    }
+    r.load_crl(root_list());
+    r.load_crl(direct ? crlb::build(by_name) : l.der());
+    r.fetched = {fetched_crl(0, root_list())};   /* the twin stands */
+    const GCERT_RevocationResult & res = r.go();
+    if (revokes && twin) {
+      EXPECT_EQ(res.verdict, GCERT_PATH_REVOKED);
+    } else if (basic == 2 && twin && direct) {
+      EXPECT_EQ(res.verdict, GCERT_PATH_CHECKED) << "a CA's key, by its other certificate";
+    } else {
+      EXPECT_EQ(res.verdict, GCERT_PATH_UNCHECKED_HARD);
+      EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+      if (!direct || !twin) {   /* there the store alone is reported: the twin not asked about */
+        EXPECT_EQ(r.at(0).reason, direct ? GCERT_REVOCATION_BAD_SIGNATURE : GCERT_REVOCATION_SIGNER);
+      }
+      r.policy.soft_fail = 1;
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_UNCHECKED_SOFT);
+      if (direct) {
+        r.load_crl(crlb::build(list_of("ca", kCaKey)));
+        EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED) << "its CA's own list";
+      }
+    }
+  }
+}
+
 /* The status of a CRL issuer comes from lists whose own signer is asked nothing:
  * the check goes one level down and no further. Such a list decides there, and
  * takes the place of no other in the store, whichever way it came. */

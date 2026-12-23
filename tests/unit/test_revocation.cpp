@@ -179,8 +179,15 @@ TEST(RevocationCrl, IssuerThatMayNotSign) {
   GCERT_X509 not_ca = f.ca;
   not_ca.basic_constraints = 1;
   not_ca.ca = 0;
+  not_ca.key_usage_set = 0;
   EXPECT_EQ(crl_check(f, f.crl, not_ca, f.revoked, now).reason,
       GCERT_REVOCATION_CANNOT_SIGN);
+  not_ca.key_usage_set = 1;
+  not_ca.key_usage = GCERT_X509_KU_DIGITAL_SIGNATURE;
+  EXPECT_EQ(crl_check(f, f.crl, not_ca, f.revoked, now).reason,
+      GCERT_REVOCATION_CANNOT_SIGN);
+  not_ca.key_usage |= GCERT_X509_KU_CRL_SIGN;   /* enough by itself */
+  EXPECT_EQ(crl_check(f, f.crl, not_ca, f.revoked, now).status, GCERT_REVOCATION_REVOKED);
 }
 
 TEST(RevocationCrl, FreshnessAtTheEdges) {

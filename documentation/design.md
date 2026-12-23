@@ -721,7 +721,7 @@ has none), every complete list is taken through the steps in order:
 4. **Signer** (e), (f), (g). The certificate's issuer, when its name and key
    identifier fit and it may sign lists; otherwise a certificate from the
    caller's pool, with the list issuer's name, a key that verifies the
-   list and cRLSign if it restricts its key usage, whose path to the
+   list and the right to sign lists (below), whose path to the
    *same* anchor `gcert_chain_build` validates. A path build that passes
    `max_chain_attempts` refuses that one pool certificate, as
    `gcert_chain_build` refuses an issuer, and the check goes on; a pool
@@ -735,7 +735,26 @@ has none), every complete list is taken through the steps in order:
    shape, a CRL-signing key named like its CA) would vouch for its own
    status. Through a point that names a cRLIssuer, the issuer said where
    the status is kept, and an indirect CRL issuer may list itself on its
-   own list (PKITS 4.14.30).
+   own list (PKITS 4.14.30). That list can call a CRL issuer good when step 7
+   asks about it. (When it names its own signer it is not used, by step 7: the
+   certificate is then unchecked.) It never calls the certificate under check
+   good: a peer whose certificate has cRLSign and such a point would otherwise
+   answer for itself, with its key stolen and its certificate revoked. It makes no difference which certificate the key is read
+   from, with one exception: through a point without a cRLIssuer, a CA's key
+   in another certificate of the issuer's name counts, because a CA that changes
+   keys has two certificates for the new key and its own list says how they
+   stand. RFC 5280 has no such rule; such a certificate needs other evidence, and
+   is `GCERT_REVOCATION_SIGNER` without it.
+
+   **Who may sign lists.** 6.3.3 (f) asks for a valid path and for cRLSign when
+   the certificate has a keyUsage, and 4.2.1.9 has basicConstraints without cA
+   forbid the verifying of certificate signatures, not of lists. So with
+   cRLSign a certificate signs lists whatever its basicConstraints says: a
+   dedicated CRL signer is usually issued with cA false. Without a keyUsage the
+   RFC asks for nothing, and any end entity's certificate of the right name could
+   sign lists; here a certificate that says it is no CA then may not. That is
+   stricter than the RFC, on purpose. An OCSP signer and a certificate that signs
+   certificates are judged by their own rules.
    Only the current list counts: a complete list is passed over when
    another complete candidate of the same issuer,
    issuingDistributionPoint and authorityKeyIdentifier has a greater

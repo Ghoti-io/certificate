@@ -118,17 +118,19 @@ static int issued_by(const GCERT_X509 * cert, const GCERT_X509 * issuer) {
   return gcert_dn_same(cert->issuer, cert->issuer_len, issuer->subject, issuer->subject_len);
 }
 
-/* May @p issuer sign a list or a response: a CA when it says anything about
- * being one, with cRLSign when it restricts its key usage. @p need_crl_sign is
- * 0 for OCSP, where the issuer signing directly needs no cRLSign. */
-static int may_sign(const GCERT_X509 * issuer, int need_crl_sign) {
-  if (issuer->basic_constraints && !issuer->ca) {
-    return 0;
-  }
-  if (need_crl_sign && issuer->key_usage_set && (issuer->key_usage & GCERT_X509_KU_CRL_SIGN) == 0) {
-    return 0;
-  }
-  return 1;
+/* May @p x be a CA: not when it says that it is none. An issuer that signs an OCSP
+ * response itself needs no more. */
+static int may_be_ca(const GCERT_X509 * x) {
+  return !x->basic_constraints || x->ca;
+}
+
+/* May @p x sign a list? RFC 5280 6.3.3 (f) asks for cRLSign when keyUsage is
+ * there, and then it is enough: a CRL issuer need not be a CA, and 4.2.1.9 has
+ * basicConstraints speak for the signing of certificates only. Without keyUsage
+ * the RFC would let any end entity's certificate sign lists; here one that says
+ * it is no CA may not. */
+static int may_sign_lists(const GCERT_X509 * x) {
+  return x->key_usage_set ? (x->key_usage & GCERT_X509_KU_CRL_SIGN) != 0 : may_be_ca(x);
 }
 
 /* GCERT_REVOCATION_NONE when an answer produced at @p this_update, good until
@@ -1135,7 +1137,8 @@ static const GCERT_Revocation * signer_status(Ctx * c, size_t k) {
  * @p self_ok: its own distribution point names a cRLIssuer, so its CA said
  * where its status is kept (PKITS 4.14.30). Through a point without one the
  * list's issuer stands for @p cert's issuer, and a key of that name that is
- * @p cert would vouch for itself (the shape of PKITS 4.4.19). A pool
+ * @p cert would vouch for itself (the shape of PKITS 4.4.19). At depth 0 not
+ * even then does its own key call it good (own_key). A pool
  * certificate's path comes before the list's signature, so that no key
  * without one is ever remembered as having signed a list.
  *
@@ -1172,7 +1175,7 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
   *pool_at = -1;
   if (gcert_dn_same(l->issuer, l->issuer_len, issuer->subject, issuer->subject_len) &&
       aki_fits(l, issuer)) {
-    if (!may_sign(issuer, 1)) {
+    if (!may_sign_lists(issuer)) {
       own = GCERT_REVOCATION_CANNOT_SIGN;
     } else if (displaced(c, i, issuer, cert, g)) {
       passed = 1;
@@ -1189,7 +1192,7 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
       if (pc == NULL || pc->x.subject == NULL ||
           !gcert_dn_same(pc->x.subject, pc->x.subject_len, l->issuer, l->issuer_len) ||
           !aki_fits(l, &pc->x) || same_tbs(&pc->x, issuer) ||
-          (!self_ok && same_tbs(&pc->x, cert)) || !may_sign(&pc->x, 1) ||
+          (!self_ok && same_tbs(&pc->x, cert)) || !may_sign_lists(&pc->x) ||
           (fell && !same_key(*signer, &pc->x))) {
         continue;
       }
@@ -1411,6 +1414,14 @@ static unsigned in_scope(Ctx * c, const GCERT_X509 * cert, const Point * at, siz
   return interim;
 }
 
+/* Would @p cert's own key call it good: a list by @p signer, a pool certificate
+ * with that key, whichever certificate it is? With @p self_ok 0 a CA is let off:
+ * one that changes keys has two certificates for the new key, and the list of
+ * its name, signed with it, says how either stands. */
+static int own_key(const GCERT_X509 * signer, const GCERT_X509 * cert, int self_ok) {
+  return (self_ok || !is_ca(cert)) && same_key(signer, cert);
+}
+
 /* A complete list that is in force, or that a delta may keep in force, through
  * steps 4 to 9. */
 static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
@@ -1488,6 +1499,11 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   /* 9. The status. Every step before it passed: the list, and its delta,
    * decide. */
   hit = revoking_entry(&look, d != NULL ? &dlook : NULL);
+  if (hit == NULL && depth == 0 && pool_at >= 0 && own_key(signer, cert, at->dp.crl_issuer != NULL)) {
+    /* Whoever has the key would say so, the certificate revoked or not. */
+    failed(g, GCERT_REVOCATION_SIGNER, l, &c->p, NULL, 0);
+    return;
+  }
   if (!rescued || hit != NULL) {
     used(c, l, signer, depth);
   }
@@ -2071,7 +2087,7 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
     return GCERT_ERR_INTERNAL;
   }
   if (named) {
-    if (!may_sign(issuer, 0)) {
+    if (!may_be_ca(issuer)) {
       cannot_sign = 1;
     } else {
       qualified = 1;

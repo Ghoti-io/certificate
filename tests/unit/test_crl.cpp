@@ -1424,6 +1424,61 @@ TEST(CrlCheck, ACrlSignerNeverVouchesForItself) {
   expect_unusable(k.run(w.leaf, w.ca), GCERT_REVOCATION_SIGNER, "sep revoked on ca's list");
 }
 
+/* cRLSign lets a certificate sign lists whatever its basicConstraints says, and
+ * a keyUsage without it never does. Without a keyUsage, one that says it is no
+ * CA may not: the issuer itself, its separate key, and an indirect CRL's issuer. */
+TEST(CrlCheck, WhoMaySignLists) {
+  World w;
+  const std::vector<Bytes> basic[] = {{}, {pki::not_ca_extension()}, {pki::ca_extension()}};
+  struct {
+    const char * what;
+    std::vector<Bytes> usage;
+    bool may[3];                   /* no basicConstraints, not a CA, a CA */
+  } const cases[] = {
+      {"cRLSign", {crlb::ku_extension(crlb::kKuCrlSign)}, {true, true, true}},
+      {"cRLSign and digitalSignature", {crlb::ku_extension(crlb::kKuCrlSign | crlb::kKuDigitalSignature)},
+          {true, true, true}},
+      {"digitalSignature", {crlb::ku_extension(crlb::kKuDigitalSignature)}, {false, false, false}},
+      {"keyCertSign", {crlb::ku_extension(crlb::kKuKeyCertSign)}, {false, false, false}},
+      {"no keyUsage", {}, {true, false, true}}};
+  for (const auto & one : cases) {
+    for (int b = 0; b < 3; b++) {
+      std::vector<Bytes> ext = basic[b];
+      ext.insert(ext.end(), one.usage.begin(), one.usage.end());
+      const std::string what = std::string(one.what) + (b == 0 ? "" : b == 1 ? ", not a CA" : ", a CA");
+      for (bool revokes : {false, true}) {
+        SCOPED_TRACE(what + (revokes ? " revokes" : ""));
+        Check k;
+        k.anchor = w.root;
+        const Bytes root_ok = crlb::build(root_list());
+        auto expect = [&](const GCERT_Revocation & r, GCERT_RevocationReason why, const char * who) {
+          if (!one.may[b]) {
+            expect_unusable(r, why, who);
+          } else if (revokes) {
+            expect_revoked(r, 1, who);
+          } else {
+            expect_good(r, who);
+          }
+        };
+        crlb::Crl list = ca_list();
+        if (revokes) {
+          list.entries = {crlb::entry(5, 1)};
+        }
+        k.lists = {crlb::build(list), root_ok};
+        expect(k.run(w.leaf, pki::raw_cert(pki::name("ca"), pki::name("root"), kCaKey, kRootKey, ext, 2)),
+            GCERT_REVOCATION_CANNOT_SIGN, "the issuer");
+        list.signer = kSepKey;
+        k.lists = {crlb::build(list), root_ok};
+        k.pool = {pki::raw_cert(pki::name("ca"), pki::name("root"), kSepKey, kRootKey, ext, 4)};
+        expect(k.run(w.leaf, w.ca), GCERT_REVOCATION_BAD_SIGNATURE, "its separate key");
+        k.lists = {indirect_list(revokes), root_ok};
+        k.pool = {pki::raw_cert(pki::name("ica"), pki::name("root"), kIcaKey, kRootKey, ext, 3)};
+        expect(k.run(indirect_leaf(), w.ca), GCERT_REVOCATION_SIGNER, "an indirect CRL's issuer");
+      }
+    }
+  }
+}
+
 TEST(CrlCheck, AStaleListAndAFreshDelta) {
   World w;
   Check k;
@@ -2744,6 +2799,62 @@ TEST(CrlOracle, WriteThePopulations) {
   add("indirect, revoked", {ca, ind_leaf}, {root_crl, ind_rev}, {ica}, "revoked 1");
   add("indirect, good", {ca, ind_leaf}, {root_crl, ind_clean}, {ica}, "good");
   add("indirect, no signer", {ca, ind_leaf}, {root_crl, ind_clean}, {}, "unusable");
+
+  /* CRL signers that are no CA by their basicConstraints, with cRLSign, with
+   * another keyUsage and with none; and one that is, for comparison: ca's
+   * separate key (serial 4), and the indirect CRL's issuer (serial 3). */
+  for (const auto & [what, basic, usage, may] :
+      {std::make_tuple("cRLSign, no CA", pki::not_ca_extension(), crlb::kKuCrlSign, true),
+          std::make_tuple("cRLSign, a CA", pki::ca_extension(), crlb::kKuCrlSign, true),
+          std::make_tuple("digitalSignature, no CA", pki::not_ca_extension(), crlb::kKuDigitalSignature, false),
+          std::make_tuple("no keyUsage, no CA", pki::not_ca_extension(), 0u, false)}) {
+    std::string tag(what);
+    std::replace_if(tag.begin(), tag.end(), [](char ch) { return ch == ' ' || ch == ','; }, '-');
+    std::vector<Bytes> ext{basic};
+    if (usage != 0) {
+      ext.push_back(crlb::ku_extension(usage));
+    }
+    /* The key identifiers tell OpenSSL which of the two keys named ca to try. */
+    std::vector<Bytes> sep_ext = ext;
+    sep_ext.push_back(crlb::ski_extension(kSepSki));
+    const std::string sep_f = file("signer-sep-" + tag + ".der",
+        pki::raw_cert(pki::name("ca"), pki::name("root"), kSepKey, kRootKey, sep_ext, 4));
+    const std::string ica_f = file("signer-ica-" + tag + ".der",
+        pki::raw_cert(pki::name("ica"), pki::name("root"), kIcaKey, kRootKey, ext, 3));
+    for (bool revokes : {false, true}) {
+      crlb::Crl by_sep = ca_list();
+      by_sep.signer = kSepKey;
+      by_sep.extensions = {crlb::aki_ext(kSepSki)};
+      if (revokes) {
+        by_sep.entries = {crlb::entry(5, 1)};
+      }
+      const std::string end = revokes ? ", revoked" : ", good";
+      const std::string want = !may ? "unusable" : revokes ? "revoked 1" : "good";
+      const std::string list = file(std::string("by-sep-") + (revokes ? "revoking" : "clean") + ".der",
+          crlb::build(by_sep));
+      add("signer " + std::string(what) + ", direct" + end, {ca, leaf}, {root_crl, list}, {sep_f}, want);
+      add("signer " + std::string(what) + ", indirect" + end, {ca, ind_leaf},
+          {root_crl, revokes ? ind_rev : ind_clean}, {ica_f}, want);
+    }
+  }
+  /* A leaf with cRLSign whose own distribution point names it as the CRL
+   * issuer, and its list, on which it is not. */
+  crlb::Dp self_dp;
+  self_dp.name = crlb::full({pki::gn_uri("http://leaf.example/crl")});
+  self_dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("leaf"))});
+  const std::string self_leaf = file("signer-self.der",
+      pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+          {pki::not_ca_extension(), crlb::ku_extension(crlb::kKuCrlSign | crlb::kKuDigitalSignature),
+              crlb::cdp_extension({self_dp})}, 5));
+  crlb::Crl by_self;
+  by_self.issuer = pki::name("leaf");
+  by_self.signer = kLeafKey;
+  crlb::Idp self_idp;
+  self_idp.name = self_dp.name;
+  self_idp.indirect = true;
+  by_self.extensions = {crlb::idp_ext(self_idp)};
+  add("a leaf's own list", {ca, self_leaf}, {root_crl, file("by-self.der", crlb::build(by_self))}, {},
+      "unusable");
 
   /* Partitions by reason. */
   crlb::Crl part_a = ca_list();

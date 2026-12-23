@@ -252,6 +252,11 @@ inline Bytes ca_extension() {
   return extension(Bytes{0x55, 0x1d, 0x13}, true, tlv(0x30, Bytes{0x01, 0x01, 0xff}));
 }
 
+/** basicConstraints with cA false, critical. */
+inline Bytes not_ca_extension() {
+  return extension(Bytes{0x55, 0x1d, 0x13}, true, tlv(0x30, Bytes{}));
+}
+
 /** GeneralName directoryName: [4] EXPLICIT Name. */
 inline Bytes gn_dir(const Bytes & name) {
   return tlv(0xa4, name);
