@@ -87,6 +87,7 @@ typedef struct Rec {
   size_t memo_count;
   int usable;                     /* its own check made it usable: a fetched answer
                                      may go into the store */
+  int accepted;                   /* and its signer's own status was asked (accepted) */
 } Rec;
 
 /* One answer for one certificate. */
@@ -366,16 +367,28 @@ static int hook_known(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp
 /* The checks accepted @p rec: its signer is in force, or it was known already
  * (hook_known). */
 static void accepted(Ctx * c, Rec * rec) {
+  rec->accepted = 1;
   if (rec->entry != NULL) {
     gcert_revstore_accept(c->in->store, rec->entry, c->now);
   }
 }
 
-/* A CRL passed every step and decided: worth keeping, if it was fetched. */
-static void hook_used(void * ctx, const GCERT_Crl * crl) {
+/* A CRL passed every step and decided: worth keeping, if it was fetched. It is
+ * accepted unless nothing asked how its signer stands: @p unasked, when that is
+ * no certificate of the path, whose own status the check is about. */
+static void hook_used(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unasked) {
+  Ctx * c = (Ctx *)ctx;
   Rec * rec = rec_of(crl, offsetof(Rec, crl));
+  size_t i;
   rec->usable = 1;
-  accepted((Ctx *)ctx, rec);
+  for (i = 0; unasked != NULL && i < c->in->path_len; i++) {
+    if (gcert_der_eq(unasked->der, unasked->der_len, c->in->path[i].der, c->in->path[i].der_len)) {
+      unasked = NULL;
+    }
+  }
+  if (unasked == NULL) {
+    accepted(c, rec);
+  }
 }
 
 /* --- Evidence -------------------------------------------------------------- */
@@ -1418,6 +1431,17 @@ static void store_fetched(Ctx * c, Kept * kept) {
     GCERT_Result r;
     size_t m;
     if (!f->parsed || !f->usable) {
+      continue;
+    }
+    if (!f->accepted) {
+      /* As an application adds one: a check that reads it there verifies it. */
+      r = gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,
+          NULL, NULL, NULL);
+      kept->held += r == GCERT_OK;
+      kept->refused += r != GCERT_OK;
+      if (r != GCERT_OK) {
+        kept->why = r;
+      }
       continue;
     }
     for (m = 0; m < f->memo_count && !f->memo[m].ok; m++) {

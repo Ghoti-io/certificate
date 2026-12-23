@@ -459,14 +459,21 @@ after, so it asks for what holds under all of them:
   authenticated it yet.
 
 Accepted means that a check relied on the list with its signer in force and not
-revoked. The signature alone used to be enough. A clean list signed with the key
-of a revoked CRL issuer, put into the store by the application, then removed what
+revoked. A CRL issuer's own status is read one level down and no further, so a
+list used there, when it is signed by yet another certificate off the path, comes
+from a signer nobody asked about: it decides, and it is not accepted. A fetched
+one goes into the store as an application would add it. The price is that the
+lists of such a chain do not take each other's place, so those with a permanent
+revocation accumulate until the bounds are reached.
+
+The signature alone used to be enough. A clean list signed with the key of a
+revoked CRL issuer, put into the store by the application, then removed what
 that issuer had revoked before, and did not count itself; once the issuer's
 certificate had ended and its CA had dropped the entry about it, a revoked
-certificate was unchecked. The same condition holds for everything one entry does
-to another: replacing it, counting it as room, marking it outdated, and dropping
-it as repeated, for responses too. The price is that lists which verified and
-were never accepted stay beside the others, within the bounds.
+certificate was unchecked. The same condition holds for everything one entry
+does to another: replacing it, counting it as room, marking it outdated, and
+dropping it as repeated, for responses too. The price is that lists which
+verified and were never accepted stay beside the others, within the bounds.
 
 Until then both stay, and each check decides which counts. The question is
 asked again when a check meets the list after its time has come. Anything less

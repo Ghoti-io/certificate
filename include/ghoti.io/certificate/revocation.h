@@ -889,9 +889,11 @@ GCERT_API GCERT_Result gcert_revstore_serve(GCERT_RevocationStore * store,
  * list is superseded later, when a check has accepted a list of its issuer and
  * scope with a greater cRLNumber (or, when neither has one, a later
  * thisUpdate), and the same issuer key has verified both. Accepted means that
- * the check relied on it: its signer was in force and not revoked. A signature
- * is not enough, or the key of a revoked CRL issuer could remove what that
- * issuer had revoked before. Then the lesser leaves the store, if the greater
+ * the check relied on it: its signer was in force and not revoked. A list that
+ * only says how a CRL issuer stands is not accepted when its own signer is
+ * another certificate off the path, since the check does not ask how that one
+ * stands. A signature is not enough, or the key of a revoked CRL issuer could
+ * remove what that issuer had revoked before. Then the lesser leaves the store, if the greater
  * would be the current list of any ::gcert_crl_check about any certificate. So the greater must be
  * **in force under every policy**: @p now, the caller's clock, is between its
  * thisUpdate and its nextUpdate with no skew, and it has a nextUpdate. And it

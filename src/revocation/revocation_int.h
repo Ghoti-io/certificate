@@ -65,9 +65,10 @@ typedef struct GCERT_RevHook {
    * (RFC 5280 6.3.3 (a) to (j): issuer, scope, a signer accepted with its own
    * path, fresh, its entries usable, its signer's own status good) and so
    * decided for the certificate it was read about; or a stale one that
-   * revoked it for a permanent reason, its signer still in force. NULL: not
-   * told. */
-  void (*crl_used)(void * ctx, const GCERT_Crl * crl);
+   * revoked it for a permanent reason, its signer still in force.
+   * @p unasked is NULL, or its signer when the check did not ask for that one's
+   * own status, as it does not for a list about a CRL issuer. NULL: not told. */
+  void (*crl_used)(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unasked);
   /* Is newer evidence known than @p crl or @p ocsp (the other is NULL), which
    * the check is not handed? Then it still revokes, and says good of nothing.
    * NULL: never. */

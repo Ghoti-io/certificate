@@ -4418,9 +4418,11 @@ struct IndirectList {
   uint64_t base = 0;                /* of a delta */
   unsigned reasons = 0;             /* onlySomeReasons */
   pki::Key signer = kIcaKey;
+  std::string name = "ica";
+  std::string of = "ca";            /* the issuer of the certificates it lists */
 
   Bytes der() const {
-    crlb::Crl c = list_of("ica", signer);
+    crlb::Crl c = list_of(name, signer);
     crlb::Idp idp;
     idp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
     idp.indirect = true;
@@ -4434,7 +4436,7 @@ struct IndirectList {
     c.next_update = to;
     c.entries = entries;
     for (crlb::Entry & e : c.entries) {
-      e.cert_issuer = crlb::names({pki::gn_dir(pki::name("ca"))});
+      e.cert_issuer = crlb::names({pki::gn_dir(pki::name(of))});
     }
     return crlb::build(c);
   }
@@ -4917,6 +4919,102 @@ TEST(RevPath, AListLoadedAfterItsSignerEndedRemovesNoRevocation) {
   r.path[0] = leaf;
   EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
   EXPECT_EQ(r.entries(), 3u);
+}
+
+/* The status of a CRL issuer comes from lists whose own signer is asked nothing:
+ * the check goes one level down and no further. Such a list decides there, and
+ * takes the place of no other in the store, whichever way it came. */
+TEST(RevPath, AListWhoseSignerWasNotAskedAboutRemovesNoRevocation) {
+  auto root_at = [](int64_t from, int64_t to, std::vector<crlb::Entry> entries) {
+    crlb::Crl c = list_of("root", kRootKey);
+    c.this_update = from;
+    c.next_update = to;
+    c.entries = entries;
+    return crlb::build(c);
+  };
+  crlb::Dp dp;
+  dp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+  dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("second"))});
+  const Bytes by_second = crlb::cdp_extension({dp});
+  /* The second CRL issuer issued the first one, and its lists are about that one
+   * and about a leaf. */
+  const Bytes first = pki::raw_cert(pki::name("ica"), pki::name("second"), kIcaKey, kStrangerKey,
+      {crlb::ku_extension(crlb::kKuCrlSign), by_second}, 3);
+  const Bytes second = pki::raw_cert(pki::name("second"), pki::name("root"), kStrangerKey, kRootKey,
+      {pki::ca_extension(), crlb::ku_extension(crlb::kKuCrlSign | crlb::kKuKeyCertSign),
+          cdp({"http://root.example/ica.crl"})},
+      14, kNow - 30 * kDay,
+      kNow + 2 * kDay);
+  const Bytes other = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey, {by_second}, 6);
+  IndirectList of_first;
+  of_first.from = kNow - 7200;
+  of_first.to = kNow + kDay;
+  IndirectList older = of_first;
+  older.name = "second";
+  older.signer = kStrangerKey;
+  older.number = 3;
+  older.entries = {crlb::entry(6, 1)};
+  IndirectList later = older;
+  later.number = 9;
+  later.from = kNow - 60;
+  later.to = kNow + 5 * kDay;
+  later.entries.clear();
+  for (int soft = 0; soft < 2; soft++) {
+    for (int how = 0; how < 3; how++) {   /* no later list; in the store; fetched */
+      SCOPED_TRACE(::testing::Message() << (soft ? "soft " : "hard ") << how);
+      PathRun r;
+      r.load_crl(root_at(kNow - 7200, kNow + kDay, {}));
+      indirect_run(r, {first, second}, {of_first.der()});
+      const Bytes leaf = r.path[0];
+      r.policy.soft_fail = soft;
+      r.path[0] = other;
+      r.fetched = {fetched_crl(0, older.der())};
+      ASSERT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+      r.fetched.clear();
+      r.load_crl(root_at(kNow - 3600, kNow + kDay, {crlb::entry(14, 1)}));
+      const Bytes list = later.der();
+      if (how == 1) {
+        ASSERT_EQ(gcert_revstore_add_crl(r.s(), list.data(), list.size(), GCERT_STORE_FETCHED, kNow, nullptr),
+            GCERT_OK);
+      } else if (how == 2) {
+        r.fetched = {fetched_crl(0, list)};
+      }
+      const size_t held = r.entries();
+      r.path[0] = leaf;
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+      r.fetched.clear();
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED) << "again, from the store";
+      EXPECT_EQ(r.entries(), held - 1 + (how == 2)) << "of the root's lists the later is left";
+      r.path[0] = other;
+      EXPECT_EQ(r.go().verdict, soft ? GCERT_PATH_UNCHECKED_SOFT : GCERT_PATH_UNCHECKED_HARD);
+      /* Its certificate ends, and its CA drops the entry about it. */
+      r.load_crl(root_at(kNow + 5 * kDay / 2, kNow + 4 * kDay, {}));
+      EXPECT_EQ(r.go(kNow + 3 * kDay).verdict, GCERT_PATH_REVOKED);
+      EXPECT_EQ(r.go(kNow + 3 * kDay).verdict, GCERT_PATH_REVOKED);
+    }
+  }
+}
+
+/* A certificate of the path is what the check is about, so a list it signs about
+ * a CRL issuer is accepted as any other, and takes its older one's place. */
+TEST(RevPath, AListOfThePathsOwnAboutACrlIssuerTakesTheOlderOnesPlace) {
+  PathRun r;
+  r.scope = GCERT_SCOPE_LEAF;
+  crlb::Crl older = list_of("root", kRootKey);
+  older.this_update = kNow - 7200;
+  older.entries = {crlb::entry(77, 1)};
+  crlb::Crl later = older;
+  later.this_update = kNow - 3600;
+  r.load_crl(crlb::build(older));
+  IndirectList of_leaf;
+  of_leaf.from = kNow - 7200;
+  of_leaf.to = kNow + kDay;
+  indirect_run(r, {ica_cert(kNow - 30 * kDay, kNow + 30 * kDay)}, {of_leaf.der()});
+  EXPECT_EQ(r.out->verdict, GCERT_PATH_CHECKED);
+  r.load_crl(crlb::build(later));
+  EXPECT_EQ(r.entries(), 3u);
+  EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(r.entries(), 2u) << "the leaf's list, and the root's later one";
 }
 
 /* --- The key of an expired signer ------------------------------------------ */

@@ -1262,9 +1262,11 @@ static void revoke(Ctx * c, Gather * g, const GCERT_CrlEntry * hit, int stale, i
   }
 }
 
-static void used(Ctx * c, const GCERT_Crl * l) {
+/* @p l, by @p signer, decided at @p depth. One level down nothing asks how its
+ * signer stands (signer_stands). */
+static void used(Ctx * c, const GCERT_Crl * l, const GCERT_X509 * signer, int depth) {
   if (c->hook != NULL && c->hook->crl_used != NULL) {
-    c->hook->crl_used(c->hook->ctx, l);
+    c->hook->crl_used(c->hook->ctx, l, depth != 0 ? signer : NULL);
   }
 }
 
@@ -1487,10 +1489,10 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
    * decide. */
   hit = revoking_entry(&look, d != NULL ? &dlook : NULL);
   if (!rescued || hit != NULL) {
-    used(c, l);
+    used(c, l, signer, depth);
   }
   if (d != NULL) {
-    used(c, d);
+    used(c, d, signer, depth);
   }
   if (hit != NULL) {
     /* The list that revoked binds; a complete list also with its delta,
@@ -1599,7 +1601,7 @@ static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
     floor = c->now;  /* stale: it does not outlast the caller's clock */
   }
   if (!c->memo[i].signer_outlived) {
-    used(c, l);  /* otherwise it was known already, and displaces nothing now */
+    used(c, l, signer, depth);  /* otherwise it was known already, and displaces nothing now */
   }
   for (w = c->places[c->memo[i].place].wins; alone && w != NONE; w = c->wins[w].next) {
     alone = !(same_key(c->wins[w].signer, signer) && c->wins[w].cert == cert &&
@@ -1648,7 +1650,7 @@ static void consider_delta(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
   if (!signer_stands(c, pool_at, depth, i, cert, g, &floor)) {
     return;
   }
-  used(c, l);
+  used(c, l, signer, depth);
   revoke(c, g, &look.entry, 0, 1, l, NULL, floor);
 }
 
