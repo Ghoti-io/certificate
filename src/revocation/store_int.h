@@ -115,7 +115,8 @@ int gcert_revstore_memo_get(GCERT_RevocationStore * store, GCERT_RevEntry * e,
 
 /* Has newer evidence than @p e verified that the store does not hold for want
  * of room (a later list of its place, a later revocation of a certificate it
- * answers for)? What @p e revokes stands; it says good of nothing. */
+ * answers for), by the key that verified @p e? While no key has, no. What @p e
+ * revokes stands; it says good of nothing. */
 int gcert_revstore_outdated(GCERT_RevocationStore * store, const GCERT_RevEntry * e);
 
 /* Did the caller load @p e, or has some key verified its signature? */

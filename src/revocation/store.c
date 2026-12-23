@@ -85,6 +85,9 @@
  * that do not verify, and the oldest is forgotten first. */
 #define MEMO_MAX 8u
 
+/* Keys of newer evidence remembered on an entry no key has verified yet. */
+#define NEWER_MAX 4u
+
 /* Initial size of each hash table; a power of two. */
 #define TABLE_MIN 64u
 
@@ -163,6 +166,8 @@ struct GCERT_RevEntry {
   int in_store;
   int verified;                   /* some key verified its signature, remembered or not */
   int outdated;                   /* newer evidence verified that the store does not hold (outdate) */
+  unsigned char newer[NEWER_MAX][32];  /* the keys that verified such, while none has this entry */
+  size_t newer_count;
   int leaving;                    /* counted as room, on a list of those that are, */
   struct GCERT_RevEntry * lnext;  /* while an entry that takes its place is added */
   uint64_t visit;                 /* the last lookup that returned it */
@@ -1736,16 +1741,44 @@ static GCERT_RevEntry * replaced_by(GCERT_RevocationStore * s, const GCERT_RevEn
   return v;
 }
 
-/* Could @p c have been signed by a key that verified @p w: one did, or none
- * has been found for @p c yet? */
-static int same_signer(const GCERT_RevEntry * w, const GCERT_RevEntry * c) {
+/* @p key verified evidence newer than @p c, which no key has verified yet: it
+ * counts if @p key turns out to verify @p c too (remember), since another CA's
+ * says nothing about it. With no slot left it counts at once, so that filling
+ * them hides nothing. */
+static void newer_by(GCERT_RevEntry * c, const unsigned char key[32]) {
   size_t i;
-  for (i = 0; i < w->memo_count; i++) {
-    if (w->memo[i].ok && memo_ok_locked(c, w->memo[i].key)) {
-      return 1;
+  for (i = 0; i < c->newer_count; i++) {
+    if (gcert_der_eq(c->newer[i], 32, key, 32)) {
+      return;
     }
   }
-  return w->verified && !c->verified;
+  if (c->newer_count == NEWER_MAX) {
+    c->outdated = 1;
+    return;
+  }
+  memcpy(c->newer[c->newer_count++], key, 32);
+}
+
+/* @p w, which verified, makes @p c old if one key signed both. When the key of
+ * @p w is not at hand (a signer the caller gave without its
+ * SubjectPublicKeyInfo) and none has verified @p c, it does. */
+static void outdated_by(const GCERT_RevEntry * w, GCERT_RevEntry * c) {
+  int have_key = 0;
+  size_t i;
+  for (i = 0; i < w->memo_count; i++) {
+    if (!w->memo[i].ok) {
+      continue;
+    }
+    have_key = 1;
+    if (!c->verified) {
+      newer_by(c, w->memo[i].key);
+    } else if (memo_ok_locked(c, w->memo[i].key)) {
+      c->outdated = 1;
+    }
+  }
+  if (!have_key && !c->verified) {
+    c->outdated = 1;
+  }
 }
 
 /* Mark the answers that @p mine, of the response @p w, makes old: see outdate.
@@ -1755,8 +1788,8 @@ static void outdate_answers(GCERT_RevocationStore * s, const GCERT_RevEntry * w,
   OcspKey * k = mine->revoked ? s->by_serial[mine->h & (s->serial_cap - 1)] : NULL;
   for (; k != NULL; k = k->next) {
     if (k->entry != w && (mine->lasting || k->this_update < mine->this_update) && same_id(k, mine) &&
-        same_signer(w, k->entry) && !gcert_der_eq(k->entry->der, k->entry->len, w->der, w->len)) {
-      k->entry->outdated = 1;
+        !gcert_der_eq(k->entry->der, k->entry->len, w->der, w->len)) {
+      outdated_by(w, k->entry);
     }
   }
 }
@@ -1776,8 +1809,8 @@ static void outdate(GCERT_RevocationStore * s, const GCERT_RevEntry * w) {
     GCERT_RevEntry * c;
     for (c = s->by_place[place & (s->digest_cap - 1)]; c != NULL; c = c->pnext) {
       if (c != w && c->place == place && gcert_crl_later(&w->crl, &c->crl) &&
-          same_place(&w->crl, &c->crl) && same_signer(w, c)) {
-        c->outdated = 1;
+          same_place(&w->crl, &c->crl)) {
+        outdated_by(w, c);
       }
     }
   }
@@ -1884,7 +1917,14 @@ static void remember(GCERT_RevEntry * e, const unsigned char key[32], int ok, in
   }
   e->memo[i].ok = ok;
   e->memo[i].swept = ok ? swept : 0;
-  e->verified |= ok != 0;
+  if (ok) {
+    e->verified = 1;
+    /* The newer evidence noted before is this signer's, or it is not. */
+    for (i = 0; i < e->newer_count; i++) {
+      e->outdated |= gcert_der_eq(e->newer[i], 32, key, 32);
+    }
+    e->newer_count = 0;
+  }
 }
 
 void gcert_revstore_memo_put(GCERT_RevocationStore * s, GCERT_RevEntry * e,

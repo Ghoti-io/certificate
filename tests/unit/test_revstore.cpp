@@ -897,6 +897,8 @@ TEST(RevStore, AVerifiedNewcomerInAStoreWithRoomForOne) {
       {"the next, the first loaded", list(7, 0), k, GCERT_STORE_LOADED, list(8, 0), k,
           GCERT_ERR_LIMIT, 0, 1, 1},
       {"the next, the first unverified", list(7, 0), nullptr, GCERT_STORE_LOADED, list(8, 0), k,
+          GCERT_ERR_LIMIT, 0, 1, 0},
+      {"the next, neither key known", list(7, 0), nullptr, GCERT_STORE_LOADED, list(8, 0), nullptr,
           GCERT_ERR_LIMIT, 0, 1, 1},
       {"the one before a loaded one", list(8, 0), nullptr, GCERT_STORE_LOADED, list(7, 0), k,
           GCERT_ERR_LIMIT, 0, 1, 0},
@@ -924,6 +926,13 @@ TEST(RevStore, AVerifiedNewcomerInAStoreWithRoomForOne) {
     EXPECT_EQ(st.stats().evicted, 0u);
     EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{c.stored ? c.then : c.first});
     EXPECT_EQ(gcert_revstore_outdated(st.s, one), c.outdated);
+    if (c.first_key == nullptr && c.key != nullptr) {
+      /* Decided once a key has verified it: by the newcomer's, or not. */
+      gcert_revstore_memo_put(st.s, one, c.key, 0, kNow);
+      EXPECT_EQ(gcert_revstore_outdated(st.s, one), 0);
+      gcert_revstore_memo_put(st.s, one, k, 1, kNow);
+      EXPECT_EQ(gcert_revstore_outdated(st.s, one), std::string(c.what) == "the next, the first unverified");
+    }
     if (two != nullptr) {
       int ok = 0;
       EXPECT_EQ(gcert_revstore_memo_get(st.s, two, k, kNow, &ok), 1);
@@ -931,6 +940,37 @@ TEST(RevStore, AVerifiedNewcomerInAStoreWithRoomForOne) {
       held.push_back(two);
     }
     gcert_revstore_unref(st.s, held.data(), held.size());
+  }
+}
+
+/* Nothing has verified the older list. The keys of later ones are remembered
+ * until something does; with more of them than are kept, it is old at once. */
+TEST(RevStore, WhoseLaterListCountsIsDecidedWhenTheOlderOneVerifies) {
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  lim.max_store_entries = 1;
+  const Bytes older = crlb::build(ca_list(7));
+  const Bytes later = crlb::build(ca_list(8));
+  auto key = [](int n) { return std::vector<unsigned char>(32, static_cast<unsigned char>(n)); };
+  for (int keys = 1; keys < 7; keys++) {
+    for (int by = 1; by <= keys + 1; by++) {
+      SCOPED_TRACE(::testing::Message() << keys << " keys, verified by " << by);
+      Store st(&lim);
+      std::vector<GCERT_RevEntry *> held;
+      GCERT_RevEntry * one = add_held(st.s, older, GCERT_STORE_LOADED, held);
+      ASSERT_NE(one, nullptr);
+      for (int round = 0; round < 2; round++) {   /* a key takes one place */
+        for (int n = 1; n <= keys; n++) {
+          GCERT_RevEntry * two = nullptr;
+          EXPECT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, later.data(), later.size(),
+              GCERT_STORE_FETCHED, kNow, nullptr, key(n).data(), &two), GCERT_ERR_LIMIT);
+        }
+      }
+      EXPECT_EQ(gcert_revstore_outdated(st.s, one), keys > 4);
+      gcert_revstore_memo_put(st.s, one, key(by).data(), 1, kNow);
+      EXPECT_EQ(gcert_revstore_outdated(st.s, one), keys > 4 || by <= keys);
+      gcert_revstore_unref(st.s, held.data(), held.size());
+    }
   }
 }
 

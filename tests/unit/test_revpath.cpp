@@ -4649,6 +4649,76 @@ TEST(RevPath, ARenewedCrlIssuersCurrentListTakesTheOlderOnesPlace) {
   }
 }
 
+/* --- Another CA's evidence -------------------------------------------------- */
+
+/* The store has room for one: what another CA under the root signs, a list
+ * under this CA's name or an answer that also speaks of this CA's certificate,
+ * does not make this CA's evidence old, loaded and not verified yet or not.
+ * This CA's own does, also after the other's. */
+TEST(RevPath, AnotherCasEvidenceMakesNothingOutdated) {
+  World w;
+  const pki::Key other_key = pki::key(0x62);
+  auto other_ca = [&](const char * cn) {
+    return pki::raw_cert(pki::name(cn), pki::name("root"), other_key, kRootKey, {pki::ca_extension()}, 30);
+  };
+  auto other_leaf = [&](const char * cn) {
+    return pki::raw_cert(pki::name("other leaf"), pki::name(cn), kLeafKey, other_key, {}, 31);
+  };
+  GCERT_Limits one;
+  gcert_limits_default(&one);
+  one.max_store_entries = 1;
+  ocspb::Response good = by_issuer(w.ca, kCaKey, w.leaf);
+  good.singles[0].this_update = kNow - 3600;
+  crlb::Crl nine = list_of("ca", other_key);
+  nine.extensions = {crlb::number_ext(9)};
+  ocspb::Response both = by_issuer(other_ca("other"), other_key, other_leaf("other"));
+  both.singles.push_back(ocspb::single_for(x509(w.ca), x509(w.leaf)));
+  both.singles[1].status = GCERT_OCSP_REVOKED;
+  both.singles[1].reason = 1;
+  for (int ocsp = 0; ocsp < 2; ocsp++) {
+    const char * cn = ocsp ? "other" : "ca";
+    const Answer theirs = ocsp ? fetched_ocsp(0, ocspb::build(both)) : fetched_crl(0, crlb::build(nine));
+    const Answer ours = ocsp ? fetched_ocsp(0, revoked_ocsp(w, 1, false))
+                             : fetched_crl(0, numbered(8, {crlb::entry(5, 6)}, false));
+    for (int used = 0; used < 2; used++) {
+      SCOPED_TRACE(::testing::Message() << (ocsp ? "ocsp" : "crl") << (used ? " used" : " only loaded"));
+      PathRun r;
+      r.store_limits = &one;
+      r.path = {w.leaf, w.ca};
+      if (ocsp) {
+        r.load_ocsp(ocspb::build(good));
+      } else {
+        r.load_crl(numbered(7, {}, false));
+      }
+      if (used) {
+        EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+      }
+      auto refused = [&](const std::vector<Bytes> & path, const Answer & a) {
+        size_t held = 9;
+        r.path = path;
+        EXPECT_EQ(keep(r, {a}, &held), GCERT_ERR_LIMIT);
+        EXPECT_EQ(held, 0u);
+        r.path = {w.leaf, w.ca};
+      };
+      refused({other_leaf(cn), other_ca(cn)}, theirs);
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+      refused({w.leaf, w.ca}, ours);
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+      /* Ours after theirs, before anything is read. */
+      gcert_revstore_free(r.store);
+      r.store = nullptr;
+      if (ocsp) {
+        r.load_ocsp(ocspb::build(good));
+      } else {
+        r.load_crl(numbered(7, {}, false));
+      }
+      refused({other_leaf(cn), other_ca(cn)}, theirs);
+      refused({w.leaf, w.ca}, ours);
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+    }
+  }
+}
+
 /* --- Deltas ---------------------------------------------------------------- */
 
 /* A later lone delta takes the place of an earlier one only when it repeats
