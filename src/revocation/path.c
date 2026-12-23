@@ -346,6 +346,14 @@ static int hook_cert(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * sig
   return m.ok;
 }
 
+/* Does the store know of newer evidence than this, which is its own? */
+static int hook_outdated(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp) {
+  const Ctx * c = (const Ctx *)ctx;
+  const Rec * rec = crl != NULL ? rec_of(crl, offsetof(Rec, crl))
+                                : rec_of(ocsp, offsetof(Rec, ocsp));
+  return rec->entry != NULL && gcert_revstore_outdated(c->in->store, rec->entry);
+}
+
 /* A CRL passed every step and decided: worth keeping, if it was fetched. */
 static void hook_used(void * ctx, const GCERT_Crl * crl) {
   (void)ctx;
@@ -1372,7 +1380,8 @@ static void ctx_free(Ctx * c) {
 /* What became of the fetched answers. */
 typedef struct Kept {
   size_t held;                    /* passed, and the store holds them */
-  GCERT_Result why;               /* the store's refusal of one that passed */
+  size_t refused;                 /* passed, and the store does not: it had no room */
+  GCERT_Result why;               /* its refusal */
 } Kept;
 
 /* Add to the store what was fetched and made usable by its own check for
@@ -1390,10 +1399,13 @@ static void store_fetched(Ctx * c, Kept * kept) {
     if (!f->parsed || !f->usable) {
       continue;
     }
+    for (m = 0; m < f->memo_count && !f->memo[m].ok; m++) {
+    }
     r = gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,
-        NULL, &e);
+        NULL, m < f->memo_count ? f->memo[m].key : NULL, &e);
     if (r != GCERT_OK) {
       kept->why = r;
+      kept->refused++;
     }
     if (e == NULL) {
       continue;
@@ -1450,6 +1462,7 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   c.hook.ocsp_sig = hook_ocsp;
   c.hook.cert_sig = hook_cert;
   c.hook.crl_used = hook_used;
+  c.hook.outdated = hook_outdated;
   c.hook.refused = &c.refused;
   n = in->path_len;
   checked = in->scope == GCERT_SCOPE_LEAF ? (n > 1 ? 1 : 0) : n - 1;
@@ -1591,6 +1604,7 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   }
   if (in->store != NULL) {
     store_fetched(&c, kept);
+    res->pub.not_stored = kept->refused;
   }
   states_free(&c, states, checked);
   ctx_free(&c);
@@ -1606,13 +1620,13 @@ fail:
 
 GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in, int64_t now,
     GCERT_RevocationResult ** out) {
-  Kept kept = {0, GCERT_OK};
+  Kept kept = {0, 0, GCERT_OK};
   return check_path(in, now, out, &kept);
 }
 
 GCERT_Result gcert_revstore_add_fetched(const GCERT_RevocationCheck * in, int64_t now,
     size_t * held) {
-  Kept kept = {0, GCERT_OK};
+  Kept kept = {0, 0, GCERT_OK};
   GCERT_RevocationResult * result = NULL;
   GCERT_Result r;
   if (held != NULL) {

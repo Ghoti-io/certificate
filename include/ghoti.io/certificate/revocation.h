@@ -461,7 +461,9 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    @p cert's and whose issuer in effect (the list's, or the
  *    certificateIssuer carried forward) names @p cert's issuer. Listed on the
  *    delta: revoked, unless its reason is removeFromCRL (8), which means not
- *    revoked whatever the complete list says. Otherwise listed on the
+ *    revoked whatever the complete list says, a permanent reason included
+ *    (6.3.3 (k)): a complete list and the delta in force that updates it are
+ *    one statement of the issuer's, the delta its later part. Otherwise listed on the
  *    complete list with any reason but removeFromCRL: revoked.
  *    certificateHold (6) is revoked.
  *    **Past its freshness** a list revokes only for a permanent reason, any
@@ -470,7 +472,8 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    every list until the certificate has expired, and 5.3.1 has
  *    removeFromCRL lift only a hold, so nothing said since takes one back: no
  *    list in force that covers the certificate, no later good answer
- *    (::gcert_revocation_verdict), no later delta. What stands apart is
+ *    (::gcert_revocation_verdict), no later delta but one in force that updates
+ *    the very list, which it keeps in force. What stands apart is
  *    step 4: the issuer's current complete list has taken the place of its
  *    older ones, and of the deltas up to its own cRLNumber or to that of the
  *    delta that updates it. A stale list's
@@ -549,6 +552,11 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509
  *      digitalSignature when it carries keyUsage (RFC 5280 4.2.1.3; the
  *      issuer's own key is not held to this, since CA keys commonly lack
  *      it), and be in force at @p now within the clock skew either side.
+ *      **For an answer that says revoked and gives a permanent reason, in
+ *      force at its thisUpdate is enough** (within the same skew): the
+ *      revocation outlives the responder's certificate as it outlives the
+ *      answer (step 6), and is reported as stale. Everything else asked of
+ *      the certificate stays asked.
  *
  *    The first whose key verifies the response's signature signs it.
  *    ::GCERT_REVOCATION_BAD_SIGNATURE when some candidate qualified and none
@@ -595,7 +603,8 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509
  *    GCERT_RevocationPolicy::require_next_update is set). A stale answer
  *    that says revoked **and gives a permanent reason** (any but
  *    unspecified, certificateHold and removeFromCRL) still revokes, with
- *    GCERT_Revocation::stale set. One that gives no reason does not, nor one
+ *    GCERT_Revocation::stale set, and so does one in force whose responder's
+ *    certificate no longer is (step 2). One that gives no reason does not, nor one
  *    that gives unspecified, which says no more: RFC 6960 2.2 lets revoked
  *    mean a hold, and 4.2.1 makes the reason optional, so the answer may be
  *    of a hold since lifted.
@@ -712,9 +721,24 @@ GCERT_API GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidenc
  * and not verified pushes out only 1 to 3, and an expired one nothing verified
  * in force. When that is not enough, adding is ::GCERT_ERR_LIMIT and nothing is
  * evicted. So a store can fill with revocations: GCERT_RevocationStoreStats::lost
- * counts those it had no room for, and ::permanent what it is full of. Then
+ * counts what it had no room for, and ::permanent what it is full of. Then
  * give it larger bounds. A check meanwhile still reads what it is handed; the
  * store only does not remember it.
+ *
+ * **What a new entry takes the place of is room for it**, when the entry was
+ * verified on its way in (::gcert_revstore_add_fetched,
+ * ::gcert_revocation_check_path): the older list, or the expired answer it
+ * repeats, leaves in the same step as the new one comes in, so a full store
+ * still takes its own lists' successors, and never has neither. **If the new
+ * one does not fit even so, the older evidence stays and no longer says
+ * good**: the store knows that later evidence has verified. A certificate
+ * that such a list, complete or delta, does not name is unchecked
+ * (::GCERT_REVOCATION_STALE), not good, unless a later delta is read beside
+ * the list; and so is one that a good OCSP answer vouches for and the later
+ * answer revokes. What the older evidence revokes stays revoked. The same
+ * holds when a verified entry is evicted and older evidence of its place (a
+ * loaded list, say) stays. This is known of the store's own entries: the same
+ * old bytes handed to a check that has no such entry are judged by their dates.
  *
  * **What it never holds.** An answer of "unavailable": a failed fetch is the
  * caller's to remember and retry. A certificateHold is kept until its own
@@ -744,11 +768,12 @@ typedef struct GCERT_RevocationStoreStats {
   size_t loaded;    ///< How many of @p entries are ::GCERT_STORE_LOADED.
   size_t evicted;   ///< Entries evicted to make room, since the store was made.
   /**
-   * **Permanent revocations the store does not remember for want of room**,
-   * since it was made: entries stating one, loaded or verified, that were
-   * refused, and loaded ones, expired and never verified, that were evicted.
-   * Nonzero says that its bounds are too small: a certificate on one of them
-   * may again be merely unchecked.
+   * **Evidence the store does not remember for want of room**, since it was
+   * made: entries loaded or verified that were refused, whatever they say,
+   * and loaded ones that were evicted, expired, never verified, and stating a
+   * permanent revocation. (A fetched entry in force that is evicted counts in
+   * @p evicted only.) Nonzero says that its bounds are too small: a certificate
+   * revoked by one of them, or on hold, may again be merely unchecked.
    */
   size_t lost;
 } GCERT_RevocationStoreStats;
@@ -787,6 +812,12 @@ GCERT_API void gcert_revstore_free(GCERT_RevocationStore * store);
  * no need to. Doing it when the policy is configured makes ::gcert_revstore_expire
  * and an add drop what has expired from the start. It only ever lengthens what
  * the store keeps.
+ *
+ * **Tell it of every policy before any evidence is loaded**, or, with a
+ * library that does so when a context is made, make the contexts first. A
+ * store told of none drops nothing for its age, but one told only of a short
+ * policy drops, or refuses to take, what a longer one told of afterwards could
+ * still have read, and that is not brought back.
  *
  * @param policy NULL for the defaults. Only GCERT_RevocationPolicy::clock_skew
  *   and ::max_age are read, 0 meaning the default of each.
@@ -830,8 +861,9 @@ GCERT_API GCERT_Result gcert_revstore_serve(GCERT_RevocationStore * store,
  * of its scope with a cRLNumber no greater than its own. A fetched list never displaces a
  * loaded one that has not expired (both stay), and a list's origin is never
  * handed to another. A list with a cRLNumber and one without never supersede
- * each other, nor does a delta that puts any certificate on hold supersede
- * one that states a permanent revocation, which a hold does not undo.
+ * each other, nor does a delta supersede one that states a permanent
+ * revocation it does not repeat: without their complete list each delta speaks
+ * for itself, and the later one's silence takes nothing back.
  *
  * @param origin ::GCERT_STORE_LOADED or ::GCERT_STORE_FETCHED.
  * @param now The caller's clock, for expiry.
@@ -1302,6 +1334,7 @@ typedef struct GCERT_RevocationResult {
   const GCERT_RevocationTarget * targets;   ///< What to fetch; at most three per non-anchor certificate: depth 0, the reported answer's depth 1, and a pending staple's depth 1 when that is another certificate. NULL when @p target_count is 0.
   size_t target_count;
   uint32_t checks;                          ///< Signature verifications this check spent.
+  size_t not_stored;                        ///< Fetched answers that passed and that the store did not take, for want of room or of memory: they counted in this check, and the next will not have them. The first is what GCERT_RevocationStoreStats::lost counts.
 } GCERT_RevocationResult;
 
 /**
@@ -1355,7 +1388,8 @@ typedef struct GCERT_RevocationResult {
  * on the order of the answers. One refused (a bad signature, a signer with no
  * path, a nonce that differs, stale with nothing permanent to say) is never stored, so it cannot be
  * accepted from the store later; one the store has no room for is not an
- * error here (GCERT_RevocationStoreStats::lost counts it).
+ * error here (GCERT_RevocationResult::not_stored and
+ * GCERT_RevocationStoreStats::lost count it).
  *
  * The library never fetches and has no clock: @p now is the caller's.
  *
@@ -1393,7 +1427,8 @@ GCERT_API GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck *
  * @param in Its store must not be NULL.
  * @param now The caller's clock, in seconds since 1970-01-01 UTC.
  * @param held NULL, or receives how many of the fetched answers passed and are
- *   in the store, held there before or not.
+ *   in the store, held there before or not. One that passed when the store
+ *   already holds a later list that takes its place is not among them.
  * @return ::GCERT_OK; ::GCERT_ERR_LIMIT when one that passed found no room in
  *   the store; ::GCERT_ERR_INVALID without a store; or as
  *   ::gcert_revocation_check_path.

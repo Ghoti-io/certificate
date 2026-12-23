@@ -180,7 +180,7 @@ GCERT_RevEntry * add_held(GCERT_RevocationStore * s, const Bytes & der, unsigned
   GCERT_RevEntry * e = nullptr;
   int stored = -1;
   EXPECT_EQ(gcert_revstore_add(s, GCERT_EVIDENCE_CRL, der.data(), der.size(), origin, kNow,
-      &stored, &e), GCERT_OK);
+      &stored, nullptr, &e), GCERT_OK);
   EXPECT_EQ(stored, 1);
   EXPECT_NE(e, nullptr);
   held.push_back(e);
@@ -649,7 +649,7 @@ TEST(RevStore, TheOrderInWhichEntriesMakeRoom) {
     GCERT_RevEntry * e = nullptr;
     int stored = 0;
     GCERT_Result r = gcert_revstore_add(s, GCERT_EVIDENCE_CRL, der.data(), der.size(),
-        kind.origin, kNow, &stored, kind.verified ? &e : nullptr);
+        kind.origin, kNow, &stored, nullptr, kind.verified ? &e : nullptr);
     if (e != nullptr) {
       gcert_revstore_memo_put(s, e, k, 1, kNow);
       gcert_revstore_unref(s, &e, 1);
@@ -662,12 +662,12 @@ TEST(RevStore, TheOrderInWhichEntriesMakeRoom) {
     size_t lost;    /* and what the refusal after them counts */
   };
   const New news[] = {
-      {{"loaded, in force", false, 0, L, false}, 4, 0},
+      {{"loaded, in force", false, 0, L, false}, 4, 1},
       {{"loaded, permanent, in force", true, 0, L, false}, 4, 1},
       {{"loaded, expired", true, 2, L, false}, 3, 1},
       {{"fetched, in force", true, 0, F, false}, 3, 0},
       {{"fetched, expired", true, 2, F, false}, 2, 0},
-      {{"verified, in force", false, 0, F, true}, 5, 0},
+      {{"verified, in force", false, 0, F, true}, 5, 1},
       {{"verified, permanent, in force", true, 0, F, true}, 5, 1},
       {{"verified, expired", true, 2, F, true}, 4, 1},
   };
@@ -758,24 +758,27 @@ TEST(RevStore, AVerifiedPermanentRevocationIsNeverEvicted) {
         (void)st.add_crl(list_no("now" + std::to_string(i), 1, {}, 0), GCERT_STORE_LOADED,
             &stored);
       }
+      const size_t kept = st.crls("big").size() + st.crls("small").size();
+      const size_t refused = 20 - (st.stats().entries - kept);
       if (verified) {
         EXPECT_EQ(st.crls("big").size(), 1u);
         EXPECT_EQ(st.crls("small").size(), 1u);
-        EXPECT_EQ(st.stats().lost, 0u);
+        EXPECT_GE(refused, 1u);
+        EXPECT_EQ(st.stats().lost, refused) << "those say nothing permanent, and count too";
         EXPECT_EQ(st.stats().permanent, 2u);
         /* One more that states a revocation has no room, and that is seen. */
         EXPECT_EQ(st.add_crl(list_no("more", 1, many, 2), GCERT_STORE_LOADED, &stored),
             GCERT_ERR_LIMIT);
         EXPECT_EQ(stored, 0);
-        EXPECT_EQ(st.stats().lost, 1u);
+        EXPECT_EQ(st.stats().lost, refused + 1);
         /* A forged one is refused without a count: it is nobody's. */
         EXPECT_EQ(st.add_crl(list_no("forged", 1, many, 2), GCERT_STORE_FETCHED, &stored),
             GCERT_ERR_LIMIT);
-        EXPECT_EQ(st.stats().lost, 1u);
+        EXPECT_EQ(st.stats().lost, refused + 1);
       } else {
         /* Loaded and never verified, they gave way, and that is seen too. */
-        EXPECT_EQ(st.stats().lost, 2u - st.crls("big").size() - st.crls("small").size());
-        EXPECT_GE(st.stats().lost, 1u);
+        EXPECT_EQ(st.stats().lost, 2 - kept + refused);
+        EXPECT_LT(kept, 2u);
       }
       gcert_revstore_unref(st.s, held.data(), held.size());
     }
@@ -849,12 +852,85 @@ TEST(RevStore, ALaterAnswerReplacesAnExpiredOneThatSaysTheSame) {
     for (int i = 0; i < 2; i++) {
       const Bytes & der = i ? c.then : c.first;
       ASSERT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_OCSP, der.data(), der.size(),
-          GCERT_STORE_FETCHED, kNow, nullptr, &e[i]), GCERT_OK);
+          GCERT_STORE_FETCHED, kNow, nullptr, nullptr, &e[i]), GCERT_OK);
       ASSERT_NE(e[i], nullptr);
       gcert_revstore_memo_put(st.s, e[i], k, i ? c.ok : 1, kNow);
     }
     EXPECT_EQ(st.stats().entries, c.left);
     gcert_revstore_unref(st.s, e, 2);
+  }
+}
+
+/* An entry that comes with the key that verified it: what it takes the place of
+ * is room, and what the store does without is remembered on what stays. */
+TEST(RevStore, AVerifiedNewcomerInAStoreWithRoomForOne) {
+  unsigned char k[32], k2[32];
+  std::memset(k, 1, sizeof k);
+  std::memset(k2, 2, sizeof k2);
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  lim.max_store_entries = 1;
+  auto list = [](uint64_t number, uint64_t base) {
+    crlb::Crl c = ca_list(number);
+    c.entries = {crlb::entry(99, 1)};
+    if (base != 0) {
+      c.extensions.push_back(crlb::delta_ext(base));
+    }
+    return crlb::build(c);
+  };
+  struct Case {
+    const char * what;
+    Bytes first;
+    const unsigned char * first_key;   /* NULL: nothing verified it */
+    unsigned first_origin;
+    Bytes then;
+    const unsigned char * key;         /* NULL: the caller does not have it */
+    GCERT_Result result;
+    int stored;
+    size_t lost;
+    int outdated;
+  };
+  const Case cases[] = {
+      {"the next list", list(7, 0), k, GCERT_STORE_FETCHED, list(8, 0), k, GCERT_OK, 1, 0, 0},
+      {"the one before", list(8, 0), k, GCERT_STORE_FETCHED, list(7, 0), k, GCERT_OK, 0, 0, 0},
+      {"another key's", list(7, 0), k2, GCERT_STORE_FETCHED, list(8, 0), k, GCERT_ERR_LIMIT, 0, 1, 0},
+      {"the next, the first loaded", list(7, 0), k, GCERT_STORE_LOADED, list(8, 0), k,
+          GCERT_ERR_LIMIT, 0, 1, 1},
+      {"the next, the first unverified", list(7, 0), nullptr, GCERT_STORE_LOADED, list(8, 0), k,
+          GCERT_ERR_LIMIT, 0, 1, 1},
+      {"the one before a loaded one", list(8, 0), nullptr, GCERT_STORE_LOADED, list(7, 0), k,
+          GCERT_ERR_LIMIT, 0, 1, 0},
+      {"a delta", list(7, 0), k, GCERT_STORE_FETCHED, list(8, 7), k, GCERT_ERR_LIMIT, 0, 1, 1},
+      {"without the key", list(7, 0), k, GCERT_STORE_FETCHED, list(8, 0), nullptr,
+          GCERT_ERR_LIMIT, 0, 1, 0},
+  };
+  for (const Case & c : cases) {
+    SCOPED_TRACE(c.what);
+    Store st(&lim);
+    std::vector<GCERT_RevEntry *> held;
+    GCERT_RevEntry * one = add_held(st.s, c.first, c.first_origin, held);
+    ASSERT_NE(one, nullptr);
+    if (c.first_key != nullptr) {
+      gcert_revstore_memo_put(st.s, one, c.first_key, 1, kNow);
+    }
+    GCERT_RevEntry * two = nullptr;
+    int stored = 9;
+    EXPECT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, c.then.data(), c.then.size(),
+        GCERT_STORE_FETCHED, kNow, &stored, c.key, &two), c.result);
+    EXPECT_EQ(stored, c.stored);
+    EXPECT_EQ(two != nullptr, c.stored == 1);
+    EXPECT_EQ(st.stats().entries, 1u);
+    EXPECT_EQ(st.stats().lost, c.lost);
+    EXPECT_EQ(st.stats().evicted, 0u);
+    EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{c.stored ? c.then : c.first});
+    EXPECT_EQ(gcert_revstore_outdated(st.s, one), c.outdated);
+    if (two != nullptr) {
+      int ok = 0;
+      EXPECT_EQ(gcert_revstore_memo_get(st.s, two, k, kNow, &ok), 1);
+      EXPECT_EQ(ok, 1);
+      held.push_back(two);
+    }
+    gcert_revstore_unref(st.s, held.data(), held.size());
   }
 }
 
@@ -1105,7 +1181,10 @@ TEST(RevStore, OnlyAListInForceSupersedes) {
       {"no numbers, issued together", undated(named, 0), undated({}, 0), F, F, 2},
       {"a number on one", list_no("ca", 1, named, 2), undated({}, 0), F, F, 2},
       {"a number on the other", undated(named, 3), list_no("ca", 1, {}, 0), F, F, 2},
-      {"a delta over one of its base", list_no("ca", 2, named, 0, 1), list_no("ca", 3, {}, 0, 1),
+      {"a delta over one of its base that revokes", list_no("ca", 2, named, 0, 1),
+          list_no("ca", 3, {}, 0, 1), F, F, 2},
+      {"... and repeats it", list_no("ca", 2, named, 0, 1), list_no("ca", 3, named, 0, 1), F, F, 1},
+      {"... and one that revokes nothing", list_no("ca", 2, {}, 0, 1), list_no("ca", 3, {}, 0, 1),
           F, F, 1},
       {"one with a hold", list_no("ca", 2, named, 0, 1),
           list_no("ca", 3, {crlb::entry(5, 6)}, 0, 1), F, F, 2},
@@ -1152,7 +1231,7 @@ TEST(RevStore, SignatureMemo) {
   Bytes der = crlb::build(ca_list());
   GCERT_RevEntry * e = nullptr;
   ASSERT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, der.data(), der.size(),
-      GCERT_STORE_LOADED, kNow, &stored, &e), GCERT_OK);
+      GCERT_STORE_LOADED, kNow, &stored, nullptr, &e), GCERT_OK);
   ASSERT_NE(e, nullptr);
   unsigned char k1[32], k2[32];
   std::memset(k1, 1, sizeof k1);
@@ -1177,7 +1256,7 @@ TEST(RevStore, SignatureMemo) {
   /* The same bytes added again hand back the same entry. */
   GCERT_RevEntry * again = nullptr;
   ASSERT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, der.data(), der.size(),
-      GCERT_STORE_FETCHED, kNow, &stored, &again), GCERT_OK);
+      GCERT_STORE_FETCHED, kNow, &stored, nullptr, &again), GCERT_OK);
   EXPECT_EQ(stored, 0);
   EXPECT_EQ(again, e);
   GCERT_RevEntry * refs[2] = {e, again};

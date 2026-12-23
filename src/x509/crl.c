@@ -750,7 +750,6 @@ struct GCERT_CrlIndex {
   int critical_unknown;
   int cert_issuer_seen;
   int has_permanent;              /* some entry is permanent */
-  int has_liftable;               /* some entry revokes, and may be lifted */
   int twice;                      /* some certificate may have two entries */
 };
 
@@ -963,7 +962,6 @@ GCERT_Result gcert_crl_index_build(const GCERT_Crl * crl, const GCERT_Limits * l
       continue;  /* checked, and matches no certificate */
     }
     idx->has_permanent |= e.permanent;
-    idx->has_liftable |= !e.permanent && e.reason_code != 8;
     if (idx->count == cap) {
       size_t next = cap == 0 ? 64 : cap * 2;
       IndexEntry * v;
@@ -1170,10 +1168,6 @@ int gcert_crl_index_could_decide(const GCERT_Crl * crl, const GCERT_CrlIndex * i
 int gcert_crl_index_states_permanent(const GCERT_Crl * crl, const GCERT_CrlIndex * index) {
   return index != NULL && index->has_permanent && !crl->unusable_critical &&
       gcert_crl_entries_usable(crl, index->critical_unknown, index->cert_issuer_seen);
-}
-
-int gcert_crl_index_has_liftable(const GCERT_CrlIndex * index) {
-  return index != NULL && index->has_liftable;
 }
 
 int gcert_crl_index_repeats(const GCERT_CrlIndex * index, const GCERT_CrlIndex * later) {

@@ -1169,7 +1169,8 @@ static void used(Ctx * c, const GCERT_Crl * l) {
 /* Step 9: the entry of a complete list, or of the fresh delta beside it
  * (@p dlook, NULL without one), that revokes the certificate; NULL when none
  * does. The delta is the later word: its removeFromCRL means not revoked,
- * whatever the complete list says (RFC 5280 6.3.3 (i) to (k)). */
+ * whatever the complete list says and for whatever reason (RFC 5280 6.3.3 (i)
+ * to (k)). */
 static const GCERT_CrlEntry * revoking_entry(const GCERT_CrlLookup * look,
     const GCERT_CrlLookup * dlook) {
   const GCERT_CrlLookup * says = dlook != NULL && dlook->found ? dlook : look;
@@ -1391,7 +1392,13 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
     revoke(c, g, hit, 0, 0, hit == &look.entry && !rescued ? l : NULL, d, floor);
     return;
   }
-  /* Not revoked on this list: its reasons are covered. */
+  /* Not revoked on this list: its reasons are covered, unless something later
+   * than the list, or than the delta that brings it up to date, is known. */
+  if (c->hook != NULL && c->hook->outdated != NULL &&
+      c->hook->outdated(c->hook->ctx, d != NULL ? d : l, NULL)) {
+    failed(g, GCERT_REVOCATION_STALE, l, &c->p, NULL, 0);
+    return;
+  }
   g->mask |= interim;
   if (!g->revoked) {
     int64_t tu, nu, exp;
@@ -1863,16 +1870,16 @@ static int ocsp_sig(const GCERT_RevHook * hook, const GCERT_Ocsp * ocsp,
 }
 
 /* RFC 6960 4.2.2.2, the third criterion: issued directly by the CA that
- * issued the certificate in question, for OCSP signing. The signature is
- * checked last, so that a certificate that fails a cheaper test costs no
- * verification. */
-static int delegated_ok(const GCERT_X509 * r, const GCERT_X509 * issuer, int64_t now,
+ * issued the certificate in question, for OCSP signing; and in force @p at.
+ * The signature is checked last, so that a certificate that fails a cheaper
+ * test costs no verification. */
+static int delegated_ok(const GCERT_X509 * r, const GCERT_X509 * issuer, int64_t at,
     int64_t skew, const GCERT_RevHook * hook) {
   if (r->tbs == NULL || r->issuer == NULL ||
       !gcert_dn_same(r->issuer, r->issuer_len, issuer->subject, issuer->subject_len) ||
       !r->eku_set || (r->eku & GCERT_X509_EKU_OCSP_SIGNING) == 0 ||
       (r->key_usage_set && (r->key_usage & GCERT_X509_KU_DIGITAL_SIGNATURE) == 0) ||
-      !in_force(r, now, skew)) {
+      !in_force(r, at, skew)) {
     return 0;
   }
   return hook != NULL ? hook->cert_sig(hook->ctx, r, issuer)
@@ -1885,11 +1892,12 @@ static int same_tbs(const GCERT_X509 * a, const GCERT_X509 * b) {
 }
 
 /* The signer, chosen by the ResponderID; see gcert_ocsp_check in
- * revocation.h for the order. *why is the reason when none signs, and
+ * revocation.h for the order. A delegated one's certificate has to be in force
+ * @p at. *why is the reason when none signs, and
  * GCERT_REVOCATION_NONE when one does. @p held receives a certificate from
  * `certs` when that is the signer, so @p *signer can point at it. */
 static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
-    int64_t now, const GCERT_OcspOptions * opt, const GCERT_RevocationPolicy * p,
+    int64_t at, const GCERT_OcspOptions * opt, const GCERT_RevocationPolicy * p,
     uint32_t max_certs, const GCERT_RevHook * hook, GCERT_X509 * held,
     const GCERT_X509 ** signer, GCERT_OcspSigner * kind, GCERT_RevocationReason * why) {
   int qualified = 0;
@@ -1940,7 +1948,7 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
     if (named < 0) {
       return GCERT_ERR_INTERNAL;
     }
-    if (named && delegated_ok(opt->responder, issuer, now, p->clock_skew, hook)) {
+    if (named && delegated_ok(opt->responder, issuer, at, p->clock_skew, hook)) {
       qualified = 1;
       if (ocsp_sig(hook, ocsp, opt->responder)) {
         *signer = opt->responder;
@@ -1961,9 +1969,9 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
     }
     while (cursor < ocsp->certs_len) {
       GCERT_Der one;
-      const unsigned char * at = ocsp->certs + cursor;
+      const unsigned char * next = ocsp->certs + cursor;
       size_t left = ocsp->certs_len - cursor;
-      if (gcert_der_next(&at, &left, &one) != GCERT_OK) {
+      if (gcert_der_next(&next, &left, &one) != GCERT_OK) {
         return GCERT_ERR_CORRUPT;
       }
       if (gcert_x509_parse(ocsp->certs + cursor, one.total_len, held) == GCERT_OK) {
@@ -1971,7 +1979,7 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
         if (named < 0) {
           return GCERT_ERR_INTERNAL;
         }
-        if (named && delegated_ok(held, issuer, now, p->clock_skew, hook)) {
+        if (named && delegated_ok(held, issuer, at, p->clock_skew, hook)) {
           qualified = 1;
           if (ocsp_sig(hook, ocsp, held)) {
             *signer = held;
@@ -2145,6 +2153,7 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   size_t nonce_len = 0;
   int responder_unchecked = 0;
   int stale = 0;
+  int outlived = 0;
   int past_freshness = 0;
   int64_t vouched_until = INT64_MAX;
   GCERT_Ocsp_Single answer;
@@ -2227,6 +2236,25 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   before = hook != NULL && hook->refused != NULL ? *hook->refused : 0;
   result = choose_signer(ocsp, issuer, now, opt, &p, lim.max_ocsp_certs, hook, &held,
       &signer, &kind, &why);
+  if (result == GCERT_OK && signer == NULL && found == GCERT_OK &&
+      says == GCERT_REVOCATION_NONE && answer.status == GCERT_OCSP_REVOKED &&
+      gcert_crl_reason_permanent(answer.reason_code)) {
+    /* A permanent revocation outlives the answer that states it (step 6), and
+     * so the certificate of the responder that signed it, which had to be in
+     * force when the answer was: RFC 6960 3.2 asks for a signer authorized now
+     * as it asks for an answer that has not expired. So it is read when what
+     * has expired is. */
+    if (hook != NULL && hook->defer_stale) {
+      left->deferred = 1;
+      unusable(out, GCERT_REVOCATION_STALE);
+      set_times(out, answer.this_update, answer.have_next_update, answer.next_update, &p);
+      not_after(out, now);
+      return GCERT_OK;
+    }
+    result = choose_signer(ocsp, issuer, answer.this_update, opt, &p, lim.max_ocsp_certs, hook,
+        &held, &signer, &kind, &why);
+    outlived = signer != NULL;
+  }
   if (result != GCERT_OK) {
     unusable(out, GCERT_REVOCATION_MALFORMED);
     return result == GCERT_ERR_LIMIT || result == GCERT_ERR_INTERNAL ? result : GCERT_OK;
@@ -2344,14 +2372,15 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   } else {
     /* 6. Fresh at @p now. */
     why = answer_fresh(&answer, now, &p);
-    if (why == GCERT_REVOCATION_STALE) {
+    if (why == GCERT_REVOCATION_STALE || (why == GCERT_REVOCATION_NONE && outlived)) {
       past_freshness = 1;
       if (answer.status == GCERT_OCSP_REVOKED &&
           gcert_crl_reason_permanent(answer.reason_code)) {
         /* A revocation stated to be permanent does not expire with the answer
          * that states it. One without a reason, or for unspecified, which
          * says no more, does: a responder need not send the reason (RFC 6960
-         * 4.2.1), so it may be a hold that has since been lifted. */
+         * 4.2.1), so it may be a hold that has since been lifted. The same
+         * goes once its responder's certificate has expired. */
         why = GCERT_REVOCATION_NONE;
         stale = 1;
       }
@@ -2361,6 +2390,10 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     if (why == GCERT_REVOCATION_NONE && responder_unchecked &&
         answer.status == GCERT_OCSP_GOOD) {
       why = GCERT_REVOCATION_RESPONDER_UNCHECKED;
+    }
+    if (why == GCERT_REVOCATION_NONE && answer.status == GCERT_OCSP_GOOD && hook != NULL &&
+        hook->outdated != NULL && hook->outdated(hook->ctx, NULL, ocsp)) {
+      why = GCERT_REVOCATION_STALE;
     }
   }
   unusable(out, why);

@@ -67,6 +67,10 @@ typedef struct GCERT_RevHook {
    * decided for the certificate it was read about; or a stale one that
    * revoked it for a permanent reason. NULL: not told. */
   void (*crl_used)(void * ctx, const GCERT_Crl * crl);
+  /* Is newer evidence known than @p crl or @p ocsp (the other is NULL), which
+   * the check is not handed? Then it still revokes, and says good of nothing.
+   * NULL: never. */
+  int (*outdated)(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp);
   /* How many verifications the functions above have refused so far, read
    * around each call to tell a refusal from a signature that does not verify.
    * NULL: none ever is. */

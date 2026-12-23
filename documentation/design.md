@@ -153,6 +153,15 @@ else. The rules:
   a permanent reason counts.
 - **It never makes anything good.** Stale evidence covers no reason and is
   never the reason a certificate is accepted.
+- **An answer's responder may have expired too.** RFC 6960 3.2 (4) accepts an
+  answer whose signer is currently authorized, and (6) one that has not
+  expired. Stale evidence is what sets (6) aside for a permanent revocation, and
+  (4) goes with it: the delegated responder's certificate has to have been in
+  force at the answer's thisUpdate, and not now. Responders' certificates
+  often live days, so to ask for now would have the revocation lapse with
+  them. The rest of 4.2.2.2 holds: issued by the CA, for OCSP signing,
+  and not itself revoked. A good answer, a hold, and one without a permanent
+  reason still need a responder in force now.
 - **Nothing takes it back.** No conforming authority says good of a
   certificate it has revoked for good: RFC 5280 3.3 keeps the entry on every
   list until the certificate has expired, 5.3.1 has removeFromCRL lift only a
@@ -171,8 +180,11 @@ else. The rules:
   is in force (or kept in force by a verified delta) and that could decide takes
   the place of the same issuer's, scope's and key's older ones. That is not an
   answer weighed against another: 3.3 obliges the current list to repeat what the
-  older ones say. Likewise a list and the delta that updates it are one statement
-  (6.3.3 (i) to (k)).
+  older ones say. Likewise a list and the delta in force that updates it are one
+  statement (6.3.3 (i) to (k)), whose later part is the delta: its removeFromCRL
+  makes the certificate not revoked, whatever reason the list gave, because
+  (k) says so without asking. 5.3.1 has an issuer write it for a hold, or for a
+  certificate that has expired.
 - **A stale staple is still unsatisfactory** (RFC 6066 section 8), whatever
   it says, with `GCERT_REVOCATION_STALE` as its reason. When it states a
   permanent revocation the certificate is also revoked, which is the more
@@ -490,9 +502,22 @@ an entry that has not verified ever push out one that has, so a flood of forged
 lists costs only other unverified lists. The price is that a store can fill up:
 partitions that change their scope with every issue never displace one another.
 Then adding is `GCERT_ERR_LIMIT`, checks still judge what they are handed and
-only do not store it, and `lost` in the store's statistics counts the
-permanent revocations there was no room for. A full store that says so was
-preferred to one that forgets in silence.
+only do not store it, and `lost` in the store's statistics counts what there
+was no room for, holds and good answers too; the check that could not store an
+answer says so in `not_stored`. A full store that says so was preferred to one
+that forgets in silence.
+
+*A list's successor needs no room of its own.* An entry verified on its way in
+counts what it takes the place of as room, and the two change places under one
+hold of the mutex. (They used to be two steps: a store full with one list
+refused the next one, and went on answering from the old.) A successor too large
+even so is refused, and then the older evidence is marked. It keeps what it
+revokes and loses its good: the store has seen later evidence verify, so
+silence on the older is not the issuer's current word. The certificate is
+unchecked, which hard fail refuses and either mode fetches for again. The mark is on
+the entry alone; there is no memory of lists the store never held. Evicting a
+verified list while an older, loaded one of its place stays marks that one
+for the same reason.
 
 *What was fetched is verified first.* `gcert_revstore_add_crl` and
 `gcert_revstore_add_ocsp` authenticate nothing, and are for what the caller

@@ -393,7 +393,8 @@ inline Bytes gen_time(int64_t t) {
 /** A certificate with exactly these names and extensions, signed by
  *  @p signer with Ed25519. */
 inline Bytes raw_cert(const Bytes & subject, const Bytes & issuer, const Key & subject_key,
-    const Key & signer, const std::vector<Bytes> & extensions, unsigned serial = 7) {
+    const Key & signer, const std::vector<Bytes> & extensions, unsigned serial = 7,
+    int64_t not_before = kNow - 30 * kDay, int64_t not_after = kNow + 30 * kDay) {
   /* One serial byte, 1 to 127: a DER INTEGER with no padding to get wrong. */
   const Bytes alg = tlv(0x30, tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
   Bytes pub{0x00};
@@ -407,7 +408,7 @@ inline Bytes raw_cert(const Bytes & subject, const Bytes & issuer, const Key & s
       tlv(0xa0, tlv(0x02, Bytes{0x02})),
       tlv(0x02, Bytes{static_cast<unsigned char>(serial & 0x7f)}),
       alg, issuer,
-      tlv(0x30, cat({utc_time(kNow - 30 * kDay), utc_time(kNow + 30 * kDay)})),
+      tlv(0x30, cat({utc_time(not_before), utc_time(not_after)})),
       subject, spki});
   if (!exts.empty()) {
     Bytes e = tlv(0xa3, tlv(0x30, exts));

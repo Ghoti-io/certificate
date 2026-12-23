@@ -123,10 +123,6 @@ int gcert_crl_index_could_decide(const GCERT_Crl * crl, const GCERT_CrlIndex * i
  * permanent, and the list and its entries are usable. 0 without an index. */
 int gcert_crl_index_states_permanent(const GCERT_Crl * crl, const GCERT_CrlIndex * index);
 
-/* Whether any entry of the indexed list revokes and is not permanent. 0 for
- * NULL. */
-int gcert_crl_index_has_liftable(const GCERT_CrlIndex * index);
-
 /* Whether every permanent entry of @p index is also one of @p later's, under
  * the same issuer, by bytes. One pass over both. */
 int gcert_crl_index_repeats(const GCERT_CrlIndex * index, const GCERT_CrlIndex * later);

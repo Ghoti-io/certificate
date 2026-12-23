@@ -1279,7 +1279,8 @@ TEST(Ocsp6960, AStaleAnswerRevokesOnlyForAStatedPermanentReason) {
   r.singles[0].reason = 1;
   /* Every other rule holds: not yet valid, a bad signature, a critical
    * extension not understood, another certificate, a responder without the
-   * right to answer, a responder certificate that has expired. */
+   * right to answer, a responder certificate that had expired by the answer's
+   * thisUpdate. One that expired after it signed for good. */
   ocspb::Response x = r;
   x.singles[0].this_update = kNow + kDay;
   x.singles[0].next_update = kNow + 2 * kDay;
@@ -1302,8 +1303,13 @@ TEST(Ocsp6960, AStaleAnswerRevokesOnlyForAStatedPermanentReason) {
   EXPECT_EQ(from(w.nocheck).stale, 1);
   EXPECT_EQ(from(w.checked).status, GCERT_REVOCATION_REVOKED) << "unchecked can only refuse";
   EXPECT_EQ(from(w.no_eku).reason, GCERT_REVOCATION_RESPONDER);
-  EXPECT_EQ(from(Cert{responder_cert(w.k, true, true, w.k.ca, 0x55, kNow - kDay)}).status,
-      GCERT_REVOCATION_UNUSABLE);
+  auto until = [&](int64_t not_after) {
+    return from(Cert{responder_cert(w.k, true, true, w.k.ca, 0x55, not_after)});
+  };
+  EXPECT_EQ(until(kNow - kDay).status, GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(until(kNow - kDay).stale, 1);
+  EXPECT_EQ(until(kNow - 3 * kDay - kSkew).status, GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(until(kNow - 3 * kDay - kSkew - 1).status, GCERT_REVOCATION_UNUSABLE);
   /* Good and unknown answers expire. */
   for (auto status : {GCERT_OCSP_GOOD, GCERT_OCSP_UNKNOWN}) {
     x = r;
