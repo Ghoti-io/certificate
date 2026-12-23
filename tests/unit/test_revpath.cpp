@@ -5019,6 +5019,44 @@ TEST(RevPath, NoCertificateIsGoodByItsOwnKeysList) {
   }
 }
 
+/* A certificate that ca issued under the name of ca's own issuer signs a list of
+ * that name which leaves ca out: its path goes through ca, which would then
+ * answer for itself. With the root's own list ca is revoked. */
+TEST(RevPath, NoCertificateIsGoodByAListOfOneItIssued) {
+  World w;
+  for (int which = 0; which < 12; which++) {
+    const bool pooled = (which & 1) != 0;
+    const bool genuine = (which & 2) != 0;
+    const int basic = which / 4;               /* none; no CA; a CA */
+    SCOPED_TRACE(::testing::Message() << (pooled ? "pool" : "leaf") << (genuine ? " genuine" : "")
+                                      << " basic " << basic);
+    std::vector<Bytes> ext{crlb::ku_extension(crlb::kKuCrlSign | crlb::kKuDigitalSignature)};
+    if (basic != 0) {
+      ext.push_back(basic == 1 ? pki::not_ca_extension() : pki::ca_extension());
+    }
+    const Bytes rogue = pki::raw_cert(pki::name("root"), pki::name("ca"), kIcaKey, kCaKey, ext, 7);
+    for (bool fetched : {false, true}) {
+      PathRun r;
+      r.path = {pooled ? w.leaf : rogue, w.ca, w.root};
+      if (pooled) {
+        r.pool = {rogue};
+      }
+      r.load_crl(crlb::build(list_of("ca", kCaKey)));
+      const Bytes forged = crlb::build(list_of("root", kIcaKey));
+      if (fetched) {
+        r.fetched = {fetched_crl(1, forged), fetched_crl(1, crlb::build(list_of("ca", kCaKey)))};
+      } else {
+        r.load_crl(forged);
+      }
+      if (genuine) {
+        r.load_crl(root_list({crlb::entry(2, 1)}));
+      }
+      EXPECT_EQ(r.go().verdict, genuine ? GCERT_PATH_REVOKED : GCERT_PATH_UNCHECKED_HARD)
+          << (fetched ? "fetched" : "in the store");
+    }
+  }
+}
+
 /* The status of a CRL issuer comes from lists whose own signer is asked nothing:
  * the check goes one level down and no further. Such a list decides there, and
  * takes the place of no other in the store, whichever way it came. */

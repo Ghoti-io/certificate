@@ -221,6 +221,7 @@ typedef struct PoolCert {
   int64_t then_until;
   int then_refused;
   const GCERT_X509 * issuer;  /* the certificate the path last found ended at: in the pool, or the anchor */
+  GCERT_Chain chain;          /* that path */
   const GCERT_X509 * status_issuer;  /* the issuer @p status was decided with, or NULL */
   GCERT_Revocation status;    /* its own revocation, decided at depth 1 */
   GCERT_RevUnread unread;     /* what that left unread */
@@ -661,6 +662,7 @@ static int build_path(Ctx * c, size_t k, int64_t at, int * refusal, GCERT_Chain 
     }
     pc->issuer = &up->x;
   }
+  pc->chain = *chain;
   return 1;
 }
 
@@ -1129,6 +1131,20 @@ static const GCERT_Revocation * signer_status(Ctx * c, size_t k) {
   return &pc->status;
 }
 
+/* Does the path last found for pool certificate @p k go through @p cert,
+ * or another certificate with its key? */
+static int path_through(Ctx * c, size_t k, const GCERT_X509 * cert) {
+  const GCERT_Chain * chain = &c->pool[k].chain;
+  size_t i;
+  for (i = 0; i < chain->mid_count; i++) {
+    const PoolCert * pc = pool_cert(c, chain->mid[i]);
+    if (pc != NULL && same_key(&pc->x, cert)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* Step 4: who signed candidate @p i, a list about @p cert. *signer and
  * *pool_at (-1 for @p issuer) on GCERT_REVOCATION_NONE; otherwise why none
  * did, with Memo::signer_passed when a list verified by a key it might carry
@@ -1138,7 +1154,8 @@ static const GCERT_Revocation * signer_status(Ctx * c, size_t k) {
  * where its status is kept (PKITS 4.14.30). Through a point without one the
  * list's issuer stands for @p cert's issuer, and a key of that name that is
  * @p cert would vouch for itself (the shape of PKITS 4.4.19). At depth 0 not
- * even then does its own key call it good (own_key). A pool
+ * even then does its own key call it good (own_key). Nor does one sign, through a
+ * point without a cRLIssuer, whose own path goes through @p cert. A pool
  * certificate's path comes before the list's signature, so that no key
  * without one is ever remembered as having signed a list.
  *
@@ -1198,6 +1215,8 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
       }
       if (!(then ? pool_path_then(c, k, l->this_update) : pool_path(c, k))) {
         refusal |= then ? pc->then_refused : pc->path_refused;
+      } else if (!self_ok && path_through(c, k, cert)) {
+        continue;  /* @p cert issued it, or its issuer: it would answer for itself */
       } else if (displaced(c, i, &pc->x, cert, g)) {
         passed = 1;
       } else if (fell || signed_by(c, i, &pc->x)) {

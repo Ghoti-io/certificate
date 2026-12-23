@@ -408,7 +408,9 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *    was a candidate, and ::GCERT_REVOCATION_SIGNER otherwise. @p cert
  *    itself never signs a list about itself reached through a point without
  *    a cRLIssuer: there the list speaks for @p cert's issuer, and a key of
- *    that name certified as @p cert would vouch for its own status. Through
+ *    that name certified as @p cert would vouch for its own status. Nor does a
+ *    certificate whose path to the anchor goes through @p cert: @p cert's key
+ *    can certify any name, its issuer's too. Through
  *    a point that names a cRLIssuer, @p cert's issuer said where its status
  *    is kept, and @p cert may be that CRL issuer. But no list signed by
  *    @p cert's own key makes @p cert good, whichever certificate the key is

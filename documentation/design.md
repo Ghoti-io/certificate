@@ -733,7 +733,10 @@ has none), every complete list is taken through the steps in order:
    without a cRLIssuer: such a list speaks for the certificate's issuer,
    and a key of that name certified as the certificate (PKITS 4.4.19's
    shape, a CRL-signing key named like its CA) would vouch for its own
-   status. Through a point that names a cRLIssuer, the issuer said where
+   status. Nor does a certificate whose path goes through the one under check:
+   a revoked CA could certify a key under the name of the CA above it, sign a list
+   without itself, and be good. RFC 5280 6.3.3 (f) asks only that both paths
+   end at one anchor. Through a point that names a cRLIssuer, the issuer said where
    the status is kept, and an indirect CRL issuer may list itself on its
    own list (PKITS 4.14.30). That list can call a CRL issuer good when step 7
    asks about it. (When it names its own signer it is not used, by step 7: the
