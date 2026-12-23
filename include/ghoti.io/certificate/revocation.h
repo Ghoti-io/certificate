@@ -886,11 +886,13 @@ GCERT_API GCERT_Result gcert_revstore_serve(GCERT_RevocationStore * store,
  * list with any cRLNumber is kept beside the others of its issuer and scope
  * (see ::GCERT_RevocationStore), within the bounds, so that a forged list
  * with a greater number, added directly, cannot push a genuine one out. A
- * list is superseded later, when a check has verified both it and a list of
- * its issuer and scope with a greater cRLNumber (or, when neither has one, a
- * later thisUpdate) against the same issuer key:
- * then the lesser leaves the store, if the greater would be the current list
- * of any ::gcert_crl_check about any certificate. So the greater must be
+ * list is superseded later, when a check has accepted a list of its issuer and
+ * scope with a greater cRLNumber (or, when neither has one, a later
+ * thisUpdate), and the same issuer key has verified both. Accepted means that
+ * the check relied on it: its signer was in force and not revoked. A signature
+ * is not enough, or the key of a revoked CRL issuer could remove what that
+ * issuer had revoked before. Then the lesser leaves the store, if the greater
+ * would be the current list of any ::gcert_crl_check about any certificate. So the greater must be
  * **in force under every policy**: @p now, the caller's clock, is between its
  * thisUpdate and its nextUpdate with no skew, and it has a nextUpdate. And it
  * must be usable for every certificate: no critical extension not understood,
@@ -926,7 +928,8 @@ GCERT_API GCERT_Result gcert_revstore_add_crl(GCERT_RevocationStore * store,
  * certificate are both kept, each until its own expiry (or past it, for a
  * permanent revocation), and a check reads them all. The one exception costs
  * nothing: of two about one certificate alone that both state a permanent
- * revocation and have verified by one key, the earlier goes once it has expired.
+ * revocation and have verified by one key, the earlier goes once it has expired
+ * and a check has accepted the other.
  *
  * @return As ::gcert_revstore_add_crl.
  */
@@ -939,7 +942,7 @@ GCERT_API GCERT_Result gcert_revstore_add_ocsp(GCERT_RevocationStore * store,
  * (see ::GCERT_RevocationStore, also for when an entry has expired: never,
  * before the store has been told of a policy). Of those, a list whose every
  * permanent revocation a later list of its issuer and scope repeats, both
- * verified by one key, is dropped too: it can never matter again.
+ * verified by one key and the later accepted by a check, is dropped too: it can never matter again.
  *
  * @return How many were dropped; 0 for a NULL store.
  */

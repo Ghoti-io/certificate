@@ -89,8 +89,9 @@ void gcert_revstore_unref(GCERT_RevocationStore * store, GCERT_RevEntry ** entri
 /* gcert_revstore_add_crl or _ocsp by @p kind (GCERT_EVIDENCE_*). When
  * @p entry is not NULL it receives a reference to the entry now holding these
  * bytes (the one added, or the one already held), or NULL when none does; it
- * is asked for by a caller that has verified them, and the entry makes room
- * as a verified one. @p key is the key that verified them, as
+ * is asked for by a caller whose check verified and accepted them
+ * (gcert_revstore_accept), and the entry makes room as a verified one. @p key
+ * is the key that verified them, as
  * gcert_revstore_memo_get takes it, or NULL when it is not at hand. The store
  * remembers it, counts what the entry takes the place of as room, and lets it
  * go in the same step; an entry whose place a later list there has taken is
@@ -108,20 +109,23 @@ const GCERT_Ocsp * gcert_reventry_ocsp(const GCERT_RevEntry * e);
 
 /* What a verification of @p e's signature by the key whose SubjectPublicKeyInfo
  * hashes to @p key (SHA-256) found: 1 and *ok when remembered, 0 when not. A
- * list verified before it was in force displaces the older ones here, once it
- * is (gcert_revstore_memo_put). */
+ * list accepted before it was in force displaces the older ones here, once it
+ * is (gcert_revstore_accept). */
 int gcert_revstore_memo_get(GCERT_RevocationStore * store, GCERT_RevEntry * e,
     const unsigned char key[32], int64_t now, int * ok);
 
-/* Has newer evidence than @p e verified that the store does not hold for want
+/* Was newer evidence than @p e accepted that the store does not hold for want
  * of room (a later list of its place, a later revocation of a certificate it
  * answers for), by the key that verified @p e? While no key has, no. What @p e
  * revokes stands; it says good of nothing. */
 int gcert_revstore_outdated(GCERT_RevocationStore * store, const GCERT_RevEntry * e);
 
 /* A check accepted @p e while its signer was in force. Remembered as long as
- * the entry lives. */
-void gcert_revstore_accept(GCERT_RevocationStore * store, GCERT_RevEntry * e);
+ * the entry lives. Only from then on does it take the place of others: a CRL
+ * that is in force at @p now under every policy and could decide for every
+ * certificate removes the older lists it replaces (revocation.h,
+ * gcert_revstore_add_crl). */
+void gcert_revstore_accept(GCERT_RevocationStore * store, GCERT_RevEntry * e, int64_t now);
 
 /* Did the caller load @p e, or has a check accepted it in time
  * (gcert_revstore_accept)? */
@@ -130,9 +134,8 @@ int gcert_revstore_known(GCERT_RevocationStore * store, const GCERT_RevEntry * e
 /* Did the caller load @p e, or has some key verified its signature? */
 int gcert_revstore_trusted(GCERT_RevocationStore * store, const GCERT_RevEntry * e);
 
-/* Remember it. A CRL that verified, is in force at @p now under every policy
- * and could decide for every certificate removes the older lists it replaces
- * (revocation.h, gcert_revstore_add_crl). */
+/* Remember it. An entry accepted before, @p e or another, takes the place of
+ * what it replaces once one key has verified both (gcert_revstore_accept). */
 void gcert_revstore_memo_put(GCERT_RevocationStore * store, GCERT_RevEntry * e,
     const unsigned char key[32], int ok, int64_t now);
 

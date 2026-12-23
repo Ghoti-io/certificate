@@ -1598,7 +1598,9 @@ static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
   if (fresh_yet && floor > c->now) {
     floor = c->now;  /* stale: it does not outlast the caller's clock */
   }
-  used(c, l);
+  if (!c->memo[i].signer_outlived) {
+    used(c, l);  /* otherwise it was known already, and displaces nothing now */
+  }
   for (w = c->places[c->memo[i].place].wins; alone && w != NONE; w = c->wins[w].next) {
     alone = !(same_key(c->wins[w].signer, signer) && c->wins[w].cert == cert &&
         delta_fits(l, c->crls[c->wins[w].i].crl));

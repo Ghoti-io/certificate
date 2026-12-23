@@ -4796,6 +4796,129 @@ TEST(RevPath, ARevokedCrlIssuersLaterListHidesNoRevocation) {
   }
 }
 
+/* The same when the later list lies in the store, where a check verifies it: it
+ * takes the older one's place when a check accepts it, and not before. */
+TEST(RevPath, ARevokedCrlIssuersListInTheStoreRemovesNoRevocation) {
+  auto root_at = [](int64_t from, int64_t to, std::vector<crlb::Entry> entries) {
+    crlb::Crl c = list_of("root", kRootKey);
+    c.this_update = from;
+    c.next_update = to;
+    c.entries = entries;
+    return crlb::build(c);
+  };
+  auto raw = [](PathRun & r, const Bytes & der) {
+    return gcert_revstore_add_crl(r.s(), der.data(), der.size(), GCERT_STORE_FETCHED, kNow, nullptr);
+  };
+  IndirectList older;
+  older.number = 3;
+  older.from = kNow - 7200;
+  older.to = kNow + kDay;
+  older.entries = {crlb::entry(5, 1)};
+  IndirectList later;
+  later.number = 9;
+  later.from = kNow - 60;
+  later.to = kNow + 5 * kDay;
+  for (int soft = 0; soft < 2; soft++) {
+    const GCERT_PathVerdict unchecked = soft ? GCERT_PATH_UNCHECKED_SOFT : GCERT_PATH_UNCHECKED_HARD;
+    for (int with = 0; with < 2; with++) {
+      SCOPED_TRACE(::testing::Message() << (soft ? "soft" : "hard") << (with ? "" : ", without the later list"));
+      {
+        /* Its certificate ends, and its CA drops the entry about it. */
+        PathRun r;
+        r.load_crl(root_at(kNow - 7200, kNow + kDay, {}));
+        indirect_run(r, {ica_cert(kNow - 30 * kDay, kNow + 2 * kDay)}, {});
+        r.policy.soft_fail = soft;
+        r.fetched = {fetched_crl(0, older.der())};
+        ASSERT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+        r.fetched.clear();
+        r.load_crl(root_at(kNow - 3600, kNow + kDay, {crlb::entry(3, 1)}));
+        if (with) {
+          ASSERT_EQ(raw(r, later.der()), GCERT_OK);
+        }
+        EXPECT_EQ(r.go().verdict, unchecked);
+        EXPECT_EQ(r.go().verdict, unchecked);
+        r.load_crl(root_at(kNow + 5 * kDay / 2, kNow + 4 * kDay, {}));
+        EXPECT_EQ(r.go(kNow + 3 * kDay).verdict, GCERT_PATH_REVOKED);
+        EXPECT_EQ(r.go(kNow + 3 * kDay).verdict, GCERT_PATH_REVOKED);
+      }
+      {
+        /* Another certificate with its key stands, and has expired. */
+        IndirectList stale = older;
+        stale.from = kNow - 3 * kDay;
+        stale.to = kNow - 2 * kDay;
+        PathRun r;
+        r.load_crl(root_list({crlb::entry(13, 4)}));
+        indirect_run(r, {ica_cert(kNow - 30 * kDay, kNow + 30 * kDay, "root", kRootKey, crlb::kKuCrlSign, 13),
+            ica_cert(kNow - 30 * kDay, kNow - kDay)}, {stale.der()});
+        r.policy.soft_fail = soft;
+        if (with) {
+          ASSERT_EQ(raw(r, later.der()), GCERT_OK);
+        }
+        EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+        EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+        EXPECT_EQ(r.entries(), 2u + static_cast<size_t>(with));
+      }
+    }
+    SCOPED_TRACE(soft ? "soft" : "hard");
+    {
+      /* One in good standing replaces its list, whatever the next one drops. */
+      PathRun r;
+      r.load_crl(root_list());
+      indirect_run(r, {ica_cert(kNow - 30 * kDay, kNow + 30 * kDay)}, {});
+      r.policy.soft_fail = soft;
+      ASSERT_EQ(raw(r, older.der()), GCERT_OK);
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+      ASSERT_EQ(raw(r, later.der()), GCERT_OK);
+      EXPECT_EQ(r.entries(), 3u);
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+      EXPECT_EQ(r.entries(), 2u);
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+    }
+    {
+      /* A full store refuses the later list, and keeps what it verified. */
+      GCERT_Limits lim;
+      gcert_limits_default(&lim);
+      lim.max_store_entries = 2;
+      PathRun r;
+      r.store_limits = &lim;
+      r.load_crl(root_list());
+      indirect_run(r, {ica_cert(kNow - 30 * kDay, kNow + 30 * kDay)}, {});
+      r.policy.soft_fail = soft;
+      ASSERT_EQ(raw(r, older.der()), GCERT_OK);
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+      EXPECT_EQ(raw(r, later.der()), GCERT_ERR_LIMIT);
+      EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+      EXPECT_EQ(r.entries(), 2u);
+    }
+  }
+}
+
+/* A list the application loaded after its CRL issuer's certificate ended counts
+ * for what it revokes. Its signer does not stand, so it takes no list's place. */
+TEST(RevPath, AListLoadedAfterItsSignerEndedRemovesNoRevocation) {
+  crlb::Dp dp;
+  dp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+  dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("ica"))});
+  const Bytes other = pki::raw_cert(pki::name("leaf"), pki::name("ca"), kLeafKey, kCaKey,
+      {crlb::cdp_extension({dp})}, 6);
+  IndirectList older;
+  older.entries = {crlb::entry(5, 1)};
+  IndirectList later;
+  later.number = 9;
+  later.to = kNow + 4 * kDay;
+  later.entries = {crlb::entry(6, 1)};
+  PathRun r;
+  r.load_crl(root_list());
+  indirect_run(r, {ica_cert(kNow - 30 * kDay, kNow - kDay)}, {older.der(), later.der()});
+  EXPECT_EQ(r.out->verdict, GCERT_PATH_REVOKED);
+  const Bytes leaf = r.path[0];
+  r.path[0] = other;
+  EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+  r.path[0] = leaf;
+  EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
+  EXPECT_EQ(r.entries(), 3u);
+}
+
 /* --- The key of an expired signer ------------------------------------------ */
 
 /* Whoever has the key of an expired responder or CRL issuer dates what they

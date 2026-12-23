@@ -1977,6 +1977,143 @@ TEST(RevStore, ASupersededListNoOneHoldsIsFreedAtOnce) {
   EXPECT_TRUE(live.blocks.empty());
 }
 
+/* A key that verified a list says nothing of its signer, which may be revoked.
+ * Until a check accepts it, it replaces, repeats and outdates nothing. */
+TEST(RevStore, WhatNoCheckAcceptedTakesNoPlace) {
+  unsigned char k[32];
+  std::memset(k, 1, sizeof k);
+  const std::vector<crlb::Entry> named = {crlb::entry(5, 1)};
+  const Bytes older = list_no("ca", 3, named, 0);
+  const Bytes later = list_no("ca", 9, {}, 0);
+  /* Added without a check, and then verified by @p k. */
+  auto raw = [&](Store & st, const std::string & cn, const Bytes & der) {
+    EXPECT_EQ(st.add_crl(der, GCERT_STORE_FETCHED, nullptr), GCERT_OK);
+    const Bytes name = pki::name(cn);
+    const unsigned char * names[1] = {name.data()};
+    const size_t lens[1] = {name.size()};
+    GCERT_RevEntry ** found = nullptr;
+    size_t n = 0;
+    EXPECT_EQ(gcert_revstore_find_crls(st.s, names, lens, 1, kNow, &found, &n), GCERT_OK);
+    GCERT_RevEntry * e = nullptr;
+    for (size_t i = 0; i < n; i++) {
+      size_t len = 0;
+      const unsigned char * d = gcert_reventry_der(found[i], &len);
+      if (Bytes(d, d + len) == der) {
+        std::swap(e, found[i]);
+      }
+    }
+    gcert_revstore_release(st.s, found, n);
+    EXPECT_NE(e, nullptr);
+    gcert_revstore_memo_put(st.s, e, k, 1, kNow);
+    return e;
+  };
+  {
+    SCOPED_TRACE("replaces");
+    Store st;
+    std::vector<GCERT_RevEntry *> held;
+    gcert_revstore_memo_put(st.s, add_held(st.s, older, GCERT_STORE_FETCHED, held), k, 1, kNow);
+    held.push_back(raw(st, "ca", later));
+    int ok = 0;
+    EXPECT_EQ(gcert_revstore_memo_get(st.s, held[1], k, kNow, &ok), 1);
+    EXPECT_EQ(st.stats().entries, 2u);
+    /* Nor is what comes in with its key refused for it. */
+    GCERT_RevEntry * between = nullptr;
+    const Bytes next = list_no("ca", 4, named, 0);
+    EXPECT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, next.data(), next.size(),
+        GCERT_STORE_FETCHED, kNow, nullptr, k, &between), GCERT_OK);
+    EXPECT_NE(between, nullptr);
+    if (between != nullptr) {
+      held.push_back(between);
+    }
+    EXPECT_EQ(st.stats().entries, 2u) << "that one was accepted, and replaces the first";
+    gcert_revstore_accept(st.s, held[1], kNow);
+    EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{later});
+    gcert_revstore_unref(st.s, held.data(), held.size());
+  }
+  {
+    SCOPED_TRACE("held already when a check brings it");
+    Store st;
+    std::vector<GCERT_RevEntry *> held;
+    gcert_revstore_memo_put(st.s, add_held(st.s, older, GCERT_STORE_FETCHED, held), k, 1, kNow);
+    held.push_back(raw(st, "ca", later));
+    EXPECT_EQ(st.stats().entries, 2u);
+    GCERT_RevEntry * again = nullptr;
+    ASSERT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, later.data(), later.size(),
+        GCERT_STORE_FETCHED, kNow, nullptr, k, &again), GCERT_OK);
+    EXPECT_EQ(again, held[1]);
+    held.push_back(again);
+    gcert_revstore_memo_put(st.s, again, k, 1, kNow);
+    EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{later});
+    gcert_revstore_unref(st.s, held.data(), held.size());
+  }
+  {
+    SCOPED_TRACE("repeats a list");
+    Store st;
+    std::vector<GCERT_RevEntry *> held;
+    gcert_revstore_memo_put(st.s, add_held(st.s, list_no("ca", 1, named, 6), GCERT_STORE_FETCHED,
+        held), k, 1, kNow);
+    held.push_back(raw(st, "ca", list_no("ca", 2, named, 4)));
+    EXPECT_EQ(gcert_revstore_expire(st.s, kNow), 0u);
+    /* A later accepted one repeats both. */
+    gcert_revstore_memo_put(st.s, add_held(st.s, list_no("ca", 3, named, 2), GCERT_STORE_FETCHED,
+        held), k, 1, kNow);
+    EXPECT_EQ(gcert_revstore_expire(st.s, kNow), 2u);
+    gcert_revstore_unref(st.s, held.data(), held.size());
+  }
+  {
+    SCOPED_TRACE("repeats an answer");
+    Ocsp w;
+    auto answer = [&](int days) {
+      ocspb::Response r = w.about(w.leaf.x);
+      r.singles[0].status = GCERT_OCSP_REVOKED;
+      r.singles[0].reason = 1;
+      r.singles[0].this_update = kNow - (days + 1) * kDay;
+      r.singles[0].next_update = kNow - days * kDay;
+      return ocspb::build(r);
+    };
+    const Bytes first = answer(9);
+    const Bytes then = answer(2);
+    Store st;
+    GCERT_RevEntry * one = nullptr;
+    EXPECT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_OCSP, first.data(), first.size(),
+        GCERT_STORE_FETCHED, kNow, nullptr, k, &one), GCERT_OK);
+    EXPECT_EQ(st.add_ocsp(then, GCERT_STORE_FETCHED, nullptr), GCERT_OK);
+    GCERT_RevCertId id;
+    ASSERT_EQ(gcert_revstore_cert_id(&w.leaf.x, &w.ca.x, &id), 1);
+    GCERT_RevEntry ** found = nullptr;
+    size_t n = 0;
+    ASSERT_EQ(gcert_revstore_find_ocsp(st.s, &id, kNow, &found, &n), GCERT_OK);
+    ASSERT_EQ(n, 2u);
+    GCERT_RevEntry * two = found[found[0] == one];
+    gcert_revstore_memo_put(st.s, two, k, 1, kNow);
+    EXPECT_EQ(st.stats().entries, 2u);
+    gcert_revstore_accept(st.s, two, kNow);
+    EXPECT_EQ(st.stats().entries, 1u);
+    gcert_revstore_release(st.s, found, n);
+    gcert_revstore_unref(st.s, &one, 1);
+  }
+  /* A full store: evicted, it marks the older only when accepted. */
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  lim.max_store_entries = 2;
+  for (int accepted = 0; accepted < 2; accepted++) {
+    SCOPED_TRACE(::testing::Message() << "outdates " << accepted);
+    Store st(&lim);
+    std::vector<GCERT_RevEntry *> held;
+    GCERT_RevEntry * one = add_held(st.s, older, GCERT_STORE_LOADED, held);
+    gcert_revstore_memo_put(st.s, one, k, 1, kNow);
+    held.push_back(raw(st, "ca", later));
+    if (accepted) {
+      gcert_revstore_accept(st.s, held[1], kNow);
+    }
+    EXPECT_EQ(st.stats().entries, 2u);
+    add_held(st.s, list_no("cb", 1, named, 0), GCERT_STORE_FETCHED, held);
+    EXPECT_EQ(st.crls("ca"), std::vector<Bytes>{older});
+    EXPECT_EQ(gcert_revstore_outdated(st.s, one), accepted);
+    gcert_revstore_unref(st.s, held.data(), held.size());
+  }
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

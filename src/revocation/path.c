@@ -367,7 +367,7 @@ static int hook_known(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp
  * (hook_known). */
 static void accepted(Ctx * c, Rec * rec) {
   if (rec->entry != NULL) {
-    gcert_revstore_accept(c->in->store, rec->entry);
+    gcert_revstore_accept(c->in->store, rec->entry, c->now);
   }
 }
 
@@ -1435,7 +1435,6 @@ static void store_fetched(Ctx * c, Kept * kept) {
     for (m = 0; m < f->memo_count; m++) {
       gcert_revstore_memo_put(c->in->store, e, f->memo[m].key, f->memo[m].ok, c->now);
     }
-    gcert_revstore_accept(c->in->store, e);
     gcert_revstore_unref(c->in->store, &e, 1);
   }
 }

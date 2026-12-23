@@ -432,13 +432,13 @@ stored, with no error, when it is already expired and states no permanent
 revocation, or when the same bytes
 are held (a loaded add of a fetched entry makes it loaded).
 
-**Superseding waits for verification.** Because insertion does not
+**Superseding waits for a check to accept the later list.** Because insertion does not
 authenticate, nothing is superseded on insertion: a list of any cRLNumber
 is kept beside the others of its issuer and scope, within the bounds. The
 scope is the issuer, the issuingDistributionPoint's bytes, the
-authorityKeyIdentifier, and for a delta its BaseCRLNumber. When a check has
-verified two lists of one issuer and scope against the same issuer key, the
-earlier one, by cRLNumber or, when neither has one, by thisUpdate, leaves the
+authorityKeyIdentifier, and for a delta its BaseCRLNumber. When the same issuer
+key has verified two lists of one issuer and scope, and a check has accepted the
+later, the earlier one, by cRLNumber or, when neither has one, by thisUpdate, leaves the
 store, if the later one would be the current list of any check about any
 certificate. The check takes a list for the current one when it could decide:
 in force, and usable down to its entries. It asks by its own policy, about one
@@ -457,6 +457,16 @@ after, so it asks for what holds under all of them:
   indirect list that takes name comparisons, and past 1,024 of them the list is
   taken to have one, since whoever wrote it chose the cost and nobody has
   authenticated it yet.
+
+Accepted means that a check relied on the list with its signer in force and not
+revoked. The signature alone used to be enough. A clean list signed with the key
+of a revoked CRL issuer, put into the store by the application, then removed what
+that issuer had revoked before, and did not count itself; once the issuer's
+certificate had ended and its CA had dropped the entry about it, a revoked
+certificate was unchecked. The same condition holds for everything one entry does
+to another: replacing it, counting it as room, marking it outdated, and dropping
+it as repeated, for responses too. The price is that lists which verified and
+were never accepted stay beside the others, within the bounds.
 
 Until then both stay, and each check decides which counts. The question is
 asked again when a check meets the list after its time has come. Anything less
