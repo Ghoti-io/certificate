@@ -21,12 +21,12 @@
 /**
  * @file pkcs8.h
  *
- * An unencrypted PKCS#8 private key.
+ * PKCS#8 private keys: reading one, and decrypting one that a password
+ * protects (::gcert_pkcs8_decrypt).
  *
- * This lives here until a certificates library takes it. The pointers in
- * the result address the caller's buffer. They are the key, so the caller
- * wipes that buffer. A password-encrypted key is opened with
- * ::gcert_pkcs8_decrypt. PKCS#12 is a different encoding.
+ * The pointers in the result of ::gcert_pkcs8_parse address the caller's
+ * buffer. They are the key, so the caller wipes that buffer. PKCS#12 is a
+ * different encoding: see pkcs12.h.
  *
  * RSA yields the modulus, the public exponent, and the private exponent.
  * P-256 and P-384 yield the scalar. Ed25519 yields the 32-byte seed.
@@ -106,6 +106,7 @@ GCERT_API GCERT_Result gcert_pkcs8_parse(const void * der, size_t len,
  * @param out Buffer for the PrivateKeyInfo. Wiped on failure.
  * @param out_cap Capacity of @p out. It must hold the ciphertext.
  * @param out_len Receives the PrivateKeyInfo length. Not written on failure.
+ *
  * **A successful decrypt is not an integrity check.** PBES2 with a CBC
  * cipher, and every PBES1 scheme, carries no MAC. A flipped bit in the
  * ciphertext garbles one block of the plaintext, and when that garbling
