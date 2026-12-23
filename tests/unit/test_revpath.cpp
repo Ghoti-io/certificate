@@ -15,7 +15,12 @@
 #include "ocsp_build.h"
 #include "crl_build.h"
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -442,6 +447,7 @@ TEST(RevPath, NoEvidenceSoftAndHardAndTheTargets) {
   EXPECT_EQ(t.position, 0u);
   EXPECT_EQ(t.depth, 0);
   EXPECT_EQ(Bytes(t.cert, t.cert + t.cert_len), w.leaf);
+  EXPECT_EQ(Bytes(t.issuer, t.issuer + t.issuer_len), w.ca);
   ASSERT_NE(t.request, nullptr);
   EXPECT_EQ(t.nonce, nullptr);
   EXPECT_EQ(t.nonce_len, 0u);
@@ -742,6 +748,7 @@ TEST(RevPath, ADelegatedResponderUnchecked) {
   EXPECT_EQ(t.position, 0u);
   EXPECT_EQ(t.depth, 1);
   EXPECT_EQ(Bytes(t.cert, t.cert + t.cert_len), w.responder);
+  EXPECT_EQ(Bytes(t.issuer, t.issuer + t.issuer_len), w.ca);
   EXPECT_EQ(t.request, nullptr);
   EXPECT_EQ(t.nonce, nullptr);
   ASSERT_EQ(t.url_count, 1u);
@@ -813,6 +820,7 @@ TEST(RevPath, AnIndirectCrlIssuerUnchecked) {
   EXPECT_EQ(t.position, 0u);
   EXPECT_EQ(t.depth, 1);
   EXPECT_EQ(Bytes(t.cert, t.cert + t.cert_len), w.ica);
+  EXPECT_EQ(Bytes(t.issuer, t.issuer + t.issuer_len), w.root);
   EXPECT_EQ(t.request, nullptr);
   ASSERT_EQ(t.url_count, 1u);
   EXPECT_EQ(url(t.urls[0]), "http://root.example/ica.crl");
@@ -5856,6 +5864,121 @@ TEST(RevPath, NothingARevokedCaCanIssueHidesItsRevocationOrMakesItGood) {
   EXPECT_EQ(controls, 269u);
   EXPECT_GT(checked, controls / 2) << "without the revocation most of them are good";
 }
+
+/* --- What the check counts --------------------------------------------------- */
+
+#if !defined(_WIN32)
+namespace {
+
+std::atomic<unsigned long> verified{0};
+
+/* CRL issuers of one name on offer, the one that signed the list the last. */
+std::vector<Bytes> issuers_of_one_name(const std::string & issuer_cn, const pki::Key & issuer_key, int n) {
+  std::vector<Bytes> out;
+  for (int i = 1; i <= n; i++) {
+    out.push_back(pki::raw_cert(pki::name("ica"), pki::name(issuer_cn),
+        i == n ? kIcaKey : pki::key(static_cast<unsigned char>(0x80 + i)), issuer_key,
+        {crlb::ku_extension(crlb::kKuCrlSign), cdp({"http://root.example/ica.crl"})},
+        static_cast<unsigned>(80 + i)));
+  }
+  return out;
+}
+
+}  // namespace
+
+/* This program's own definition is the one the library calls: it counts, and
+ * hands on. */
+extern "C" GSEC_Result gsec_ed25519_verify(const void * public_key, const void * message,
+    size_t message_len, const void * signature) {
+  typedef GSEC_Result (*Verify)(const void *, const void *, size_t, const void *);
+#define NAME_OF(x) #x
+#define NAME(x) NAME_OF(x)
+  static const Verify real = reinterpret_cast<Verify>(dlsym(RTLD_NEXT, NAME(gsec_ed25519_verify)));
+#undef NAME
+#undef NAME_OF
+  verified++;
+  return real(public_key, message, message_len, signature);
+}
+
+/* Every signature that a check verifies is one of the number it reports, those
+ * of a CRL issuer's path too, however many certificates have the wanted name and
+ * however many paths there are to try. */
+TEST(RevPath, EveryVerificationIsCounted) {
+  World w;
+  const pki::Key kX = pki::key(0x61);
+  for (int hostile = 0; hostile < 3; hostile++) {   /* an ordinary path; a long one; and no path is valid */
+    for (int n : {0, 1, 4, 22}) {
+      for (uint32_t budget : {0u, 10u, 1000u}) {
+        SCOPED_TRACE(::testing::Message() << hostile << " with " << n << " candidates, budget " << budget);
+        GCERT_Limits lim;
+        gcert_limits_default(&lim);
+        lim.max_chain_pool = 64;
+        PathRun r;
+        r.limits = &lim;
+        r.max_checks = budget;
+        if (hostile == 0) {
+          r.path = {w.indirect_leaf, w.ca, w.root};
+          r.pool = issuers_of_one_name("root", kRootKey, n);
+        } else {
+          std::vector<Bytes> ext{pki::ca_extension()};
+          if (hostile == 2) {
+            ext.push_back(pki::nc_extension({}, {pki::gn_dir(pki::name("ica"))}));
+          }
+          r.path = {pki::raw_cert(pki::name("leaf"), pki::name("x"), kLeafKey, kX, {at_ica()}, 5)};
+          for (unsigned i = GCERT_X509_CHAIN_MAX; i > 1; i--) {
+            r.path.push_back(pki::raw_cert(pki::name("x"), pki::name("x"), kX, kX, ext, 10 + i));
+          }
+          r.path.push_back(pki::raw_cert(pki::name("x"), pki::name("root"), kX, kRootKey, ext, 9));
+          r.path.push_back(w.root);
+          r.pool = issuers_of_one_name("x", kX, n);
+          r.load_crl(crlb::build(list_of("x", kX)));
+        }
+        r.load_crl(root_list());
+        IndirectList l;
+        l.from = kNow - 3600;
+        l.to = kNow + kDay;
+        r.load_crl(l.der());
+        const unsigned long before = verified;
+        const GCERT_RevocationResult & res = r.go();
+        const unsigned long made = verified - before;
+        EXPECT_EQ(res.checks, made);
+        EXPECT_LE(res.checks, budget != 0 ? budget : GCERT_REVOCATION_CHECKS_DEFAULT);
+        if (n != 0 && hostile != 2 && budget != 10) {
+          EXPECT_EQ(res.verdict, GCERT_PATH_CHECKED);
+        }
+      }
+    }
+  }
+}
+
+/* A budget that ends in the path of a CRL issuer leaves a revocation on its list
+ * unread, and says so. */
+TEST(RevPath, ABudgetSpentOnACrlIssuersPathLeavesTheRevocationUnread) {
+  const pki::Key kX = pki::key(0x61);
+  World w;
+  const Bytes x = pki::raw_cert(pki::name("x"), pki::name("root"), kX, kRootKey, {pki::ca_extension()}, 9);
+  for (uint32_t budget = 1; budget <= 12; budget++) {
+    PathRun r;
+    r.max_checks = budget;
+    r.policy.soft_fail = 1;
+    r.path = {w.indirect_leaf, w.ca, w.root};
+    r.pool = issuers_of_one_name("x", kX, 1);
+    r.pool.push_back(x);
+    r.load_crl(root_list());
+    r.load_crl(crlb::build(list_of("x", kX)));
+    IndirectList l;
+    l.from = kNow - 3600;
+    l.to = kNow + kDay;
+    l.entries = {crlb::entry(5, 1)};
+    r.load_crl(l.der());
+    const unsigned long before = verified;
+    const GCERT_PathVerdict got = r.go().verdict;
+    EXPECT_EQ(r.out->checks, verified - before);
+    /* The issuer's certificate and its CA's, the list, and the list about the issuer. */
+    EXPECT_EQ(got, budget < 4 ? GCERT_PATH_UNREAD_REVOCATION : GCERT_PATH_REVOKED) << budget;
+  }
+}
+#endif
 
 /* --- The key of an expired signer ------------------------------------------ */
 

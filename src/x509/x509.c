@@ -35,6 +35,7 @@
 #include <ghoti.io/certificate/allocator.h>
 #include <ghoti.io/certificate/x509.h>
 
+#include "../chain/chain_int.h"
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "constraints_int.h"
@@ -1014,7 +1015,7 @@ static GCERT_Result key_big_enough(const GCERT_X509 * cert) {
 
 static GCERT_Result check_link(const GCERT_X509 * cert, const GCERT_X509 * parent,
     int64_t unix_time, const GCERT_X509 * const * prior, size_t prior_n,
-    int require_ca, int constrained) {
+    int require_ca, int constrained, GCERT_ChainSigFn sig, void * sig_ctx) {
   GCERT_Result result;
   size_t i;
 
@@ -1029,7 +1030,11 @@ static GCERT_Result check_link(const GCERT_X509 * cert, const GCERT_X509 * paren
   if (result != GCERT_OK) {
     return result;
   }
-  result = gcert_x509_signed_by(cert, parent);
+  if (sig != NULL) {
+    result = sig(sig_ctx, cert, parent) ? GCERT_OK : GCERT_ERR_MISMATCH;
+  } else {
+    result = gcert_x509_signed_by(cert, parent);
+  }
   if (result != GCERT_OK) {
     return result;
   }
@@ -1084,6 +1089,15 @@ GCERT_Result gcert_x509_path_policy(const void * leaf, size_t leaf_len,
     unsigned purpose, const GCERT_PolicyInputs * policy,
     const GCERT_Limits * limits, const GCERT_Allocator * alloc,
     GCERT_PolicySet * out) {
+  return gcert_x509_path_sig(leaf, leaf_len, mids, mid_lens, mid_count, anchor, anchor_len,
+      unix_time, purpose, policy, limits, alloc, out, NULL, NULL);
+}
+
+GCERT_Result gcert_x509_path_sig(const void * leaf, size_t leaf_len, const void * const * mids,
+    const size_t * mid_lens, size_t mid_count, const void * anchor, size_t anchor_len,
+    int64_t unix_time, unsigned purpose, const GCERT_PolicyInputs * policy,
+    const GCERT_Limits * limits, const GCERT_Allocator * alloc, GCERT_PolicySet * out,
+    GCERT_ChainSigFn sig, void * sig_ctx) {
   GCERT_X509 trust;
   GCERT_X509 chain[GCERT_X509_CHAIN_MAX];
   GCERT_X509 end;
@@ -1155,7 +1169,7 @@ GCERT_Result gcert_x509_path_policy(const void * leaf, size_t leaf_len,
       return GCERT_ERR_MISMATCH;
     }
     result = check_link(&chain[i], prior[prior_n - 1u], unix_time, prior,
-        prior_n, 1, !si);
+        prior_n, 1, !si, sig, sig_ctx);
     if (result != GCERT_OK) {
       return result;
     }
@@ -1172,7 +1186,8 @@ GCERT_Result gcert_x509_path_policy(const void * leaf, size_t leaf_len,
   if (result != GCERT_OK) {
     return result;
   }
-  result = check_link(&end, prior[prior_n - 1u], unix_time, prior, prior_n, 0, 1);
+  result = check_link(&end, prior[prior_n - 1u], unix_time, prior, prior_n, 0, 1, sig,
+      sig_ctx);
   if (result != GCERT_OK) {
     return result;
   }

@@ -817,7 +817,11 @@ typedef struct CertState {
   size_t no;
   int put_off;                    /* stale evidence that could revoke was put off */
   const unsigned char * pending;  /* a pending staple's responder or CRL issuer, */
-  size_t pending_len;             /* owned by the result */
+  size_t pending_len;             /* owned by the result, */
+  const unsigned char * pending_issuer;  /* and who issued it, among the caller's bytes */
+  size_t pending_issuer_len;
+  const unsigned char * asked_issuer;    /* the same of the outcome's responder */
+  size_t asked_issuer_len;
 } CertState;
 
 /* Fold the items into the outcome. A revocation stands, whatever else was said
@@ -835,6 +839,7 @@ static GCERT_Result decide(Ctx * c, CertState * st, const Items * items,
   size_t i;
 
   st->put_off = 0;
+  st->asked_issuer = NULL;
   for (i = 0; i < items->n; i++) {
     const Item * it = &items->v[i];
     if (it->staple) {
@@ -893,6 +898,8 @@ static GCERT_Result decide(Ctx * c, CertState * st, const Items * items,
         return GCERT_ERR_OOM;
       }
       out->responder_len = pick->r.responder_len;
+      st->asked_issuer = pick->r.responder_issuer;
+      st->asked_issuer_len = pick->r.responder_issuer_len;
     }
   }
   /* A staple a fetch can still make usable (its responder's status, or a
@@ -914,6 +921,8 @@ static GCERT_Result decide(Ctx * c, CertState * st, const Items * items,
         return GCERT_ERR_OOM;
       }
       st->pending_len = staple->r.responder_len;
+      st->pending_issuer = staple->r.responder_issuer;
+      st->pending_issuer_len = staple->r.responder_issuer_len;
     }
   } else {
     /* A stale staple is unsatisfactory also when the revocation it states
@@ -1019,8 +1028,10 @@ static int wants_nonce(Ctx * c, const GCERT_X509 * issuer) {
   return 0;
 }
 
+/* A target about @p about, which the certificate @p by issued. @p issuer is that
+ * of the certificate at @p position, which a request is about. */
 static GCERT_Result add_target(Ctx * c, size_t position, int depth, const GCERT_X509 * about,
-    const GCERT_X509 * issuer) {
+    const GCERT_X509 * issuer, const unsigned char * by, size_t by_len) {
   ResultImpl * res = c->res;
   GCERT_RevocationTarget * t;
   Urls urls;
@@ -1036,7 +1047,9 @@ static GCERT_Result add_target(Ctx * c, size_t position, int depth, const GCERT_
   t->depth = depth;
   t->cert = own_copy(res, about->der, about->der_len);
   t->cert_len = about->der_len;
-  if (t->cert == NULL) {
+  t->issuer = own_copy(res, by, by_len);
+  t->issuer_len = by_len;
+  if (t->cert == NULL || t->issuer == NULL) {
     return GCERT_ERR_OOM;
   }
   if (depth == 0) {
@@ -1113,14 +1126,14 @@ static GCERT_Result targets_for(Ctx * c, size_t i, const CertState * st,
   GCERT_X509 x;
   GCERT_Result r;
   if (!decided) {
-    r = add_target(c, i, 0, cert, issuer);
+    r = add_target(c, i, 0, cert, issuer, issuer->der, issuer->der_len);
     if (r != GCERT_OK) {
       return r;
     }
     if ((out->reason == GCERT_REVOCATION_RESPONDER_UNCHECKED ||
             out->reason == GCERT_REVOCATION_SIGNER_UNCHECKED) && out->responder != NULL &&
         gcert_x509_parse(out->responder, out->responder_len, &x) == GCERT_OK) {
-      r = add_target(c, i, 1, &x, issuer);
+      r = add_target(c, i, 1, &x, issuer, st->asked_issuer, st->asked_issuer_len);
       if (r != GCERT_OK) {
         return r;
       }
@@ -1131,7 +1144,7 @@ static GCERT_Result targets_for(Ctx * c, size_t i, const CertState * st,
   if (st->pending != NULL && !(added != NULL && gcert_der_eq(added, added_len, st->pending,
           st->pending_len)) &&
       gcert_x509_parse(st->pending, st->pending_len, &x) == GCERT_OK) {
-    return add_target(c, i, 1, &x, issuer);
+    return add_target(c, i, 1, &x, issuer, st->pending_issuer, st->pending_issuer_len);
   }
   return GCERT_OK;
 }

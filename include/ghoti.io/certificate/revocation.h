@@ -284,6 +284,8 @@ typedef struct GCERT_Revocation {
    */
   const unsigned char * responder;
   size_t responder_len;           ///< Length of @p responder.
+  const unsigned char * responder_issuer; ///< The certificate that issued @p responder, as DER: the OCSP response's issuer, or the end of the CRL issuer's path. NULL without @p responder, or when that view has no GCERT_X509::der.
+  size_t responder_issuer_len;    ///< Length of @p responder_issuer.
 } GCERT_Revocation;
 
 /**
@@ -1138,11 +1140,12 @@ typedef struct GCERT_RevocationCheck {
   const GCERT_RevocationPolicy * policy;  ///< NULL for the defaults: hard fail.
   GCERT_RevocationScope scope;            ///< ::GCERT_SCOPE_PATH (0, the default) or ::GCERT_SCOPE_LEAF.
   /**
-   * Most signature verifications the check may spend: OCSP responses, CRLs
-   * and delegated responders' certificates, each counted once per entry and
-   * issuer key and not again when the store remembers it. 0 is
-   * ::GCERT_REVOCATION_CHECKS_DEFAULT. A CRL issuer's own path (RFC 5280
-   * 6.3.3 (f)) is built within the same budget.
+   * Most signature verifications the check may spend: OCSP responses, CRLs,
+   * delegated responders' certificates, and the certificates of a CRL issuer's
+   * own path (RFC 5280 6.3.3 (f)), those tried in vain too. Each is counted once
+   * per entry or certificate and issuer key, and not again when the store
+   * remembers it. The check makes no other: GCERT_RevocationResult::checks is
+   * how many it made. 0 is ::GCERT_REVOCATION_CHECKS_DEFAULT.
    *
    * **It is spent on evidence in force first**, for every certificate of the
    * path, and on stale evidence only then, latest first: what is in force can
@@ -1380,6 +1383,8 @@ typedef struct GCERT_RevocationTarget {
   int depth;                       ///< 0 or 1, as above.
   const unsigned char * cert;      ///< The certificate the target is about, DER.
   size_t cert_len;
+  const unsigned char * issuer;    ///< The certificate that issued @p cert, DER: the next one of the path at depth 0; at depth 1 the one that vouched for it, which need not be on the path.
+  size_t issuer_len;
   const unsigned char * request;   ///< Depth 0: the OCSP request, DER, for POST or ::gcert_ocsp_request_url; NULL at depth 1, or when it could not be built.
   size_t request_len;
   const unsigned char * nonce;     ///< The request's nonce, to hand back as GCERT_RevocationAnswer::nonce; NULL when it has none.

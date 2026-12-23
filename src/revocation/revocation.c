@@ -350,6 +350,7 @@ typedef struct Gather {
   int64_t fail_expires;
   const unsigned char * responder;
   size_t responder_len;
+  const GCERT_X509 * responder_issuer;
 } Gather;
 
 static int same_bytes(const unsigned char * a, size_t a_len, const unsigned char * b,
@@ -1457,6 +1458,9 @@ static int signer_stands(Ctx * c, long pool_at, int depth, size_t i, const GCERT
     }
     failed(g, GCERT_REVOCATION_SIGNER_UNCHECKED, l, &c->p, c->pool[pool_at].x.der,
         c->pool[pool_at].x.der_len);
+    if (g->responder == c->pool[pool_at].x.der) {
+      g->responder_issuer = m->signer_end;
+    }
     return 0;
   }
   *floor = st->expires;
@@ -2010,6 +2014,10 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
   }
   out->responder = g.responder;
   out->responder_len = g.responder != NULL ? g.responder_len : 0;
+  if (g.responder != NULL && g.responder_issuer != NULL) {
+    out->responder_issuer = g.responder_issuer->der;
+    out->responder_issuer_len = g.responder_issuer->der_len;
+  }
   return GCERT_OK;
 }
 
@@ -2635,6 +2643,8 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
         unusable(out, GCERT_REVOCATION_RESPONDER);
         out->responder = signer->der;
         out->responder_len = signer->der != NULL ? signer->der_len : 0;
+        out->responder_issuer = issuer->der;
+        out->responder_issuer_len = issuer->der != NULL ? issuer->der_len : 0;
         return result;
       }
       if (result != GCERT_OK) {
@@ -2714,6 +2724,8 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   if (why == GCERT_REVOCATION_RESPONDER_UNCHECKED) {
     out->responder = signer->der;
     out->responder_len = signer->der != NULL ? signer->der_len : 0;
+    out->responder_issuer = issuer->der;
+    out->responder_issuer_len = issuer->der != NULL ? issuer->der_len : 0;
   }
   if (why != GCERT_REVOCATION_NONE) {
     return GCERT_OK;

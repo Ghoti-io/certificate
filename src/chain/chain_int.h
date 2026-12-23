@@ -55,6 +55,14 @@ GCERT_Result gcert_chain_build_sig(const GCERT_TrustStore * store, const void * 
     int64_t unix_time, unsigned purpose, const GCERT_Limits * limits, GCERT_ChainSigFn sig,
     void * sig_ctx, GCERT_Chain * out);
 
+/* gcert_x509_path_policy, with every signature asked of @p sig (NULL: verify
+ * directly), which receives @p sig_ctx. */
+GCERT_Result gcert_x509_path_sig(const void * leaf, size_t leaf_len, const void * const * mids,
+    const size_t * mid_lens, size_t mid_count, const void * anchor, size_t anchor_len,
+    int64_t unix_time, unsigned purpose, const GCERT_PolicyInputs * policy,
+    const GCERT_Limits * limits, const GCERT_Allocator * alloc, GCERT_PolicySet * out,
+    GCERT_ChainSigFn sig, void * sig_ctx);
+
 #ifdef __cplusplus
 }
 #endif

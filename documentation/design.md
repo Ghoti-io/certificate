@@ -424,12 +424,25 @@ signature verified, unless it may be lifted (`permanent` is 0) and the
 evaluation that found it was cut short: the delta, or the responder's own
 status, left unread may lift it. That counts as a revocation left unread.
 
+*What is counted.* Every signature that the check verifies, and no more than
+that: `checks` is the number made. Building a CRL issuer's path verifies each
+link as it is tried, and validates the whole path at the end; both ask the
+check, which verifies a certificate against a key once and answers from memory
+after that. (The validation once verified for itself. A peer whose CA had
+issued the candidates could then make thousands of verifications out of a
+budget of 64, with self-issued certificates whose name constraints refuse every
+path at its end.)
+
 What an ordinary path costs: a leaf, one or two intermediates and an
 anchor, a staple signed by the leaf's issuer, and the store's lists for the
 intermediates, is one verification per non-anchor certificate, two or three
 when the staple comes from a delegated responder (the response, the
 responder's certificate, its CA's list), and nothing for what the store has
-verified before. The default of 64 is about ten times a four-certificate
+verified before. A list by a CRL issuer that is not on the path costs two for
+each certificate tried that has the issuer's name (the certificate, and the list
+against its key), and one for the list that says how the signer stands: 3, 9
+and 45 for a leaf below one CA when the pool has 1, 4 and 22 of that name and the
+right one comes last. The default of 64 is about ten times a four-certificate
 path with delegated responders throughout, so it binds only on a path
 built to be expensive: many candidate lists or responders, or a pool of
 decoys for a CRL issuer's path.

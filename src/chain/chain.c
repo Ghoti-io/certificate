@@ -171,8 +171,11 @@ static int try_anchor(Search * s, size_t depth, size_t anchor_index) {
   if (!spend(s)) {
     return 0;
   }
-  result = gcert_x509_path_policy(s->leaf_der, s->leaf_len, mids, lens, depth, a->der,
-      a->len, s->t, s->purpose, s->policy, s->limits, s->store->alloc, s->policies);
+  /* The validation asks for every link's signature again, of the caller too, so
+   * that one which counts them counts these, or answers from memory. */
+  result = gcert_x509_path_sig(s->leaf_der, s->leaf_len, mids, lens, depth, a->der,
+      a->len, s->t, s->purpose, s->policy, s->limits, s->store->alloc, s->policies, s->sig,
+      s->sig_ctx);
   if (result == GCERT_OK) {
     if (s->out != NULL) {
       memset(s->out, 0, sizeof *s->out);
