@@ -540,10 +540,12 @@ static int cmp_bytes(const unsigned char * a, size_t a_len, const unsigned char 
 static int report_rank(GCERT_RevocationReason r) {
   switch (r) {
     case GCERT_REVOCATION_RESPONDER_UNCHECKED:
-      return 15;
+      return 16;
     case GCERT_REVOCATION_SIGNER_UNCHECKED:
-      return 14;
+      return 15;
     case GCERT_REVOCATION_RESPONDER:
+      return 14;
+    case GCERT_REVOCATION_OWN_KEY:
       return 13;
     case GCERT_REVOCATION_SIGNER:
       return 12;
@@ -930,7 +932,9 @@ static GCERT_Result decide(Ctx * c, CertState * st, const Items * items,
   /* A staple a fetch can still make usable (its responder's status, or a
    * CRL issuer's, unchecked) is not unsatisfactory yet: the targets say what
    * to fetch, and the check run again with it decides. */
-  if (staple == NULL) {
+  if (staple == NULL || (staple->r.status == GCERT_REVOCATION_UNUSABLE &&
+          staple->r.reason == GCERT_REVOCATION_OWN_KEY)) {
+    /* One that answers for its own key is no staple at all. */
     out->staple_status = GCERT_STAPLE_NONE;
   } else if (staple->limited && staple->r.status == GCERT_REVOCATION_UNUSABLE) {
     out->staple_status = GCERT_STAPLE_UNJUDGED;

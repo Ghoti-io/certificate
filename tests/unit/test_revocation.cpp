@@ -1561,6 +1561,33 @@ TEST(RevocationVerdict, FixturesEndToEnd) {
   EXPECT_EQ(gcert_revocation_verdict(for_revoked, 2, &soft), GCERT_ERR_MISMATCH);
 }
 
+/* A delegated responder does not call good the certificate whose key it signs
+ * with; that certificate revoked, or a configured responder, is another
+ * matter. */
+TEST(Ocsp6960, ADelegatedResponderDoesNotCallItsOwnKeyGood) {
+  World w;
+  for (const Cert * signer : {&w.nocheck, &w.checked}) {
+    ocspb::Response r = w.by_responder(*signer);
+    r.singles[0] = ocspb::single_for(w.ca.x, signer->x);
+    Built b(r);
+    GCERT_Revocation out;
+    ASSERT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &signer->x, kNow, nullptr, &out), GCERT_OK);
+    EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
+    EXPECT_EQ(out.reason, GCERT_REVOCATION_OWN_KEY);
+    EXPECT_EQ(out.responder, nullptr);
+    r.singles[0].status = GCERT_OCSP_REVOKED;
+    Built revoked(r);
+    ASSERT_EQ(gcert_ocsp_check(&revoked.ocsp, &w.ca.x, &signer->x, kNow, nullptr, &out), GCERT_OK);
+    EXPECT_EQ(out.status, GCERT_REVOCATION_REVOKED);
+    GCERT_OcspLocalResponder local = {&signer->x, nullptr};
+    GCERT_OcspOptions opt = options();
+    opt.local_responders = &local;
+    opt.local_count = 1;
+    ASSERT_EQ(gcert_ocsp_check(&b.ocsp, &w.ca.x, &signer->x, kNow, &opt, &out), GCERT_OK);
+    EXPECT_EQ(out.status, GCERT_REVOCATION_GOOD);
+  }
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

@@ -2474,6 +2474,7 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   const unsigned char * nonce = NULL;
   size_t nonce_len = 0;
   int responder_unchecked = 0;
+  int own_answer = 0;
   int stale = 0;
   int outlived = 0;
   int past_freshness = 0;
@@ -2594,10 +2595,18 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     return GCERT_OK;
   }
 
+  /* Whoever holds the certificate's key does not call it good: a delegated
+   * responder with that key says nothing by a good answer, whatever its
+   * certificate is for and whether or not it carries id-pkix-ocsp-nocheck. A
+   * stale one is refused as any stale answer is. */
+  own_answer = kind == GCERT_OCSP_SIGNER_DELEGATED && found == GCERT_OK &&
+      says == GCERT_REVOCATION_NONE && answer.status == GCERT_OCSP_GOOD &&
+      answer_fresh(&answer, now, &p) == GCERT_REVOCATION_NONE && same_key(signer, cert);
+
   /* 3. A delegated responder's own revocation. A local responder and the
    * issuer are not asked about: the first is the caller's statement, and
    * the second is the path's business. */
-  if (kind == GCERT_OCSP_SIGNER_DELEGATED && !signer->ocsp_nocheck) {
+  if (kind == GCERT_OCSP_SIGNER_DELEGATED && !signer->ocsp_nocheck && !own_answer) {
     int good = 0;
     size_t ncands = responder_cands != NULL ? responder_cand_count
                   : opt != NULL ? opt->responder_crl_count : 0;
@@ -2688,6 +2697,11 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   }
   if (says != GCERT_REVOCATION_NONE) {
     unusable(out, says);
+    return GCERT_OK;
+  }
+
+  if (own_answer) {
+    unusable(out, GCERT_REVOCATION_OWN_KEY);
     return GCERT_OK;
   }
 

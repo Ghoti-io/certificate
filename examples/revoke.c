@@ -163,6 +163,8 @@ static const char * why(GCERT_RevocationReason r) {
     case GCERT_REVOCATION_LIMIT:
       /* The path check's reason only; named so that the switch is whole. */
       return "limit";
+    case GCERT_REVOCATION_OWN_KEY:
+      return "own-key";
   }
   return "?";
 }

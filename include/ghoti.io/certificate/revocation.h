@@ -194,7 +194,18 @@ typedef enum GCERT_RevocationReason {
    * signature-verification budget was spent before its evidence could be
    * read. Never reported by the single-evidence checks.
    */
-  GCERT_REVOCATION_LIMIT
+  GCERT_REVOCATION_LIMIT,
+  /**
+   * The response says good and is in force, and is signed by a delegated
+   * responder whose key is that of the certificate it is about. Whoever holds
+   * a certificate's key does not call it good, so it counts as no answer,
+   * whether or not the responder's certificate carries id-pkix-ocsp-nocheck
+   * (RFC 6960 4.2.2.2 allows further acceptance criteria). A revoked answer so
+   * signed counts, and the issuer and a configured local responder are not
+   * affected. In the path check a staple that does this is
+   * ::GCERT_STAPLE_NONE, not a bad one.
+   */
+  GCERT_REVOCATION_OWN_KEY
 } GCERT_RevocationReason;
 
 /** @brief Which key signed an OCSP response that was used. */
@@ -631,6 +642,9 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509
  *    ::GCERT_Revocation::responder set: a CRL away from usable, and only
  *    then. A revoked answer is reported as revoked all the same. No OCSP is asked about a responder, so this never recurses.
  *    Local responders and the issuer are not checked here.
+ *    A good answer in force from a delegated responder whose key is @p cert's
+ *    is ::GCERT_REVOCATION_OWN_KEY whatever its certificate carries: whoever
+ *    holds a certificate's key does not call it good.
  * 4. **The nonce** (RFC 8954, RFC 5019 4 and 7.1): with
  *    ::GCERT_OcspOptions::nonce, a response nonce that differs is
  *    ::GCERT_REVOCATION_NONCE; a response without one is judged by its times,
@@ -1227,7 +1241,7 @@ typedef enum GCERT_OutcomeStatus {
  * ::GCERT_STAPLE_USABLE.
  */
 typedef enum GCERT_StapleStatus {
-  GCERT_STAPLE_NONE = 0,  ///< No staple was offered for the certificate.
+  GCERT_STAPLE_NONE = 0,  ///< No staple was offered for the certificate, or only one that answers for its own key (::GCERT_REVOCATION_OWN_KEY).
   GCERT_STAPLE_USABLE,    ///< The staple was read in full and would decide alone: good or revoked, its signer accepted, a delegated responder's own status included, from whatever evidence the check holds (the store's and the fetched CRLs among it).
   GCERT_STAPLE_BAD,       ///< Unsatisfactory: ::GCERT_RevocationOutcome::bad_staple, with ::GCERT_RevocationOutcome::staple_reason.
   GCERT_STAPLE_PENDING,   ///< Usable once a fetch answers its signer's status: ::GCERT_RevocationOutcome::staple_reason is ::GCERT_REVOCATION_RESPONDER_UNCHECKED or ::GCERT_REVOCATION_SIGNER_UNCHECKED, and a depth-1 ::GCERT_RevocationTarget names what to fetch, whichever source decided the certificate.

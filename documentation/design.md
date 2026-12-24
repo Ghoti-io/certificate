@@ -118,6 +118,20 @@ unchecked first, since a fetch repairs it. Ties go to the source
 the evidence is evaluated in an order sorted by its bytes. The result
 never depends on the order the caller passed it in.
 
+**A delegated responder does not answer for its own key.** A certificate may
+both be a server's and carry id-kp-OCSPSigning, and with
+id-pkix-ocsp-nocheck nobody would ask how it stands: its holder could answer
+good for it after the CA revoked it, and pass hard fail when no list is at
+hand. So a good answer in force, from a delegated responder whose key is the
+key of the certificate asked about, is `GCERT_REVOCATION_OWN_KEY`, with or
+without nocheck, and whichever certificate the key is read from. It counts as
+no answer: in the path check such a staple is `GCERT_STAPLE_NONE` and not a
+bad one, so the targets still ask for the CRL, and a must-staple caller treats
+the leaf as unstapled. RFC 6960 4.2.2.2 allows further acceptance criteria.
+A revoked answer so signed counts, since believing it can only refuse; the
+issuer's own answers and a configured local responder's are not affected. A
+stale one is a bad staple like any stale staple.
+
 **The verdict**, from the most severe:
 
 - `GCERT_PATH_REVOKED` when any certificate is shown revoked;

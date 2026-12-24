@@ -6304,3 +6304,135 @@ TEST(RevPath, AFetchedDoubtAboutACrlIssuerUndoesTheStoresGoodAtOnce) {
 }
 
 /* --- A responder that answers for its own key ------------------------------ */
+
+namespace {
+
+/* A certificate of @p subject and @p key that ca issued, may sign OCSP answers,
+ * and names ca's CRL. */
+Bytes signing_cert(const std::string & subject, const pki::Key & key, unsigned serial,
+    bool nocheck, bool is_ca = false) {
+  std::vector<Bytes> exts = {ocspb::eku_extension({ocspb::kOidOcspSigning}),
+      cdp({"http://ca.example/ca.crl"}), aia_ocsp("http://ocsp.example/")};
+  if (nocheck) {
+    exts.push_back(ocspb::nocheck_extension());
+  }
+  if (is_ca) {
+    exts.push_back(pki::ca_extension());
+  }
+  return pki::raw_cert(pki::name(subject), pki::name("ca"), key, kCaKey, exts, serial);
+}
+
+/* ca's certificate @p responder, with its key, answers about @p cert. */
+Bytes answer_by(const World & w, const Bytes & responder, const pki::Key & key, const Bytes & cert,
+    unsigned status = GCERT_OCSP_GOOD, int64_t next_update = kNow + kDay) {
+  ocspb::Response a = by_issuer(w.ca, kCaKey, cert);
+  a.responder_id = ocspb::by_subject(x509(responder));
+  a.signer = key;
+  a.certs = {responder};
+  a.singles[0].status = status;
+  a.singles[0].this_update = kNow - 3600;
+  a.singles[0].next_update = next_update;
+  if (status == GCERT_OCSP_REVOKED) {
+    a.singles[0].reason = 1;
+  }
+  return ocspb::build(a);
+}
+
+}  // namespace
+
+/* Whoever holds a certificate's key may not call that certificate good, whatever
+ * the certificate says it may sign: the answer counts as none, stapled, fetched
+ * or in the store, and the CRL is still asked for. A revocation so signed
+ * counts. */
+TEST(RevPath, ADelegatedResponderDoesNotCallItsOwnKeyGood) {
+  World w;
+  enum How { kStapled, kFetched, kStored };
+  for (int nocheck = 0; nocheck < 2; nocheck++) {
+    for (int other_cert = 0; other_cert < 2; other_cert++) {
+      for (int is_ca = 0; is_ca < 2; is_ca++) {
+        const Bytes asked = signing_cert("leaf", kLeafKey, 5, nocheck != 0, is_ca != 0);
+        /* Another certificate, another name, the same key. */
+        const Bytes signer = other_cert ? signing_cert("twin", kLeafKey, 12, nocheck != 0) : asked;
+        for (How how : {kStapled, kFetched, kStored}) {
+          for (int soft = 0; soft < 2; soft++) {
+            for (unsigned status : {GCERT_OCSP_GOOD, GCERT_OCSP_REVOKED}) {
+              SCOPED_TRACE(::testing::Message() << "nocheck " << nocheck << " other " << other_cert
+                  << " ca " << is_ca << " how " << how << " soft " << soft << " status " << status);
+              const Bytes der = answer_by(w, signer, kLeafKey, asked, status);
+              PathRun r;
+              r.path = {asked, w.ca, w.root};
+              r.policy.soft_fail = soft;
+              r.load_crl(root_list());
+              if (how == kStapled) {
+                r.staples = {staple(0, der)};
+              } else if (how == kFetched) {
+                r.fetched = {fetched_ocsp(0, der)};
+              } else {
+                r.load_ocsp(der);
+              }
+              const GCERT_RevocationResult & res = r.go();
+              if (status == GCERT_OCSP_REVOKED) {
+                /* Without nocheck the responder's own status is not needed to
+                 * believe a revocation. */
+                EXPECT_EQ(res.verdict, GCERT_PATH_REVOKED);
+                continue;
+              }
+              EXPECT_EQ(res.verdict, soft ? GCERT_PATH_UNCHECKED_SOFT : GCERT_PATH_UNCHECKED_HARD);
+              EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+              EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_OWN_KEY);
+              EXPECT_EQ(r.at(0).bad_staple, 0);
+              EXPECT_EQ(r.at(0).staple_status, GCERT_STAPLE_NONE);
+              ASSERT_EQ(res.target_count, 1u);
+              EXPECT_EQ(res.targets[0].depth, 0);
+              ASSERT_GE(res.targets[0].url_count, 2u);
+              EXPECT_EQ(url(res.targets[0].urls[1]), "http://ca.example/ca.crl");
+              /* The CRL decides. */
+              for (bool listed : {false, true}) {
+                r.fetched.push_back(fetched_crl(0,
+                    listed ? ca_list({crlb::entry(5, 1)}) : ca_list()));
+                EXPECT_EQ(r.go().verdict, listed ? GCERT_PATH_REVOKED : GCERT_PATH_CHECKED);
+                r.fetched.pop_back();
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  /* A stale one is a bad staple, as any stale staple is. */
+  const Bytes asked = signing_cert("leaf", kLeafKey, 5, true);
+  PathRun s;
+  s.path = {asked, w.ca, w.root};
+  s.load_crl(root_list());
+  s.staples = {staple(0, answer_by(w, asked, kLeafKey, asked, GCERT_OCSP_GOOD, kNow - 1800))};
+  EXPECT_EQ(s.go().verdict, GCERT_PATH_BAD_STAPLE);
+}
+
+/* What the rule leaves alone: a delegated responder with a key of its own, the
+ * issuer, and a responder the application configured. */
+TEST(RevPath, OtherSignersStillSayThatASigningCertificateIsGood) {
+  World w;
+  const Bytes asked = signing_cert("leaf", kLeafKey, 5, true);
+  const Bytes other = signing_cert("other", kResponderKey, 12, true);
+  struct {
+    const char * name;
+    Bytes der;
+    bool local;
+  } cases[] = {
+      {"another key", answer_by(w, other, kResponderKey, asked), false},
+      {"the issuer", ocspb::build(by_issuer(w.ca, kCaKey, asked)), false},
+      {"configured", answer_by(w, asked, kLeafKey, asked), true},
+  };
+  for (const auto & c : cases) {
+    SCOPED_TRACE(c.name);
+    PathRun r;
+    r.path = {asked, w.ca, w.root};
+    r.load_crl(root_list());
+    if (c.local) {
+      r.locals = {asked};
+    }
+    r.staples = {staple(0, c.der)};
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+    EXPECT_EQ(r.at(0).source, c.local ? GCERT_SOURCE_LOCAL_RESPONDER : GCERT_SOURCE_STAPLE);
+  }
+}

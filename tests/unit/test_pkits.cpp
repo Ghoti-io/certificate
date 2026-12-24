@@ -547,6 +547,7 @@ const char * reason_name(GCERT_RevocationReason r) {
     case GCERT_REVOCATION_SIGNER: return "signer";
     case GCERT_REVOCATION_SIGNER_UNCHECKED: return "signer-unchecked";
     case GCERT_REVOCATION_LIMIT: return "limit";
+    case GCERT_REVOCATION_OWN_KEY: return "own-key";
   }
   return "?";
 }
