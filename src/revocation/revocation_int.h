@@ -79,6 +79,12 @@ typedef struct GCERT_RevHook {
    * good count once its signer's certificate has expired: the holder of an
    * expired key dates what they sign as they like. NULL: never. */
   int (*known)(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp);
+  /* How a CRL issuer, @p signer, was found to stand among the certificates that
+   * may vouch: @p revoked, or @p doubted (revoked by a list whose signer may
+   * only revoke). The caller may remember it, and set either from what another
+   * check of the same certificate learned from evidence this one is not handed.
+   * NULL: not told. */
+  void (*standing)(void * ctx, const GCERT_X509 * signer, int * revoked, int * doubted);
   /* How many verifications the functions above have refused so far, read
    * around each call to tell a refusal from a signature that does not verify.
    * NULL: none ever is. */

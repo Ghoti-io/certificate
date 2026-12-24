@@ -5546,8 +5546,8 @@ TEST(RevPath, ACaCannotRevokeTheCrlIssuerThatRevokesIt) {
     const GCERT_PathVerdict want = revoked ? GCERT_PATH_REVOKED
                                    : older_good || !lies ? GCERT_PATH_CHECKED
                                    : hard ? GCERT_PATH_UNCHECKED_HARD : GCERT_PATH_UNCHECKED_SOFT;
-    /* What is fetched adds to what the store says, and is in it the next time. */
-    EXPECT_EQ(r.go().verdict, fetched && !revoked ? GCERT_PATH_CHECKED : want);
+    /* What is fetched says it at once, and is in the store the next time. */
+    EXPECT_EQ(r.go().verdict, want);
     r.fetched.clear();
     EXPECT_EQ(r.go().verdict, want) << "again, from the store";
   }
@@ -6208,3 +6208,99 @@ TEST(RevPath, RemovedOnTheDeltaInForceIsNotRevokedWhateverTheReason) {
     }
   }
 }
+
+/* --- A CRL issuer's revocation learned by fetch ---------------------------- */
+
+/* The store's lists alone say which answers it had, and a CRL issuer that a
+ * fetched list revokes is revoked for them too: its stored list says good of
+ * nothing, in the check that learns of it and in the next. */
+TEST(RevPath, AFetchedRevocationOfACrlIssuerUndoesTheStoresGoodAtOnce) {
+  World w;
+  IndirectList clean;
+  clean.from = kNow - 3600;
+  clean.to = kNow + kDay;
+  for (size_t position : {0u, 1u}) {
+    for (int soft = 0; soft < 2; soft++) {
+      for (bool revoked : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "position " << position << " soft " << soft
+            << (revoked ? " revoked" : " clean"));
+        PathRun r;
+        r.path = {w.indirect_leaf, w.ca, w.root};
+        r.pool = {w.ica};
+        r.policy.soft_fail = soft;
+        r.load_crl(clean.der());
+        r.load_crl(root_list());
+        ASSERT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+        r.fetched = {fetched_crl(position, revoked ? root_list({crlb::entry(3, 1)}) : root_list())};
+        for (int next = 0; next < 2; next++) {
+          SCOPED_TRACE(next ? "the next check" : "the check that fetched");
+          const GCERT_PathVerdict got = r.go().verdict;
+          if (!revoked) {
+            EXPECT_EQ(got, GCERT_PATH_CHECKED);
+            EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_GOOD);
+          } else {
+            EXPECT_EQ(got, soft ? GCERT_PATH_UNCHECKED_SOFT : GCERT_PATH_UNCHECKED_HARD);
+            EXPECT_EQ(r.at(0).status, GCERT_OUTCOME_UNCHECKED);
+            EXPECT_EQ(r.at(0).reason, GCERT_REVOCATION_SIGNER);
+          }
+          r.fetched.clear();
+        }
+      }
+    }
+  }
+  /* Nor under any budget that reads it. */
+  for (uint32_t budget = 1; budget <= 8; budget++) {
+    SCOPED_TRACE(budget);
+    PathRun r;
+    r.path = {w.indirect_leaf, w.ca, w.root};
+    r.pool = {w.ica};
+    r.load_crl(clean.der());
+    r.load_crl(root_list());
+    ASSERT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+    r.max_checks = budget;
+    r.fetched = {fetched_crl(0, root_list({crlb::entry(3, 1)}))};
+    r.go();
+    /* Good only when the fetched list could not be read, which is said. */
+    EXPECT_TRUE(r.at(0).status != GCERT_OUTCOME_GOOD || r.at(0).unread != GCERT_UNREAD_NONE);
+  }
+}
+
+/* The same for a CRL issuer that a fetched list leaves only doubted: one whose
+ * signer may only revoke says that it is revoked, so it says good of nothing. */
+TEST(RevPath, AFetchedDoubtAboutACrlIssuerUndoesTheStoresGoodAtOnce) {
+  World w;
+  const pki::Key kMidKey = pki::key(0x61);
+  const pki::Key kOtherRootKey = pki::key(0x62);
+  crlb::Dp dp;
+  dp.name = crlb::full({pki::gn_uri("http://ica.example/crl")});
+  dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("ica"))});
+  const Bytes mid = pki::raw_cert(pki::name("mid"), pki::name("ca"), kMidKey, kCaKey,
+      {pki::ca_extension(), crlb::cdp_extension({dp})}, 5);
+  const Bytes leaf = pki::raw_cert(pki::name("leaf"), pki::name("mid"), kLeafKey, kMidKey, {}, 9);
+  /* A CRL key of the root's name that only the checked certificate certified. */
+  const Bytes below = pki::raw_cert(pki::name("root"), pki::name("mid"), kOtherRootKey, kMidKey,
+      {crlb::ku_extension(crlb::kKuCrlSign)}, 11);
+  IndirectList of_mid;
+  of_mid.from = kNow - 3600;
+  of_mid.to = kNow + kDay;
+  of_mid.entries = {};
+  crlb::Crl doubt = list_of("root", kOtherRootKey);
+  doubt.entries = {crlb::entry(3, 1)};
+  PathRun r;
+  r.path = {leaf, mid, w.ca, w.root};
+  r.pool = {w.ica, below};
+  r.load_crl(of_mid.der());
+  r.load_crl(root_list());
+  r.load_crl(ca_list());
+  r.load_crl(crlb::build(list_of("mid", kMidKey)));
+  ASSERT_EQ(r.go().verdict, GCERT_PATH_CHECKED);
+  r.fetched = {fetched_crl(1, crlb::build(doubt))};
+  for (int next = 0; next < 2; next++) {
+    SCOPED_TRACE(next ? "the next check" : "the check that fetched");
+    EXPECT_EQ(r.go().verdict, GCERT_PATH_UNCHECKED_HARD);
+    EXPECT_EQ(r.at(1).status, GCERT_OUTCOME_UNCHECKED);
+    r.fetched.clear();
+  }
+}
+
+/* --- A responder that answers for its own key ------------------------------ */

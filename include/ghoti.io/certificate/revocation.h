@@ -1268,7 +1268,9 @@ typedef enum GCERT_Unread {
  * ::gcert_revocation_verdict does. Otherwise any usable good answer makes the
  * certificate good. By the current-list rule, a
  * revocation the store's lists state and a fetched list of the same issuer,
- * scope and key has replaced does not count. Among several revoked
+ * scope and key has replaced does not count; and a CRL issuer that the store's
+ * and the fetched lists together show revoked says good of nothing through the
+ * store's lists either. Among several revoked
  * answers one in force goes before a stale one, then a permanent one before
  * one that is not, then one a complete list states before one on a delta alone,
  * then the earliest revocation, then the lesser reason code, then the

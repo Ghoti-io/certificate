@@ -100,6 +100,9 @@ matters uses the whole path.
 each response the store holds for the certificate, and each fetched
 response are checked by `gcert_ocsp_check`. The store's CRLs are read
 together by one `gcert_crl_check`, and then again with the fetched lists.
+A CRL issuer that the two together show revoked, or doubted, is that for the
+store's lists alone as well, so a list the caller held cannot call a
+certificate good through a CRL issuer that a fetched list has just revoked.
 A fresh good staple therefore cannot hide a revocation the caller already
 loaded. Signature results are remembered, so the extra cost is at most one
 verification per piece of evidence. **Any usable revoked answer in force

@@ -1192,6 +1192,16 @@ static const Standing * signer_status(Ctx * c, size_t k, const GCERT_X509 * issu
     if (r != GCERT_OK && c->error == GCERT_OK) {
       c->error = r;
     }
+    if (!wide && c->hook != NULL && c->hook->standing != NULL) {
+      int revoked = st->status.status == GCERT_REVOCATION_REVOKED;
+      const int found = revoked;
+      c->hook->standing(c->hook->ctx, &c->pool[k].x, &revoked, &st->doubted);
+      if (revoked && !found) {
+        unusable(&st->status, GCERT_REVOCATION_NONE);
+        st->status.status = GCERT_REVOCATION_REVOKED;
+        st->status.permanent = 1;  /* nothing left unread here lifts it */
+      }
+    }
   }
   return st;
 }

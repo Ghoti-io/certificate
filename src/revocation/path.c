@@ -150,6 +150,8 @@ typedef struct Ctx {
   size_t * pool_lens;
   size_t pool_count;
   size_t vouch;                   /* GCERT_RevHook::vouch, for the certificate being checked */
+  unsigned char * standings;      /* one per pool certificate: what every list together
+                                     found of it as a CRL issuer (hook_standing) */
   ResultImpl * res;
 } Ctx;
 
@@ -390,6 +392,29 @@ static void hook_used(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unas
   }
   if (unasked == NULL && vouched) {
     accepted(c, rec);
+  }
+}
+
+#define STANDING_REVOKED 1u
+#define STANDING_DOUBTED 2u
+
+/* What the check of every list learns of a CRL issuer is remembered, and holds
+ * for the check of the store's lists alone (evaluate), which is not handed the
+ * fetched list that says it. */
+static void hook_standing(void * ctx, const GCERT_X509 * signer, int * revoked, int * doubted) {
+  Ctx * c = (Ctx *)ctx;
+  size_t k;
+  for (k = 0; k < c->pool_count; k++) {
+    if (!gcert_der_eq(signer->der, signer->der_len, c->pool[k], c->pool_lens[k])) {
+      continue;
+    }
+    if (c->no_spend) {
+      *revoked |= (c->standings[k] & STANDING_REVOKED) != 0;
+      *doubted |= (c->standings[k] & STANDING_DOUBTED) != 0;
+    } else {
+      c->standings[k] |= (unsigned char)((*revoked ? STANDING_REVOKED : 0u) |
+          (*doubted ? STANDING_DOUBTED : 0u));
+    }
   }
 }
 
@@ -1270,6 +1295,9 @@ static GCERT_Result evaluate(Ctx * c, size_t i, CertState * st, GCERT_Revocation
   /* Whoever holds the key of this certificate can certify any name and hand over
    * what is below it, so what vouches for it is above it, or the caller's. */
   c->vouch = c->pool_count - i - 1;
+  if (c->pool_count != 0) {
+    memset(c->standings, 0, c->pool_count);
+  }
   /* 1. The staple. */
   for (k = 0; k < in->staple_count; k++) {
     if (c->staples[k].position == i) {
@@ -1313,8 +1341,10 @@ static GCERT_Result evaluate(Ctx * c, size_t i, CertState * st, GCERT_Revocation
   /* 4. The CRLs, all of them together, since only the current list of an
    * issuer and scope counts and only together do they show which that is. Then
    * the store's alone, from what is remembered: when that comes to an answer,
-   * the store had it, and the outcome says so. A revocation the store's lists
-   * state and a fetched one has replaced goes. */
+   * the store had it, and the outcome says so. A CRL issuer that all of them
+   * together found revoked stays so there, so a good answer through it goes,
+   * and so does a revocation the store's lists state and a fetched one has
+   * replaced. */
   if (st->nc != 0) {
     r = crl_item(c, &items, cert, issuer, st->cands, st->nc,
         st->nc == st->ns ? GCERT_SOURCE_STORE : GCERT_SOURCE_FETCHED);
@@ -1433,6 +1463,7 @@ static void ctx_free(Ctx * c) {
   }
   zfree(c, c->held);
   zfree(c, c->srec_table);
+  zfree(c, c->standings);
   zfree(c, c->pool_x);
   zfree(c, c->pool_ok);
   zfree(c, (void *)c->pool);
@@ -1537,6 +1568,7 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   c.hook.crl_used = hook_used;
   c.hook.outdated = hook_outdated;
   c.hook.known = hook_known;
+  c.hook.standing = hook_standing;
   c.hook.vouch = &c.vouch;
   c.hook.refused = &c.refused;
   n = in->path_len;
@@ -1560,9 +1592,10 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   c.pool_ok = (int *)zalloc(&c, in->pool_count, sizeof *c.pool_ok);
   c.pool = (const void **)zalloc(&c, in->pool_count + n, sizeof *c.pool);
   c.pool_lens = (size_t *)zalloc(&c, in->pool_count + n, sizeof *c.pool_lens);
+  c.standings = (unsigned char *)zalloc(&c, in->pool_count + n, 1);
   if (res->outcomes == NULL || res->targets == NULL || c.staples == NULL || c.fetched == NULL ||
       c.fetched_sorted == NULL || c.pool_x == NULL || c.pool_ok == NULL || c.pool == NULL ||
-      c.pool_lens == NULL) {
+      c.pool_lens == NULL || c.standings == NULL) {
     r = GCERT_ERR_OOM;
     goto fail;
   }
