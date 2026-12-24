@@ -1575,6 +1575,14 @@ TEST(Ocsp6960, ADelegatedResponderDoesNotCallItsOwnKeyGood) {
     EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
     EXPECT_EQ(out.reason, GCERT_REVOCATION_OWN_KEY);
     EXPECT_EQ(out.responder, nullptr);
+    /* A stale one is refused as stale. */
+    ocspb::Response old = r;
+    old.singles[0].this_update = kNow - 7200;
+    old.singles[0].next_update = kNow - 3600;
+    Built stale(old);
+    ASSERT_EQ(gcert_ocsp_check(&stale.ocsp, &w.ca.x, &signer->x, kNow, nullptr, &out), GCERT_OK);
+    EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
+    EXPECT_EQ(out.reason, GCERT_REVOCATION_STALE);
     r.singles[0].status = GCERT_OCSP_REVOKED;
     Built revoked(r);
     ASSERT_EQ(gcert_ocsp_check(&revoked.ocsp, &w.ca.x, &signer->x, kNow, nullptr, &out), GCERT_OK);
