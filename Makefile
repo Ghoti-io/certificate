@@ -398,9 +398,11 @@ $(OBJ_DIR)/tests/%.o: tests/unit/%.cpp $(FLAGS_STAMP) | $(LIBVER_GEN)
 
 # testMldsa makes ML-DSA verification run out of memory: the linker sends the
 # library's calls through the test's wrappers. The symbol names carry security's
-# version namespace, so they are read from its header. Not on Windows, where
-# the calls go into a DLL and are not the linker's to redirect.
-ifneq ($(OS_NAME), Windows)
+# version namespace, so they are read from its header. Linux only: Apple's
+# linker has no --wrap, and on Windows the calls go into a DLL and are not the
+# linker's to redirect. The test wraps exactly when __linux__ is defined, so a
+# Linux link that lost these flags fails instead of skipping.
+ifeq ($(OS_NAME), Linux)
 MLDSA_HASH := \#
 MLDSA_WRAP = $(shell printf '%s\n' '$(MLDSA_HASH)include <ghoti.io/security/mldsa.h>' \
     'wrap gsec_mldsa44_verify gsec_mldsa65_verify gsec_mldsa87_verify' \

@@ -9,7 +9,7 @@
  * Also what happens when there is no memory to verify a signature: ML-DSA
  * allocates while it verifies, and "no memory" must never read as "the
  * signature is bad", still less be remembered as that. The verify functions
- * are wrapped by the linker to fail on demand (see the Makefile).
+ * are wrapped by the linker to fail on demand, on Linux (see the Makefile).
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -51,7 +51,7 @@ size_t g_verifies = 0;
     return GCERT_T_XCAT(__real_, fn)(pk, pk_len, data, n, sig, sig_len, ctx, ctx_len); \
   }
 
-#ifndef _WIN32
+#ifdef __linux__
 GCERT_T_WRAP(gsec_mldsa44_verify)
 GCERT_T_WRAP(gsec_mldsa65_verify)
 GCERT_T_WRAP(gsec_mldsa87_verify)
@@ -720,10 +720,10 @@ TEST(MlDsaIssue, AnExtensionLongerThanTheOldBuffers) {
 
 /* ---- no memory --------------------------------------------------------- */
 
-#ifdef _WIN32
-#define GCERT_T_NEEDS_WRAP() GTEST_SKIP() << "the linker does not wrap calls into a DLL"
-#else
+#ifdef __linux__
 #define GCERT_T_NEEDS_WRAP() static_cast<void>(0)
+#else
+#define GCERT_T_NEEDS_WRAP() GTEST_SKIP() << "no --wrap in this platform's linker"
 #endif
 
 namespace {
