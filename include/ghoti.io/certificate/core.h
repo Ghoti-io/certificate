@@ -113,6 +113,10 @@ GCERT_API const char * gcert_result_string(GCERT_Result result);
 /** Default for ::GCERT_Limits::max_store_entries. */
 #define GCERT_STORE_ENTRIES_DEFAULT 65536u
 
+/** Default for ::GCERT_Limits::max_pkcs12_decryptions: the eight certificates
+ * ::GCERT_Pkcs12 holds, each in an encrypted part of its own, and the key. */
+#define GCERT_PKCS12_DECRYPTIONS_DEFAULT 9u
+
 /**
  * @brief Caps on quantities a file can ask the library to spend.
  *
@@ -132,6 +136,16 @@ typedef struct GCERT_Limits {
    * thousand covers every file a tool in this decade writes.
    */
   uint32_t max_pbe_iterations;
+  /**
+   * Most parts of one archive ::gcert_pkcs12_open decrypts: its encrypted
+   * SafeContents and its shrouded key bag, each of which names a derivation
+   * of its own, up to @p max_pbe_iterations. Without this the iteration cap
+   * bounds each and not the call. The MAC, checked first, is one derivation
+   * beside these. Default ::GCERT_PKCS12_DECRYPTIONS_DEFAULT; 0 means the
+   * default. An archive with more is ::GCERT_ERR_LIMIT, before the one past
+   * the cap is derived.
+   */
+  uint32_t max_pkcs12_decryptions;
   /**
    * Most anchors a ::GCERT_TrustStore holds. Default
    * ::GCERT_TRUST_ANCHORS_DEFAULT, which is several times the size of any

@@ -117,6 +117,38 @@ TEST(Pkcs12, IterationCapIsTheCallers) {
       sizeof scratch, &bag, &limits), GCERT_ERR_LIMIT);
 }
 
+TEST(Pkcs12, TheNumberOfDerivationsIsCapped) {
+  /* Each encrypted part names its own derivation, so the iteration cap alone
+   * bounds one and not the call. */
+  unsigned char scratch[8192];
+  GCERT_Pkcs12 bag;
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  EXPECT_EQ(limits.max_pkcs12_decryptions, GCERT_PKCS12_DECRYPTIONS_DEFAULT);
+  auto open = [&](const char * name, const char * password, const GCERT_Limits * l) {
+    auto p12 = load(name);
+    return gcert_pkcs12_open(p12.data(), p12.size(), password, 6, scratch, sizeof scratch, &bag, l);
+  };
+  EXPECT_EQ(open("parts-9.p12", "secret", nullptr), GCERT_OK);
+  EXPECT_EQ(open("parts-10.p12", "secret", nullptr), GCERT_ERR_LIMIT);
+  /* The MAC is still asked first. */
+  EXPECT_EQ(open("parts-10.p12", "wrong!", nullptr), GCERT_ERR_MISMATCH);
+  /* A shrouded key bag is a part like the others. */
+  EXPECT_EQ(open("parts-9-key.p12", "secret", nullptr), GCERT_ERR_LIMIT);
+  limits.max_pkcs12_decryptions = 10;
+  EXPECT_EQ(open("parts-10.p12", "secret", &limits), GCERT_OK);
+  ASSERT_EQ(open("parts-9-key.p12", "secret", &limits), GCERT_OK);
+  EXPECT_NE(bag.key, nullptr);
+  /* A caller that wants less, and zero for the default. */
+  limits.max_pkcs12_decryptions = 1;
+  EXPECT_EQ(open("leaf.p12", "secret", &limits), GCERT_ERR_LIMIT);
+  limits.max_pkcs12_decryptions = 2;
+  EXPECT_EQ(open("leaf.p12", "secret", &limits), GCERT_OK);
+  limits.max_pkcs12_decryptions = 0;
+  EXPECT_EQ(open("parts-9.p12", "secret", &limits), GCERT_OK);
+  EXPECT_EQ(open("parts-10.p12", "secret", &limits), GCERT_ERR_LIMIT);
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

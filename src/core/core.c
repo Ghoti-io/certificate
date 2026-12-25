@@ -68,6 +68,7 @@ void gcert_limits_default(GCERT_Limits * limits) {
   }
   memset(limits, 0, sizeof *limits);
   limits->max_pbe_iterations = GCERT_PBE_ITERATIONS_DEFAULT;
+  limits->max_pkcs12_decryptions = GCERT_PKCS12_DECRYPTIONS_DEFAULT;
   limits->max_trust_anchors = GCERT_TRUST_ANCHORS_DEFAULT;
   limits->max_trust_file_bytes = 16u * 1024u * 1024u;
   limits->max_chain_pool = 32u;

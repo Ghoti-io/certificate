@@ -95,7 +95,8 @@ typedef struct GCERT_Pkcs12 {
  * @param out Views. Not NULL.
  * @param limits NULL for ::gcert_limits_default. An iteration count above
  *   @p limits->max_pbe_iterations is ::GCERT_ERR_LIMIT before any
- *   derivation runs.
+ *   derivation runs, and more encrypted parts than
+ *   @p limits->max_pkcs12_decryptions is ::GCERT_ERR_LIMIT.
  * @return ::GCERT_OK, ::GCERT_ERR_MISMATCH, ::GCERT_ERR_UNSUPPORTED,
  *   ::GCERT_ERR_CORRUPT, ::GCERT_ERR_LIMIT, or ::GCERT_ERR_INVALID.
  */

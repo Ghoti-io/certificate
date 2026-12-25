@@ -267,7 +267,22 @@ static GCERT_Result add_cert(GCERT_Pkcs12 * out, const unsigned char * der, size
   return GCERT_OK;
 }
 
-static GCERT_Result take_bags(uint32_t iter_max, const unsigned char * p,
+/* What the caller lets one archive spend. */
+typedef struct Work {
+  uint32_t iter_max;     /* iterations of any one derivation */
+  uint32_t decryptions;  /* parts left to decrypt */
+} Work;
+
+/* Take one decryption from @p work, before its derivation runs. */
+static int may_decrypt(Work * work) {
+  if (work->decryptions == 0) {
+    return 0;
+  }
+  work->decryptions--;
+  return 1;
+}
+
+static GCERT_Result take_bags(Work * work, const unsigned char * p,
     size_t n, const unsigned char * pass, size_t pass_len,
     unsigned char ** scratch, size_t * scratch_left, GCERT_Pkcs12 * out) {
   GCERT_Der seq;
@@ -363,10 +378,10 @@ static GCERT_Result take_bags(uint32_t iter_max, const unsigned char * p,
           !gcert_der_is(&ct, GCERT_DER_UNIVERSAL, 0, 4)) {
         return GCERT_ERR_CORRUPT;
       }
-      if (ct.value_len > *scratch_left) {
+      if (ct.value_len > *scratch_left || !may_decrypt(work)) {
         return GCERT_ERR_LIMIT;
       }
-      result = gcert_pbe_decrypt(iter_max, &alg, ct.value, ct.value_len, pass,
+      result = gcert_pbe_decrypt(work->iter_max, &alg, ct.value, ct.value_len, pass,
           pass_len,
           *scratch, *scratch_left, &plain_len);
       if (result != GCERT_OK) {
@@ -382,7 +397,7 @@ static GCERT_Result take_bags(uint32_t iter_max, const unsigned char * p,
   return GCERT_OK;
 }
 
-static GCERT_Result take_content(uint32_t iter_max, const GCERT_Der * info,
+static GCERT_Result take_content(Work * work, const GCERT_Der * info,
     const unsigned char * pass, size_t pass_len, unsigned char ** scratch,
     size_t * scratch_left, GCERT_Pkcs12 * out) {
   const unsigned char * p = info->value;
@@ -414,7 +429,7 @@ static GCERT_Result take_content(uint32_t iter_max, const GCERT_Der * info,
     if (!gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 0, 4)) {
       return GCERT_ERR_CORRUPT;
     }
-    return take_bags(iter_max, inner.value, inner.value_len, pass, pass_len,
+    return take_bags(work, inner.value, inner.value_len, pass, pass_len,
         scratch,
         scratch_left, out);
   }
@@ -456,10 +471,10 @@ static GCERT_Result take_content(uint32_t iter_max, const GCERT_Der * info,
         ct.number != 0 || ct.constructed != 0) {
       return GCERT_ERR_CORRUPT;
     }
-    if (ct.value_len > *scratch_left) {
+    if (ct.value_len > *scratch_left || !may_decrypt(work)) {
       return GCERT_ERR_LIMIT;
     }
-    result = gcert_pbe_decrypt(iter_max, &alg, ct.value, ct.value_len, pass,
+    result = gcert_pbe_decrypt(work->iter_max, &alg, ct.value, ct.value_len, pass,
           pass_len,
         *scratch, *scratch_left, &plain_len);
     if (result != GCERT_OK) {
@@ -468,7 +483,7 @@ static GCERT_Result take_content(uint32_t iter_max, const GCERT_Der * info,
     {
       unsigned char * nested = *scratch + plain_len;
       size_t nested_left = *scratch_left - plain_len;
-      result = take_bags(iter_max, *scratch, plain_len, pass, pass_len, &nested,
+      result = take_bags(work, *scratch, plain_len, pass, pass_len, &nested,
           &nested_left, out);
       if (result != GCERT_OK) {
         return result;
@@ -486,6 +501,7 @@ GCERT_Result gcert_pkcs12_open(const void * der, size_t len, const void * passwo
     const GCERT_Limits * limits) {
   GCERT_Limits caps;
   uint32_t iter_max;
+  Work work;
   GCERT_Der seq;
   GCERT_Der ver;
   GCERT_Der auth;
@@ -511,6 +527,9 @@ GCERT_Result gcert_pkcs12_open(const void * der, size_t len, const void * passwo
     caps = *limits;
   }
   iter_max = caps.max_pbe_iterations;
+  work.iter_max = iter_max;
+  work.decryptions = caps.max_pkcs12_decryptions != 0 ? caps.max_pkcs12_decryptions
+      : GCERT_PKCS12_DECRYPTIONS_DEFAULT;
   memset(out, 0, sizeof *out);
   if (len == 0 || len > GCERT_PKCS12_DER_MAX) {
     return len == 0 ? GCERT_ERR_CORRUPT : GCERT_ERR_LIMIT;
@@ -738,7 +757,7 @@ GCERT_Result gcert_pkcs12_open(const void * der, size_t len, const void * passwo
         gsec_wipe(scratch, scratch_cap);
         return result;
       }
-      result = take_content(iter_max, &info, password, password_len, &slot,
+      result = take_content(&work, &info, password, password_len, &slot,
           &slot_left,
           out);
       if (result != GCERT_OK) {

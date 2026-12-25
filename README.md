@@ -235,7 +235,8 @@ There is a small program for each format in [`examples/`](examples).
   cannot be read are skipped, and you can ask how many.
 - **Be careful with key files from strangers.** The file itself says how much
   work decrypting it takes. Lower `max_pbe_iterations` in `GCERT_Limits`; the
-  default allows several seconds of work. Also, a successful
+  default allows several seconds of work for each thing decrypted, and a
+  PKCS#12 file may hold up to `max_pkcs12_decryptions` of them (nine). Also, a successful
   `gcert_pkcs8_decrypt()` does not prove that nobody altered the file. PKCS#12
   files do carry such a check, and one without it is refused.
 
