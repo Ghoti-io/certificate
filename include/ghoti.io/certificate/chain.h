@@ -40,11 +40,15 @@
  * are spent, then the answer is ::GCERT_ERR_LIMIT. Names are compared as
  * ::gcert_x509_name_equal compares them, each pair at most once per call,
  * so the name work grows with the square of the pool and not with the
- * attempts; the memory for that is allocated per call. Likewise one
- * certificate's signature by one key is verified at most once per call, and a
- * certificate that is in the pool twice is read once: the attempts are
- * counted as before, and the public-key work is that of the different
- * questions among them. A pool made so that every question differs (many
+ * attempts; the memory for that is allocated per call. A call also remembers
+ * its first 512 signature answers, each for one certificate and one signer
+ * key, and does not verify those again; a certificate that is in the pool
+ * twice is read once (a copy of the leaf there is read as a second
+ * certificate). The attempts are counted as before. The default
+ * ::GCERT_Limits::max_chain_attempts is within 512, so the public-key work is
+ * then that of the different questions; under a larger one, a question past
+ * the first 512 may be verified each time it is asked. A pool made so that
+ * every question differs (many
  * names alike, each certificate its own key) still costs a verification an
  * attempt, which for the large SLH-DSA sets is milliseconds each; lower
  * ::GCERT_Limits::max_chain_attempts where that matters. A pool entry that does
