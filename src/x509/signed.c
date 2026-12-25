@@ -279,6 +279,10 @@ GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash, const unsigned char * 
         issuer->e_len, tbs, tbs_len, sig, sig_len));
   }
   if (issuer->key == GCERT_X509_ED25519) {
+    /* The primitive reads 64 bytes whatever the signer's file carried. */
+    if (sig_len != 64u) {
+      return GCERT_ERR_MISMATCH;
+    }
     return gcert_from_gsec(gsec_ed25519_verify(issuer->point, tbs, tbs_len, sig));
   }
   return GCERT_ERR_UNSUPPORTED;

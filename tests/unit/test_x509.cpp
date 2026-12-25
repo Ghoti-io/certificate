@@ -228,3 +228,28 @@ int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+/* An Ed25519 signature is 64 bytes. A certificate whose signatureValue is any
+ * other length does not verify: longer was read as far as the 64 and accepted,
+ * shorter was read past its end. Each copy is exactly sized, so that the
+ * sanitizer build sees an over-read. */
+TEST(X509, AnEd25519SignatureOfAnotherLengthDoesNotVerify) {
+  auto ca = load("ed-ca.der");
+  auto leaf = load("ed-leaf.der");
+  GCERT_X509 parsed;
+  GCERT_X509 issuer;
+  ASSERT_EQ(gcert_x509_parse(ca.data(), ca.size(), &issuer), GCERT_OK);
+  ASSERT_EQ(gcert_x509_parse(leaf.data(), leaf.size(), &parsed), GCERT_OK);
+  ASSERT_EQ(parsed.sig_len, 64u);
+  ASSERT_EQ(gcert_x509_signed_by(&parsed, &issuer), GCERT_OK);
+  for (size_t length : {size_t{0}, size_t{1}, size_t{63}, size_t{65}}) {
+    std::vector<unsigned char> sig(length);
+    for (size_t i = 0; i < length; i++) {
+      sig[i] = i < 64 ? parsed.sig[i] : 0;
+    }
+    GCERT_X509 other = parsed;
+    other.sig = length != 0 ? sig.data() : parsed.sig;
+    other.sig_len = length;
+    EXPECT_EQ(gcert_x509_signed_by(&other, &issuer), GCERT_ERR_MISMATCH) << length;
+  }
+}
