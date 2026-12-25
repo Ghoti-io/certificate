@@ -10,6 +10,8 @@
 
 #include "pki.h"
 
+#include "../../src/chain/chain_int.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -613,6 +615,132 @@ TEST(Chain, EveryAllocationMayFail) {
     EXPECT_EQ(res, GCERT_ERR_OOM) << "failing allocation " << k;
     EXPECT_EQ(f.live, 0u) << "leak after failing allocation " << k;
   }
+}
+
+namespace {
+
+/* Counts what a build asks to have verified. */
+struct Asked {
+  size_t calls = 0;
+  bool refuse_first = false;  /* say no to a question the first time only */
+  std::vector<std::pair<const void *, const void *>> seen;
+
+  static GCERT_Result sig(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer) {
+    auto * a = static_cast<Asked *>(ctx);
+    a->calls++;
+    std::pair<const void *, const void *> q(cert->der, signer->spki);
+    bool before = std::find(a->seen.begin(), a->seen.end(), q) != a->seen.end();
+    a->seen.push_back(q);
+    if (a->refuse_first && !before) {
+      return GCERT_ERR_MISMATCH;
+    }
+    return gcert_x509_signed_by(cert, signer);
+  }
+};
+
+GCERT_Result counted(const Store & st, const Bytes & leaf, Pool & pool, Asked * asked,
+    GCERT_Chain * out, const GCERT_Limits * limits = nullptr) {
+  pool.seal();
+  return gcert_chain_build_sig(st.s, leaf.data(), leaf.size(),
+      pool.certs.empty() ? nullptr : pool.ptrs.data(),
+      pool.certs.empty() ? nullptr : pool.lens.data(), pool.certs.size(), pki::kNow, 0,
+      limits, Asked::sig, asked, out);
+}
+
+Bytes spoiled(Bytes b) {
+  b.back() ^= 1u;
+  return b;
+}
+
+} /* namespace */
+
+TEST(Chain, TheValidationAsksNothingTheSearchAlreadyDid) {
+  Tree t;
+  Store st;
+  st.add(t.root);
+  Pool p;
+  p.add(t.i2);
+  p.add(t.i1);
+  Asked asked;
+  GCERT_Chain c;
+  ASSERT_EQ(counted(st, t.leaf, p, &asked, &c), GCERT_OK);
+  EXPECT_EQ(asked.calls, 3u);  /* leaf, i2, i1: once each */
+}
+
+TEST(Chain, ARememberedRefusalStaysOne) {
+  /* The hook would say yes the second time it was asked. A build that asked
+   * again, or kept the question and not the answer, would accept. */
+  Tree t;
+  Store st;
+  st.add(t.root);
+  Pool p;
+  p.add(t.i2);
+  p.add(t.i1);
+  Asked asked;
+  asked.refuse_first = true;
+  GCERT_Chain c;
+  EXPECT_EQ(counted(st, t.leaf, p, &asked, &c), GCERT_ERR_MISMATCH);
+  EXPECT_EQ(c.failure, GCERT_CHAIN_BAD_SIGNATURE);
+}
+
+TEST(Chain, ABadSignatureIsCheckedOnceAndStaysBad) {
+  /* Two re-issues of i2 both lead to the one spoiled i1. */
+  Tree t;
+  Store st;
+  st.add(t.root);
+  Pool p;
+  p.add(t.i2);
+  pki::Spec again;
+  again.subject = "i2";
+  again.issuer = "i1";
+  again.subject_key = t.k2;
+  again.signer = t.k1;
+  again.ca = true;
+  again.serial = 9;
+  p.add(pki::issue(again));
+  Bytes bad = spoiled(t.i1);
+  p.add(bad);
+  p.add(bad);
+  Asked asked;
+  GCERT_Chain c;
+  EXPECT_EQ(counted(st, t.leaf, p, &asked, &c), GCERT_ERR_MISMATCH);
+  EXPECT_EQ(c.failure, GCERT_CHAIN_BAD_SIGNATURE);
+  /* The leaf under the one i2 key, each i2 under i1, and i1 under the root. */
+  EXPECT_EQ(asked.calls, 4u);
+}
+
+TEST(Chain, ARefusalIsNotCarriedToAnotherCertificateOrKey) {
+  Tree t;
+  Store st;
+  st.add(pki::root("root", pki::key(33), 0x60));  /* the right name, another key */
+  st.add(t.root);
+  Pool p;
+  p.add(spoiled(t.i2));  /* the same key signs this and the good one */
+  p.add(t.i2);
+  p.add(t.i1);
+  Asked asked;
+  GCERT_Chain c;
+  ASSERT_EQ(counted(st, t.leaf, p, &asked, &c), GCERT_OK);
+  EXPECT_EQ(p.certs[c.mid[1]], t.i2);
+  EXPECT_EQ(c.anchor, 1u);
+}
+
+TEST(Chain, OneKeyInManyCertificatesIsAskedOncePerCertificate) {
+  Pool pool;
+  Bytes leaf;
+  make_mesh(7, 3, &pool, &leaf);
+  Store st;
+  st.add(pki::root("elsewhere", pki::key(99)));
+  GCERT_Chain c;
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.max_chain_pool = 64;
+  limits.max_chain_attempts = 100;
+  Asked asked;
+  /* The attempts are spent as before. */
+  EXPECT_EQ(counted(st, leaf, pool, &asked, &c, &limits), GCERT_ERR_LIMIT);
+  /* The leaf, and each certificate under the one key above it. */
+  EXPECT_LE(asked.calls, 22u);
 }
 
 /* pki::utc_time is how every certificate the PKI helpers issue gets its

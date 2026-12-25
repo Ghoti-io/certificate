@@ -54,6 +54,22 @@ typedef struct Anchors {
   size_t cand[64];
 } Anchors;
 
+/* One signature already checked: the certificate by where its bytes are (the
+ * pool holds no certificate twice), the signer's key by what it is, since a
+ * pool of different certificates carrying one key is the cheap way to ask for
+ * the same work again. */
+typedef struct Checked {
+  const unsigned char * cert;
+  const unsigned char * spki;
+  size_t spki_len;
+  GCERT_Result result;
+} Checked;
+
+/* Most signatures remembered by one build. Every one the search asks for costs
+ * an attempt, so the default budget never fills this; past it, under a larger
+ * budget, a signature is checked again rather than remembered. */
+#define CHECKED_MAX 512u
+
 typedef struct Search {
   const GCERT_TrustStore * store;
   Node * pool;
@@ -85,6 +101,9 @@ typedef struct Search {
   GCERT_Chain * out;
   GCERT_ChainSigFn sig; /* every signature, or NULL to verify directly */
   void * sig_ctx;
+  Checked * checked;
+  size_t checked_count;
+  size_t checked_cap;
 } Search;
 
 /* Priorities: a path that reached an anchor and was refused says the most. */
@@ -131,11 +150,36 @@ static int spend(Search * s) {
   return 1;
 }
 
+/* Every signature of one build, the search's and the path validation's, asked
+ * once. What is remembered is the result itself, so a signature that was
+ * refused is refused again with the same code. */
+static GCERT_Result checked_sig(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer) {
+  Search * s = ctx;
+  GCERT_Result r;
+  size_t i;
+  for (i = 0; i < s->checked_count; i++) {
+    const Checked * k = &s->checked[i];
+    if (k->cert == cert->der &&
+        gcert_der_eq(k->spki, k->spki_len, signer->spki, signer->spki_len)) {
+      return k->result;
+    }
+  }
+  r = s->sig != NULL ? s->sig(s->sig_ctx, cert, signer) : gcert_x509_signed_by(cert, signer);
+  /* Out of memory is not an answer about the signature. */
+  if (r != GCERT_ERR_OOM && s->checked_count < s->checked_cap) {
+    Checked * k = &s->checked[s->checked_count++];
+    k->cert = cert->der;
+    k->spki = signer->spki;
+    k->spki_len = signer->spki_len;
+    k->result = r;
+  }
+  return r;
+}
+
 /* 1 when the signature verified. Running out of memory is not "it did not":
  * it is set aside as what ends the search. */
 static int sig_ok(Search * s, const GCERT_X509 * cert, const GCERT_X509 * signer) {
-  GCERT_Result r = s->sig != NULL ? s->sig(s->sig_ctx, cert, signer)
-                                  : gcert_x509_signed_by(cert, signer);
+  GCERT_Result r = checked_sig(s, cert, signer);
   if (r == GCERT_ERR_OOM) {
     s->hard = r;
   }
@@ -177,11 +221,11 @@ static int try_anchor(Search * s, size_t depth, size_t anchor_index) {
   if (!spend(s)) {
     return 0;
   }
-  /* The validation asks for every link's signature again, of the caller too, so
-   * that one which counts them counts these, or answers from memory. */
+  /* The validation asks for every link's signature again, and gets the answers
+   * the search was given. */
   result = gcert_x509_path_sig(s->leaf_der, s->leaf_len, mids, lens, depth, a->der,
-      a->len, s->t, s->purpose, s->policy, s->limits, s->store->alloc, s->policies, s->sig,
-      s->sig_ctx);
+      a->len, s->t, s->purpose, s->policy, s->limits, s->store->alloc, s->policies,
+      checked_sig, s);
   if (result == GCERT_OK) {
     if (s->out != NULL) {
       memset(s->out, 0, sizeof *s->out);
@@ -424,6 +468,12 @@ static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
   if (s.anchors == NULL) {
     return GCERT_ERR_OOM;
   }
+  s.checked_cap = lim.max_chain_attempts < CHECKED_MAX ? lim.max_chain_attempts : CHECKED_MAX;
+  s.checked = store->alloc->calloc_fn(store->alloc->ctx, s.checked_cap, sizeof *s.checked);
+  if (s.checked == NULL) {
+    store->alloc->free_fn(store->alloc->ctx, s.anchors);
+    return GCERT_ERR_OOM;
+  }
   if (pool_count != 0) {
     s.pool = store->alloc->calloc_fn(store->alloc->ctx, pool_count, sizeof *s.pool);
     s.issued = store->alloc->calloc_fn(store->alloc->ctx, pool_count + 1u, pool_count);
@@ -434,6 +484,7 @@ static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
       if (s.issued != NULL) {
         store->alloc->free_fn(store->alloc->ctx, s.issued);
       }
+      store->alloc->free_fn(store->alloc->ctx, s.checked);
       store->alloc->free_fn(store->alloc->ctx, s.anchors);
       return GCERT_ERR_OOM;
     }
@@ -443,6 +494,14 @@ static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
       s.pool[i].len = pool_lens[i];
       s.pool[i].ok = pool[i] != NULL && pool_lens[i] != 0 &&
           gcert_x509_parse(pool[i], pool_lens[i], &s.pool[i].x) == GCERT_OK;
+      /* A certificate sent twice is one certificate: the copies could only
+       * repeat the first one's paths, and its signature checks. */
+      for (size_t j = 0; s.pool[i].ok && j < i; j++) {
+        if (s.pool[j].ok &&
+            gcert_der_eq(s.pool[j].der, s.pool[j].len, s.pool[i].der, s.pool[i].len)) {
+          s.pool[i].ok = 0;
+        }
+      }
     }
   }
   found = search(&s, &leaf_x, s.n, 0);
@@ -450,6 +509,7 @@ static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
     store->alloc->free_fn(store->alloc->ctx, s.pool);
     store->alloc->free_fn(store->alloc->ctx, s.issued);
   }
+  store->alloc->free_fn(store->alloc->ctx, s.checked);
   store->alloc->free_fn(store->alloc->ctx, s.anchors);
   if (found) {
     return GCERT_OK;
