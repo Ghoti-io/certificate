@@ -128,9 +128,12 @@ typedef struct GCERT_Key GCERT_Key;
  * expanded key alone that is not a well-formed one.
  *
  * @param allocator NULL for cutil's default. Kept; it must outlive the key.
+ *   The key object made for an RSA key with CRT values, which holds its
+ *   primes, comes from `security`'s default allocator instead: that object
+ *   takes none of the caller's.
  * @param out Receives the key. Not NULL.
  * @return ::GCERT_OK, ::GCERT_ERR_CORRUPT, ::GCERT_ERR_UNSUPPORTED,
- *   ::GCERT_ERR_MISMATCH (an RSA key that does not sign what it should),
+ *   ::GCERT_ERR_MISMATCH (an RSA key whose numbers are not one key),
  *   ::GCERT_ERR_OOM, or ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_key_from_pkcs8(const GCERT_Allocator * allocator,

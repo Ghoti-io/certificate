@@ -209,6 +209,8 @@ static void wipe_key(GCERT_Key * k) {
 GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
     const GCERT_Pkcs8 * view, GCERT_Key ** out);
 
+/* A key without CRT values signs with d alone, and nothing else at load tries
+ * it, so sign and verify once. */
 static GCERT_Result rsa_roundtrip(const GCERT_Key * k) {
   static const unsigned char msg[] = "gcert key check";
   unsigned char sig[RSA_MAX];
@@ -236,7 +238,9 @@ static GCERT_Result rsa_roundtrip(const GCERT_Key * k) {
 }
 
 /* The key object for a key with CRT values, which signs several times faster
- * than d alone. Making it checks that the values are one key with n and e. */
+ * than d alone. Making it checks that the values, d among them, are one key
+ * with n and e: e undoes dP and dQ, and d is dP modulo p-1 and dQ modulo
+ * q-1. */
 static GCERT_Result load_rsa_crt(GCERT_Key * k, const GCERT_Pkcs8 * v) {
   GSEC_RsaPrivateParts parts;
   GSEC_Result made;
@@ -294,13 +298,14 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
       k->d_len = dl;
       /* d is checked whether or not it will sign: a file damaged in it is
        * damaged. */
-      result = rsa_roundtrip(k);
-      if (result == GCERT_OK && v->p != NULL) {
-        result = load_rsa_crt(k, v);
-        if (result == GCERT_OK) {
-          (void)gsec_wipe(k->d, sizeof k->d);
-          k->d_len = 0;
-        }
+      if (v->p == NULL) {
+        result = rsa_roundtrip(k);
+        break;
+      }
+      result = load_rsa_crt(k, v);
+      if (result == GCERT_OK) {
+        (void)gsec_wipe(k->d, sizeof k->d);
+        k->d_len = 0;
       }
       break;
     }

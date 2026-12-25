@@ -867,6 +867,46 @@ TEST(KeyRsaCrt, CrtValuesThatAreNotOneKeyWithTheModulusAreRefused) {
   EXPECT_EQ(load_both(pkcs1_of(bad, 8), &a, &b), GCERT_ERR_MISMATCH);
 }
 
+/* big-endian a + b - 1, as long as a plus the carry. */
+static Bytes plus_less_one(const Bytes & a, const Bytes & b) {
+  Bytes out(a.size() + 1u, 0);
+  int carry = -1;
+  for (size_t i = 0; i < out.size(); i++) {
+    int v = carry;
+    if (i < a.size()) {
+      v += a[a.size() - 1u - i];
+    }
+    if (i < b.size()) {
+      v += b[b.size() - 1u - i];
+    }
+    carry = v < 0 ? -1 : v >> 8;
+    out[out.size() - 1u - i] = static_cast<unsigned char>(v & 0xff);
+  }
+  if (out[0] == 0) {
+    out.erase(out.begin());
+  }
+  return out;
+}
+
+/* A d that is right modulo one prime's order and wrong modulo the other's:
+ * d+(p-1) still undoes e modulo p, and d+(q-1) modulo q. */
+TEST(KeyRsaCrt, ADThatAgreesWithOnlyOneHalfIsRefused) {
+  const std::vector<Bytes> f = rsa_numbers();
+  for (size_t prime : {static_cast<size_t>(3), static_cast<size_t>(4)}) {
+    SCOPED_TRACE(prime);
+    std::vector<Bytes> bad = f;
+    bad[2] = plus_less_one(f[2], f[prime]);
+    for (size_t fields : {static_cast<size_t>(3), static_cast<size_t>(8)}) {
+      SCOPED_TRACE(fields);
+      GCERT_Key * a = nullptr;
+      GCERT_Key * b = nullptr;
+      EXPECT_EQ(load_both(pkcs1_of(bad, fields), &a, &b), GCERT_ERR_MISMATCH);
+      EXPECT_EQ(a, nullptr);
+      EXPECT_EQ(b, nullptr);
+    }
+  }
+}
+
 /* A server's contexts share one key: several threads sign with it at once. */
 TEST(KeyRsaCrt, ThreadsSignWithOneKey) {
   Loaded l;
