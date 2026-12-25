@@ -400,6 +400,9 @@ TEST(Key, ASchemeThatDoesNotFitTheKey) {
       msg.size(), sig, 64), GCERT_ERR_UNSUPPORTED);
   EXPECT_EQ(gcert_x509_verify_signature(&rsa.cert, GCERT_SIG_ED25519, msg.data(), msg.size(),
       sig, 64), GCERT_ERR_UNSUPPORTED);
+  EXPECT_EQ(gcert_key_signature_max(nullptr), 0u);
+  EXPECT_EQ(gcert_key_signature_max(rsa.key), 256u);
+  EXPECT_EQ(gcert_key_signature_max(ec.key), 72u);
   EXPECT_EQ(gcert_key_scheme_fits(GCERT_SIG_RSA_PSS_SHA256, GCERT_X509_RSA), 1);
   EXPECT_EQ(gcert_key_scheme_fits(GCERT_SIG_RSA_PSS_SHA256, GCERT_X509_P256), 0);
   EXPECT_EQ(gcert_key_scheme_fits(static_cast<GCERT_SigScheme>(7), GCERT_X509_RSA), 0);

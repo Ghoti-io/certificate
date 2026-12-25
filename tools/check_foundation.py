@@ -238,6 +238,7 @@ def main():
         "gcert_key_from_pkcs8", "gcert_key_from_pem", "gcert_key_free", "gcert_key_kind",
         "gcert_key_matches", "gcert_key_public", "gcert_key_scheme_fits", "gcert_key_sign",
         "gcert_key_scheme_fits_tls12", "gcert_key_sign_tls12",
+        "gcert_key_signature_max",
         "gcert_x509_verify_signature_tls12",
         # The three extension walks match the x509 row by prefix: each reads
         # a value gcert_x509_parse has already checked, and x509's known

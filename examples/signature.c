@@ -58,6 +58,18 @@ static const struct {
   {"mldsa44", GCERT_SIG_MLDSA44, 0},
   {"mldsa65", GCERT_SIG_MLDSA65, 0},
   {"mldsa87", GCERT_SIG_MLDSA87, 0},
+  {"slhdsa-sha2-128s", GCERT_SIG_SLHDSA_SHA2_128S, 0},
+  {"slhdsa-sha2-128f", GCERT_SIG_SLHDSA_SHA2_128F, 0},
+  {"slhdsa-sha2-192s", GCERT_SIG_SLHDSA_SHA2_192S, 0},
+  {"slhdsa-sha2-192f", GCERT_SIG_SLHDSA_SHA2_192F, 0},
+  {"slhdsa-sha2-256s", GCERT_SIG_SLHDSA_SHA2_256S, 0},
+  {"slhdsa-sha2-256f", GCERT_SIG_SLHDSA_SHA2_256F, 0},
+  {"slhdsa-shake-128s", GCERT_SIG_SLHDSA_SHAKE_128S, 0},
+  {"slhdsa-shake-128f", GCERT_SIG_SLHDSA_SHAKE_128F, 0},
+  {"slhdsa-shake-192s", GCERT_SIG_SLHDSA_SHAKE_192S, 0},
+  {"slhdsa-shake-192f", GCERT_SIG_SLHDSA_SHAKE_192F, 0},
+  {"slhdsa-shake-256s", GCERT_SIG_SLHDSA_SHAKE_256S, 0},
+  {"slhdsa-shake-256f", GCERT_SIG_SLHDSA_SHAKE_256F, 0},
   {"tls12-ecdsa-sha256", GCERT_SIG_ECDSA_P256_SHA256, 1},
   {"tls12-ecdsa-sha384", GCERT_SIG_ECDSA_P384_SHA384, 1},
   {"tls12-ecdsa-sha512", GCERT_SIG_ECDSA_SHA512, 1},
@@ -65,7 +77,7 @@ static const struct {
 
 static unsigned char file_a[GCERT_X509_DER_MAX];
 static unsigned char file_m[1 << 16];
-static unsigned char file_s[GCERT_SIG_MAX + 16];
+static unsigned char file_s[GCERT_SIG_SLHDSA_MAX + 16];
 
 static int read_file(const char * path, unsigned char * buf, size_t cap, size_t * n) {
   FILE * in = fopen(path, "rb");
@@ -119,8 +131,8 @@ int main(int argc, char ** argv) {
       fprintf(stderr, "signature: %s\n", gcert_result_string(r));
       return 2;
     }
-    r = tls12 ? gcert_key_sign_tls12(key, scheme, file_m, m_len, file_s, GCERT_SIG_MAX, &s_len)
-              : gcert_key_sign(key, scheme, file_m, m_len, file_s, GCERT_SIG_MAX, &s_len);
+    r = tls12 ? gcert_key_sign_tls12(key, scheme, file_m, m_len, file_s, GCERT_SIG_SLHDSA_MAX, &s_len)
+              : gcert_key_sign(key, scheme, file_m, m_len, file_s, GCERT_SIG_SLHDSA_MAX, &s_len);
     gcert_key_free(key);
     if (r != GCERT_OK) {
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */

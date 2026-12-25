@@ -25,8 +25,8 @@
  *
  * The one place the handshake and this library share a type. A caller loads
  * a key from a file once; the handshake asks it to sign a transcript with a
- * named scheme and never learns whether the key is RSA, ECDSA, Ed25519 or
- * ML-DSA.
+ * named scheme and never learns whether the key is RSA, ECDSA, Ed25519,
+ * ML-DSA or SLH-DSA.
  * The other direction is ::gcert_x509_verify_signature: a peer's
  * CertificateVerify is checked against the certificate's key by scheme, with
  * the key kind dispatched here.
@@ -101,13 +101,35 @@ typedef enum GCERT_SigScheme {
    * functions refuse this and the two below. */
   GCERT_SIG_MLDSA44 = 0x0904,
   GCERT_SIG_MLDSA65 = 0x0905,            ///< ML-DSA-65; an ML-DSA-65 key. TLS 1.3 only.
-  GCERT_SIG_MLDSA87 = 0x0906             ///< ML-DSA-87; an ML-DSA-87 key. TLS 1.3 only.
+  GCERT_SIG_MLDSA87 = 0x0906,            ///< ML-DSA-87; an ML-DSA-87 key. TLS 1.3 only.
+  /** Pure SLH-DSA-SHA2-128s (FIPS 205) with the empty context; a key of that
+   * set. This and the eleven below are the code points
+   * draft-reddy-tls-slhdsa takes from the TLS SignatureScheme registry, where
+   * they are not marked recommended; the draft is not an RFC and may change.
+   * TLS 1.3 only: the TLS 1.2 functions refuse all twelve. A HashSLH-DSA key
+   * signs under none of them. */
+  GCERT_SIG_SLHDSA_SHA2_128S = 0x0911,
+  GCERT_SIG_SLHDSA_SHA2_128F = 0x0912,   ///< SLH-DSA-SHA2-128f. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHA2_192S = 0x0913,   ///< SLH-DSA-SHA2-192s. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHA2_192F = 0x0914,   ///< SLH-DSA-SHA2-192f. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHA2_256S = 0x0915,   ///< SLH-DSA-SHA2-256s. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHA2_256F = 0x0916,   ///< SLH-DSA-SHA2-256f. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHAKE_128S = 0x0917,  ///< SLH-DSA-SHAKE-128s. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHAKE_128F = 0x0918,  ///< SLH-DSA-SHAKE-128f. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHAKE_192S = 0x0919,  ///< SLH-DSA-SHAKE-192s. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHAKE_192F = 0x091a,  ///< SLH-DSA-SHAKE-192f. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHAKE_256S = 0x091b,  ///< SLH-DSA-SHAKE-256s. TLS 1.3 only.
+  GCERT_SIG_SLHDSA_SHAKE_256F = 0x091c   ///< SLH-DSA-SHAKE-256f. TLS 1.3 only.
 } GCERT_SigScheme;
 
-/** Largest signature ::gcert_key_sign produces, in bytes: ML-DSA-87's.
- * SLH-DSA's signatures are far longer and never come from it: see the note
- * on SLH-DSA at ::gcert_key_from_pkcs8. */
+/** Largest signature ::gcert_key_sign produces with a key that is not
+ * SLH-DSA, in bytes: ML-DSA-87's. SLH-DSA's signatures are far longer, so a
+ * caller that may hold such a key sizes its buffer with
+ * ::gcert_key_signature_max, or ::GCERT_SIG_SLHDSA_MAX. */
 #define GCERT_SIG_MAX 4627u
+
+/** Largest signature of any SLH-DSA set, in bytes: that of the 256f sets. */
+#define GCERT_SIG_SLHDSA_MAX 49856u
 
 /** @brief An opaque private key. Holds secret bytes; free it with ::gcert_key_free. */
 typedef struct GCERT_Key GCERT_Key;
@@ -133,11 +155,11 @@ typedef struct GCERT_Key GCERT_Key;
  * root is computed again from its seeds (FIPS 205 section 3.1), which costs
  * what generating the key did, up to a few hundred milliseconds for a small
  * set, and a key that disagrees, with its own root or with a public key
- * carried beside it, is ::GCERT_ERR_CORRUPT. No ::GCERT_SigScheme signs with
- * an SLH-DSA key, because TLS has no adopted code point for one, so the
- * object keeps only the public half: ::gcert_key_kind, ::gcert_key_public and
- * ::gcert_key_matches work, ::gcert_key_sign is ::GCERT_ERR_UNSUPPORTED, and
- * ::gcert_x509_issue takes the private key bytes from ::gcert_pkcs8_parse.
+ * carried beside it, is ::GCERT_ERR_CORRUPT. A pure SLH-DSA key signs under
+ * the one ::GCERT_SigScheme of its set, ::GCERT_SIG_SLHDSA_SHA2_128S and its
+ * siblings. No scheme names HashSLH-DSA, so such a key is matched and
+ * published and its object keeps only the public half. ::gcert_x509_issue
+ * takes the private key bytes of either from ::gcert_pkcs8_parse.
  *
  * @param allocator NULL for cutil's default. Kept; it must outlive the key.
  *   The key object made for an RSA key with CRT values, which holds its
@@ -226,9 +248,10 @@ GCERT_API int gcert_key_scheme_fits(GCERT_SigScheme scheme, uint32_t kind);
  * @brief Sign @p msg with @p scheme.
  *
  * ECDSA signatures are the DER ECDSA-Sig-Value TLS puts on the wire. RSA-PSS
- * draws its salt, and ML-DSA its randomizer, from the kernel generator.
+ * draws its salt, and ML-DSA and SLH-DSA their randomizers, from the kernel
+ * generator. Signing with a small ("s") SLH-DSA set takes up to seconds.
  *
- * @param out Signature. At most ::GCERT_SIG_MAX bytes; NULL only when
+ * @param out Signature. At most ::gcert_key_signature_max bytes; NULL only when
  *   @p cap is 0. Wiped on every failure but
  *   ::GCERT_ERR_INVALID.
  * @param out_len Receives the length. Not NULL.
@@ -239,6 +262,19 @@ GCERT_API int gcert_key_scheme_fits(GCERT_SigScheme scheme, uint32_t kind);
  */
 GCERT_API GCERT_Result gcert_key_sign(const GCERT_Key * key, GCERT_SigScheme scheme,
     const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len);
+
+/**
+ * @brief The longest signature @p key can produce, in bytes.
+ *
+ * The buffer size that ::gcert_key_sign and ::gcert_key_sign_tls12 never
+ * find too small: the modulus length for RSA, the longest DER
+ * ECDSA-Sig-Value for a curve key, and the one length of an Ed25519, ML-DSA
+ * or SLH-DSA signature.
+ *
+ * @return The length; 0 for NULL and for a key no scheme signs with (a
+ *   HashSLH-DSA key).
+ */
+GCERT_API size_t gcert_key_signature_max(const GCERT_Key * key);
 
 /**
  * @brief Check a signature over @p msg against @p cert's public key.
@@ -271,7 +307,7 @@ GCERT_API GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert,
  *   no TLS profile this library serves allows (RFC 8446 section 4.2.3 does not
  *   define them);
  * - the rsa_pss_pss schemes and Ed448, because this library reads neither key;
- * - the ML-DSA schemes, which are TLS 1.3 only.
+ * - the ML-DSA and SLH-DSA schemes, which are TLS 1.3 only.
  *
  * @return 1 if so, 0 if not.
  */

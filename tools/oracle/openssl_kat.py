@@ -1617,7 +1617,8 @@ def diff_signature():
             ("mldsa44", ["-algorithm", "ML-DSA-44"], None, [("mldsa44", None, [])]),
             ("mldsa65", ["-algorithm", "ML-DSA-65"], None, [("mldsa65", None, [])]),
             ("mldsa87", ["-algorithm", "ML-DSA-87"], None, [("mldsa87", None, [])]),
-        )
+        ) + tuple(("slhdsa-" + name, ["-algorithm", "SLH-DSA-" + name.upper()], None,
+                   [("slhdsa-" + name, None, [])]) for name in slhdsa_prehash.SETS)
 
         def pss(digest):
             return ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest",

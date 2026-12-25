@@ -106,6 +106,7 @@
 #define gcert_key_scheme_fits_tls12 GHOTIIO_CERTIFICATE(gcert_key_scheme_fits_tls12)
 #define gcert_key_sign GHOTIIO_CERTIFICATE(gcert_key_sign)
 #define gcert_key_sign_tls12 GHOTIIO_CERTIFICATE(gcert_key_sign_tls12)
+#define gcert_key_signature_max GHOTIIO_CERTIFICATE(gcert_key_signature_max)
 #define gcert_limits_default GHOTIIO_CERTIFICATE(gcert_limits_default)
 #define gcert_name_options_default GHOTIIO_CERTIFICATE(gcert_name_options_default)
 #define gcert_ocsp_cert_next GHOTIIO_CERTIFICATE(gcert_ocsp_cert_next)

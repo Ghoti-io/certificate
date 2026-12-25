@@ -479,33 +479,91 @@ TEST(SlhDsaKey, EveryKeyLoadsAndMatchesItsOwnCa) {
   }
 }
 
-/* No TLS code point is adopted for SLH-DSA, so no scheme fits such a key: a
- * handshake that asks finds nothing to sign with. */
-TEST(SlhDsaKey, NoSchemeFitsIt) {
-  Key key;
-  ASSERT_EQ(key.pem("sha2-128f.key.pem"), GCERT_OK);
-  Bytes ca = load("sha2-128f-ca.der");
-  GCERT_X509 issuer = parse(ca);
-  const unsigned char message[] = "message";
+/* The twelve code points of draft-reddy-tls-slhdsa, 0x0911 to 0x091C, each
+ * fit the pure set in its place and nothing else; TLS 1.2 has none, and no
+ * code point fits a HashSLH-DSA key. */
+TEST(SlhDsaKey, ExactlyOneSchemeFitsAPureSet) {
   for (uint32_t code = 0; code <= 0xffffu; code++) {
     GCERT_SigScheme scheme = static_cast<GCERT_SigScheme>(code);
     for (const Set & s : all_sets()) {
-      ASSERT_EQ(gcert_key_scheme_fits(scheme, s.kind), 0) << code;
+      const int fits = !s.hashed && code == 0x0911u + s.set - 1u;
+      ASSERT_EQ(gcert_key_scheme_fits(scheme, s.kind), fits) << code << " " << s.name;
       ASSERT_EQ(gcert_key_scheme_fits_tls12(scheme, s.kind), 0) << code;
     }
   }
-  for (GCERT_SigScheme scheme : {GCERT_SIG_ED25519, GCERT_SIG_MLDSA44,
-      static_cast<GCERT_SigScheme>(0x0912)}) {
-    Bytes sig(GCERT_SIG_MAX, 0xa5);
-    size_t len = 99;
-    EXPECT_EQ(gcert_key_sign(key.key, scheme, message, sizeof message, sig.data(), sig.size(),
-        &len), GCERT_ERR_UNSUPPORTED);
-    EXPECT_EQ(len, 0u);
-    EXPECT_EQ(sig, Bytes(GCERT_SIG_MAX, 0));
-    EXPECT_EQ(gcert_x509_verify_signature(&issuer, scheme, message, sizeof message, issuer.sig,
-        issuer.sig_len), GCERT_ERR_UNSUPPORTED);
-    EXPECT_EQ(gcert_x509_verify_signature_tls12(&issuer, scheme, message, sizeof message,
+}
+
+TEST(SlhDsaKey, APureKeySignsUnderItsSchemeAndNoOther) {
+  const unsigned char message[] = "message";
+  for (const Set & s : all_sets()) {
+    Key key;
+    ASSERT_EQ(key.pem(s.name + ".key.pem"), GCERT_OK) << s.name;
+    Bytes ca = load(s.name + "-ca.der");
+    GCERT_X509 issuer = parse(ca);
+    const size_t len = gsec_slhdsa_signature_len(s.set);
+    EXPECT_EQ(gcert_key_signature_max(key.key), s.hashed ? 0u : len) << s.name;
+    const GCERT_SigScheme own = static_cast<GCERT_SigScheme>(0x0911u + s.set - 1u);
+    const GCERT_SigScheme next = static_cast<GCERT_SigScheme>(0x0911u + s.set % 12u);
+    for (GCERT_SigScheme scheme : {GCERT_SIG_ED25519, GCERT_SIG_MLDSA44, next, own}) {
+      if (!s.hashed && scheme == own) {
+        continue;
+      }
+      Bytes sig(GCERT_SIG_MAX, 0xa5);
+      size_t n = 99;
+      EXPECT_EQ(gcert_key_sign(key.key, scheme, message, sizeof message, sig.data(), sig.size(),
+          &n), GCERT_ERR_UNSUPPORTED) << s.name;
+      EXPECT_EQ(n, 0u);
+      EXPECT_EQ(sig, Bytes(GCERT_SIG_MAX, 0));
+      EXPECT_EQ(gcert_x509_verify_signature(&issuer, scheme, message, sizeof message, issuer.sig,
+          issuer.sig_len), GCERT_ERR_UNSUPPORTED);
+    }
+    EXPECT_EQ(gcert_x509_verify_signature_tls12(&issuer, own, message, sizeof message,
         issuer.sig, issuer.sig_len), GCERT_ERR_UNSUPPORTED);
+    Bytes sig12(GCERT_SIG_SLHDSA_MAX, 0xa5);
+    size_t n12 = 99;
+    EXPECT_EQ(gcert_key_sign_tls12(key.key, own, message, sizeof message, sig12.data(),
+        sig12.size(), &n12), GCERT_ERR_UNSUPPORTED);
+    EXPECT_EQ(n12, 0u);
+  }
+}
+
+/* A signature made under the scheme verifies against the key's certificate,
+ * with the empty context, and a changed message or signature does not; one
+ * byte too little room is a limit and leaves nothing behind. The s sets take
+ * seconds to sign, so the fast sets and one small one stand for the table,
+ * which the loops above walk whole. */
+TEST(SlhDsaKey, ItsSignatureVerifies) {
+  const unsigned char message[] = "a CertificateVerify's content";
+  for (const char * name : {"sha2-128s", "sha2-128f", "sha2-192f", "sha2-256f",
+      "shake-128f", "shake-192f", "shake-256f"}) {
+    Set s = set_named(name);
+    Key key;
+    ASSERT_EQ(key.pem(s.name + ".key.pem"), GCERT_OK) << name;
+    Bytes ca = load(s.name + "-ca.der");
+    GCERT_X509 cert = parse(ca);
+    const GCERT_SigScheme scheme = static_cast<GCERT_SigScheme>(0x0911u + s.set - 1u);
+    const size_t len = gcert_key_signature_max(key.key);
+    ASSERT_EQ(len, gsec_slhdsa_signature_len(s.set));
+    Bytes sig(len, 0xa5);
+    size_t n = 0;
+    ASSERT_EQ(gcert_key_sign(key.key, scheme, message, sizeof message, sig.data(), len - 1u, &n),
+        GCERT_ERR_LIMIT) << name;
+    EXPECT_EQ(n, 0u);
+    EXPECT_EQ(sig[0], 0u);
+    ASSERT_EQ(gcert_key_sign(key.key, scheme, message, sizeof message, sig.data(), sig.size(),
+        &n), GCERT_OK) << name;
+    ASSERT_EQ(n, len);
+    EXPECT_EQ(gsec_slhdsa_verify(s.set, cert.point, cert.point_len, message, sizeof message,
+        sig.data(), n, nullptr, 0), GSEC_OK) << name;
+    EXPECT_EQ(gcert_x509_verify_signature(&cert, scheme, message, sizeof message, sig.data(), n),
+        GCERT_OK) << name;
+    EXPECT_EQ(gcert_x509_verify_signature(&cert, scheme, message, sizeof message - 1u,
+        sig.data(), n), GCERT_ERR_MISMATCH) << name;
+    sig[n - 1u] ^= 1u;
+    EXPECT_EQ(gcert_x509_verify_signature(&cert, scheme, message, sizeof message, sig.data(), n),
+        GCERT_ERR_MISMATCH) << name;
+    EXPECT_EQ(gcert_x509_verify_signature(&cert, scheme, message, sizeof message, sig.data(),
+        n - 1u), GCERT_ERR_MISMATCH) << name;
   }
 }
 
