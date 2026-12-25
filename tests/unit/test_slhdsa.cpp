@@ -335,12 +335,31 @@ TEST(SlhDsaX509, ChainsThatMixSlhDsaAndEcdsa) {
 }
 
 TEST(SlhDsaX509, KeyUsageThatRfc9909ForbidsIsNotTrusted) {
-  Bytes ca = load("sha2-128f-ca.der");
-  Bytes bad_ca = load("sha2-128f-badku-ca.der");
-  GCERT_X509 c = parse(bad_ca);  /* it reads, and its signature is good */
-  EXPECT_EQ(gcert_x509_signed_by(&c, &c), GCERT_OK);
-  EXPECT_EQ(path(bad_ca, bad_ca), GCERT_ERR_MISMATCH);
-  EXPECT_EQ(path(ca, ca), GCERT_OK);
+  /* A forbidden bit beside keyCertSign, for a pure set and a HashSLH-DSA one. */
+  for (const char * name : {"sha2-128f", "hash-sha2-128f"}) {
+    SCOPED_TRACE(name);
+    Bytes ca = load(std::string(name) + "-ca.der");
+    Bytes bad_ca = load(std::string(name) + "-badku-ca.der");
+    GCERT_X509 c = parse(bad_ca);  /* it reads, and its signature is good */
+    EXPECT_EQ(c.key, set_named(name).kind);
+    EXPECT_EQ(gcert_x509_signed_by(&c, &c), GCERT_OK);
+    EXPECT_EQ(path(bad_ca, bad_ca), GCERT_ERR_MISMATCH);
+    EXPECT_EQ(path(ca, ca), GCERT_OK);
+  }
+}
+
+TEST(SlhDsaX509, AKeyUsageWithoutASigningUseIsNotTrusted) {
+  /* A leaf: a CA's keyUsage without keyCertSign is refused before this rule
+   * is reached. */
+  Bytes leaf = load("nosign-leaf.der");
+  Bytes ca = load("nosign-ca.der");
+  GCERT_X509 c = parse(leaf);
+  GCERT_X509 issuer = parse(ca);
+  EXPECT_EQ(c.key, set_named("sha2-128f").kind);
+  EXPECT_TRUE(c.key_usage_set);
+  EXPECT_EQ(c.key_usage, 0u);
+  EXPECT_EQ(gcert_x509_signed_by(&c, &issuer), GCERT_OK);
+  EXPECT_EQ(path(leaf, ca), GCERT_ERR_MISMATCH);
 }
 
 /* Through the builder, with the largest signatures there are. */

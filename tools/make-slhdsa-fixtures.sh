@@ -19,9 +19,11 @@
 #   P-delegated.ocsp     a good response signed by a delegated SLH-DSA responder
 # and for the pure two, P.enc.pem (the CA key encrypted under `password`) and
 # P.p12 (the leaf, its key and the CA, under `password`).
-# Besides: sha2-128f-badku-ca.der, a self-signed CA whose keyUsage
-# RFC 9909 section 6 forbids; slh-under-ec.der, a leaf with an SLH-DSA key under
-# ec-ca.der.
+# Besides: sha2-128f-badku-ca.der and hash-sha2-128f-badku-ca.der, self-signed
+# CAs whose keyUsage holds a bit RFC 9909 section 6 forbids beside keyCertSign;
+# slh-under-ec.der, a leaf with an SLH-DSA key under ec-ca.der; and
+# nosign-leaf.der under nosign-ca.der, the same kind of leaf with a keyUsage
+# that names no signing use and no forbidden one.
 #
 # Not deterministic: every run makes new keys. The tests read the dates from
 # what they parse, and lifetimes are a century.
@@ -163,11 +165,25 @@ q openssl genpkey -algorithm "$(algorithm $s)" -out badku.key
 q openssl req -x509 -new -key badku.key -out badku-ca.pem -days 36500 -subj "/CN=$s-badku-ca" \
   -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,keyAgreement"
 der badku-ca.pem $s-badku-ca.der
+hashed $s badku.key "$OUT/$s-badku-ca.der" "$OUT/hash-$s-badku-ca.der"
 
 q openssl req -x509 -new -key ec.key -out ec-ca.pem -days 36500 -subj "/CN=ec-ca" \
   -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
 der ec-ca.pem ec-ca.der
 issue ec-ca ec.key slh-under-ec "$OUT/$s.key.pem" v3_leaf
 der slh-under-ec.pem slh-under-ec.der
+
+# An EC CA of its own, so that the leaf's keyUsage is all there is to refuse:
+# the value is a BIT STRING of one zero byte, which OpenSSL writes as given.
+q openssl req -x509 -new -key ec.key -out nosign-ca.pem -days 36500 -subj "/CN=nosign-ca" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+der nosign-ca.pem nosign-ca.der
+cat >>ca.cnf <<CNF
+[v3_nosign]
+basicConstraints = CA:FALSE
+keyUsage = critical,DER:03:02:00:00
+CNF
+issue nosign-ca ec.key nosign-leaf "$OUT/$s.key.pem" v3_nosign
+der nosign-leaf.pem nosign-leaf.der
 
 echo "wrote $(ls "$OUT" | wc -l) SLH-DSA fixtures to $OUT"
