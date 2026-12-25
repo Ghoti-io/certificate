@@ -34,6 +34,7 @@
 #include "../der/der_int.h"
 #include "../mldsa/mldsa_int.h"
 #include "pbes2.h"
+#include "pkcs8_int.h"
 
 static const unsigned char OID_RSA[] = {
   0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01
@@ -65,6 +66,50 @@ static void clear_out(GCERT_Pkcs8 * out) {
   out->expanded_len = 0;
   out->pub = NULL;
   out->pub_len = 0;
+  out->p = NULL;
+  out->p_len = 0;
+  out->q = NULL;
+  out->q_len = 0;
+  out->dp = NULL;
+  out->dp_len = 0;
+  out->dq = NULL;
+  out->dq_len = 0;
+  out->qinv = NULL;
+  out->qinv_len = 0;
+}
+
+void gcert_pkcs8_rsa_crt(const unsigned char * cursor, size_t left, GCERT_Pkcs8 * out) {
+  const unsigned char * value[5];
+  size_t len[5];
+  size_t i;
+
+  for (i = 0; i < 5; i++) {
+    GCERT_Der field;
+    size_t j;
+    unsigned char any = 0;
+
+    if (left == 0 || gcert_der_next(&cursor, &left, &field) != GCERT_OK ||
+        !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 2) ||
+        gcert_der_unsigned(&field, &value[i], &len[i]) != GCERT_OK) {
+      return;
+    }
+    for (j = 0; j < len[i]; j++) {
+      any |= value[i][j];
+    }
+    if (any == 0) {
+      return;
+    }
+  }
+  out->p = value[0];
+  out->p_len = len[0];
+  out->q = value[1];
+  out->q_len = len[1];
+  out->dp = value[2];
+  out->dp_len = len[2];
+  out->dq = value[3];
+  out->dq_len = len[3];
+  out->qinv = value[4];
+  out->qinv_len = len[4];
 }
 
 static GCERT_Result parse_rsa(const unsigned char * p, size_t n, GCERT_Pkcs8 * out) {
@@ -117,6 +162,7 @@ static GCERT_Result parse_rsa(const unsigned char * p, size_t n, GCERT_Pkcs8 * o
   if (result != GCERT_OK || out->d_len == 0) {
     return GCERT_ERR_CORRUPT;
   }
+  gcert_pkcs8_rsa_crt(cursor, left, out);
   while (left != 0) {
     result = gcert_der_next(&cursor, &left, &field);
     if (result != GCERT_OK) {

@@ -15,6 +15,8 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -688,8 +690,8 @@ TEST(Key, ALoadThatFailsWipesWhatItCopied) {
       }
     }
   };
-  /* An RSA key with a damaged private exponent: it parses, is copied into the
-   * key object, and is refused by the load's own signature check. */
+  /* An RSA key with a damaged CRT value: it parses, is copied into the key
+   * object, passes the check of d, and is refused when the CRT key is made. */
   Bytes pem = load("rsa.pk8.pem");
   Bytes der(pem.size());
   size_t n = 0;
@@ -699,7 +701,7 @@ TEST(Key, ALoadThatFailsWipesWhatItCopied) {
   der.resize(n);
   GCERT_Pkcs8 view;
   ASSERT_EQ(gcert_pkcs8_parse(der.data(), der.size(), &view), GCERT_OK);
-  const_cast<unsigned char *>(view.d)[view.d_len / 2] ^= 0x40;
+  const_cast<unsigned char *>(view.dp)[view.dp_len / 2] ^= 0x40;
   Audit audit;
   GCERT_Allocator al = {&audit, m, c, r, fr};
   GCERT_Key * k = nullptr;
@@ -707,6 +709,182 @@ TEST(Key, ALoadThatFailsWipesWhatItCopied) {
   EXPECT_EQ(k, nullptr);
   EXPECT_EQ(audit.freed, 1u);
   EXPECT_EQ(audit.dirty, 0u);
+}
+
+/* ---- RSA with and without CRT values ----------------------------------- */
+
+namespace {
+
+Bytes der_tlv(unsigned char tag, const Bytes & body) {
+  Bytes out{tag};
+  const size_t n = body.size();
+  if (n >= 0x100) {
+    out.insert(out.end(), {0x82, static_cast<unsigned char>(n >> 8), static_cast<unsigned char>(n)});
+  } else if (n >= 0x80) {
+    out.insert(out.end(), {0x81, static_cast<unsigned char>(n)});
+  } else {
+    out.push_back(static_cast<unsigned char>(n));
+  }
+  out.insert(out.end(), body.begin(), body.end());
+  return out;
+}
+
+Bytes der_uint(Bytes v) {
+  if (v.empty() || (v[0] & 0x80) != 0) {
+    v.insert(v.begin(), 0);
+  }
+  return der_tlv(0x02, v);
+}
+
+/* The numbers of rsa.pk8.pem: n, e, d, p, q, dP, dQ, qInv. */
+std::vector<Bytes> rsa_numbers() {
+  Bytes pem = load("rsa.pk8.pem");
+  Bytes der(pem.size());
+  size_t n = 0;
+  char label[32] = {0};
+  EXPECT_EQ(gcert_pem_decode(pem.data(), pem.size(), der.data(), der.size(), &n, label,
+      sizeof label - 1), GCERT_OK);
+  GCERT_Pkcs8 v;
+  EXPECT_EQ(gcert_pkcs8_parse(der.data(), n, &v), GCERT_OK);
+  auto b = [](const unsigned char * p, size_t len) { return Bytes(p, p + len); };
+  return {b(v.n, v.n_len), b(v.e, v.e_len), b(v.d, v.d_len), b(v.p, v.p_len), b(v.q, v.q_len),
+      b(v.dp, v.dp_len), b(v.dq, v.dq_len), b(v.qinv, v.qinv_len)};
+}
+
+/* An RSAPrivateKey of the first @p count of @p f. */
+Bytes pkcs1_of(const std::vector<Bytes> & f, size_t count) {
+  Bytes body = der_uint(Bytes{0});
+  for (size_t i = 0; i < count; i++) {
+    Bytes one = der_uint(f[i]);
+    body.insert(body.end(), one.begin(), one.end());
+  }
+  return der_tlv(0x30, body);
+}
+
+Bytes pkcs8_of(const Bytes & pkcs1) {
+  Bytes body = der_uint(Bytes{0});
+  const Bytes alg = der_tlv(0x30, Bytes{0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01,
+      0x01, 0x01, 0x05, 0x00});
+  const Bytes key = der_tlv(0x04, pkcs1);
+  body.insert(body.end(), alg.begin(), alg.end());
+  body.insert(body.end(), key.begin(), key.end());
+  return der_tlv(0x30, body);
+}
+
+std::string pem_of(const char * label, const Bytes & der) {
+  static const char * a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string b64;
+  for (size_t i = 0; i < der.size(); i += 3) {
+    const size_t left = der.size() - i;
+    uint32_t v = static_cast<uint32_t>(der[i]) << 16;
+    v |= left > 1 ? static_cast<uint32_t>(der[i + 1]) << 8 : 0u;
+    v |= left > 2 ? der[i + 2] : 0u;
+    b64 += a[v >> 18];
+    b64 += a[(v >> 12) & 63];
+    b64 += left > 1 ? a[(v >> 6) & 63] : '=';
+    b64 += left > 2 ? a[v & 63] : '=';
+    if (b64.size() % 65 == 64) {
+      b64 += '\n';
+    }
+  }
+  return std::string("-----BEGIN ") + label + "-----\n" + b64 + "\n-----END " + label + "-----\n";
+}
+
+/* Both doors to an RSAPrivateKey: inside PKCS#8, and as its own PEM block. */
+GCERT_Result load_both(const Bytes & pkcs1, GCERT_Key ** a, GCERT_Key ** b) {
+  const Bytes p8 = pkcs8_of(pkcs1);
+  const std::string pem = pem_of("RSA PRIVATE KEY", pkcs1);
+  GCERT_Result one = gcert_key_from_pkcs8(nullptr, p8.data(), p8.size(), a);
+  GCERT_Result two = gcert_key_from_pem(nullptr, pem.data(), pem.size(), nullptr, 0, nullptr, b);
+  EXPECT_EQ(one, two);
+  return one;
+}
+
+Bytes sign_with(const GCERT_Key * k, GCERT_SigScheme scheme) {
+  const Bytes msg = load("message");
+  Bytes out(GCERT_SIG_MAX);
+  size_t n = 0;
+  EXPECT_EQ(gcert_key_sign(k, scheme, msg.data(), msg.size(), out.data(), out.size(), &n),
+      GCERT_OK);
+  out.resize(n);
+  return out;
+}
+
+} /* namespace */
+
+TEST(KeyRsaCrt, AKeyWithAndWithoutItsCrtValuesSignsTheSame) {
+  const std::vector<Bytes> f = rsa_numbers();
+  Loaded l;
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[0], "rsa.pk8.pem", &l));
+  std::vector<std::pair<const char *, Bytes>> forms = {{"all", pkcs1_of(f, 8)},
+      {"n, e and d only", pkcs1_of(f, 3)}, {"one CRT value missing", pkcs1_of(f, 7)}};
+  for (size_t i = 3; i < 8; i++) {
+    std::vector<Bytes> zero = f;
+    zero[i] = Bytes{0};
+    forms.push_back({"a CRT value of zero", pkcs1_of(zero, 8)});
+  }
+  for (const auto & form : forms) {
+    SCOPED_TRACE(form.first);
+    GCERT_Key * a = nullptr;
+    GCERT_Key * b = nullptr;
+    ASSERT_EQ(load_both(form.second, &a, &b), GCERT_OK);
+    for (const GCERT_Key * k : {a, b}) {
+      for (const Case::S & s : kCases[0].schemes) {
+        SCOPED_TRACE(s.file);
+        const Bytes sig = sign_with(k, s.scheme);
+        const Bytes msg = load("message");
+        EXPECT_EQ(gcert_x509_verify_signature(&l.cert, s.scheme, msg.data(), msg.size(),
+            sig.data(), sig.size()), GCERT_OK);
+        if (s.scheme != GCERT_SIG_RSA_PSS_SHA256) {
+          EXPECT_EQ(sig, load(s.file)) << "PKCS#1 v1.5 is deterministic";
+        }
+      }
+    }
+    gcert_key_free(a);
+    gcert_key_free(b);
+  }
+}
+
+TEST(KeyRsaCrt, CrtValuesThatAreNotOneKeyWithTheModulusAreRefused) {
+  const std::vector<Bytes> f = rsa_numbers();
+  for (size_t i = 3; i < 8; i++) {
+    SCOPED_TRACE(i);
+    std::vector<Bytes> bad = f;
+    bad[i][bad[i].size() / 2] ^= 0x10;
+    GCERT_Key * a = nullptr;
+    GCERT_Key * b = nullptr;
+    EXPECT_EQ(load_both(pkcs1_of(bad, 8), &a, &b), GCERT_ERR_MISMATCH);
+    EXPECT_EQ(a, nullptr);
+    EXPECT_EQ(b, nullptr);
+  }
+  /* Without them, a damaged private exponent is what is checked. */
+  std::vector<Bytes> bad = f;
+  bad[2][bad[2].size() / 2] ^= 0x10;
+  GCERT_Key * a = nullptr;
+  GCERT_Key * b = nullptr;
+  EXPECT_EQ(load_both(pkcs1_of(bad, 3), &a, &b), GCERT_ERR_MISMATCH);
+  /* With them, d is still checked, though it will not sign. */
+  EXPECT_EQ(load_both(pkcs1_of(bad, 8), &a, &b), GCERT_ERR_MISMATCH);
+}
+
+/* A server's contexts share one key: several threads sign with it at once. */
+TEST(KeyRsaCrt, ThreadsSignWithOneKey) {
+  Loaded l;
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[0], "rsa.pk8.pem", &l));
+  const Bytes want = load("rsa.pkcs1-sha256.sig");
+  std::vector<std::thread> threads;
+  std::vector<int> wrong(4, 0);
+  for (size_t t = 0; t < wrong.size(); t++) {
+    threads.emplace_back([&, t] {
+      for (int i = 0; i < 8; i++) {
+        wrong[t] += sign_with(l.key, GCERT_SIG_RSA_PKCS1_SHA256) != want;
+      }
+    });
+  }
+  for (std::thread & t : threads) {
+    t.join();
+  }
+  EXPECT_EQ(wrong, std::vector<int>(4, 0));
 }
 
 /* ---- TLS 1.2 ----------------------------------------------------------- */

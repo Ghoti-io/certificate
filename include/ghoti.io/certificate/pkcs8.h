@@ -53,7 +53,8 @@
 extern "C" {
 #endif
 
-/** RSA modulus, public exponent, and private exponent. */
+/** RSA modulus, public exponent, private exponent, and the CRT values when
+ * the file has them. */
 #define GCERT_PKCS8_RSA 1u
 
 /** P-256 scalar, 32 bytes. */
@@ -94,6 +95,18 @@ typedef struct GCERT_Pkcs8 {
   size_t expanded_len;            ///< Length of @p expanded.
   const unsigned char * pub;      ///< ML-DSA public key, when the file carries it.
   size_t pub_len;                 ///< Length of @p pub.
+  /* The five CRT values of an RSA key (RFC 8017 appendix A.1.2): all set, or
+   * all NULL when the file lacks any of them or gives one as zero. */
+  const unsigned char * p;        ///< RSA prime1.
+  size_t p_len;                   ///< Length of @p p.
+  const unsigned char * q;        ///< RSA prime2.
+  size_t q_len;                   ///< Length of @p q.
+  const unsigned char * dp;       ///< RSA exponent1, d mod (p - 1).
+  size_t dp_len;                  ///< Length of @p dp.
+  const unsigned char * dq;       ///< RSA exponent2, d mod (q - 1).
+  size_t dq_len;                  ///< Length of @p dq.
+  const unsigned char * qinv;     ///< RSA coefficient, 1 / q mod p.
+  size_t qinv_len;                ///< Length of @p qinv.
 } GCERT_Pkcs8;
 
 /**

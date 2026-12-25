@@ -43,6 +43,7 @@
 #include "../core/sec_result.h"
 #include "../der/der_int.h"
 #include "../mldsa/mldsa_int.h"
+#include "../pkcs8/pkcs8_int.h"
 #include "../x509/signed.h"
 
 #include <string.h>
@@ -60,8 +61,9 @@ struct GCERT_Key {
   size_t n_len;
   unsigned char e[RSA_E_MAX];
   size_t e_len;
-  unsigned char d[RSA_MAX];
+  unsigned char d[RSA_MAX];   /* kept only for an RSA key without CRT values */
   size_t d_len;
+  GSEC_RsaPrivateKey * rsa;   /* the CRT key object, or NULL; never changed */
   unsigned char scalar[48];   /* EC scalar, or the Ed25519 seed */
   size_t scalar_len;
   unsigned char pub[GSEC_MLDSA87_PK_LEN];  /* x then y, or the Ed25519 or ML-DSA public key */
@@ -200,6 +202,7 @@ static GCERT_Result load_mldsa(GCERT_Key * k, const GCERT_MlDsa * m, const GCERT
 }
 
 static void wipe_key(GCERT_Key * k) {
+  gsec_rsa_private_key_free(k->rsa);
   (void)gsec_wipe(k, sizeof *k);
 }
 
@@ -230,6 +233,32 @@ static GCERT_Result rsa_roundtrip(const GCERT_Key * k) {
       k->e_len, msg, sizeof msg - 1u, sig, n_len));
   (void)gsec_wipe(sig, sizeof sig);
   return result;
+}
+
+/* The key object for a key with CRT values, which signs several times faster
+ * than d alone. Making it checks that the values are one key with n and e. */
+static GCERT_Result load_rsa_crt(GCERT_Key * k, const GCERT_Pkcs8 * v) {
+  GSEC_RsaPrivateParts parts;
+  GSEC_Result made;
+
+  parts.n = k->n;
+  parts.n_len = k->n_len;
+  parts.e = k->e;
+  parts.e_len = k->e_len;
+  parts.d = v->d;
+  parts.d_len = v->d_len;
+  parts.p = v->p;
+  parts.p_len = v->p_len;
+  parts.q = v->q;
+  parts.q_len = v->q_len;
+  parts.dp = v->dp;
+  parts.dp_len = v->dp_len;
+  parts.dq = v->dq;
+  parts.dq_len = v->dq_len;
+  parts.qinv = v->qinv;
+  parts.qinv_len = v->qinv_len;
+  made = gsec_rsa_private_key_new(&parts, &k->rsa);
+  return made == GSEC_ERR_INVALID ? GCERT_ERR_MISMATCH : gcert_from_gsec(made);
 }
 
 GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
@@ -263,7 +292,16 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
       k->e_len = el;
       memcpy(k->d, d, dl);
       k->d_len = dl;
+      /* d is checked whether or not it will sign: a file damaged in it is
+       * damaged. */
       result = rsa_roundtrip(k);
+      if (result == GCERT_OK && v->p != NULL) {
+        result = load_rsa_crt(k, v);
+        if (result == GCERT_OK) {
+          (void)gsec_wipe(k->d, sizeof k->d);
+          k->d_len = 0;
+        }
+      }
       break;
     }
     case GCERT_PKCS8_P256:
@@ -361,6 +399,7 @@ static GCERT_Result from_pkcs1(const GCERT_Allocator * allocator, const unsigned
   }
   memset(&v, 0, sizeof v);
   v.kind = GCERT_PKCS8_RSA;
+  gcert_pkcs8_rsa_crt(p, left, &v);
   if (gcert_der_unsigned(&f[1], &v.n, &v.n_len) != GCERT_OK ||
       gcert_der_unsigned(&f[2], &v.e, &v.e_len) != GCERT_OK ||
       gcert_der_unsigned(&f[3], &v.d, &v.d_len) != GCERT_OK) {
@@ -672,13 +711,18 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
       if (s->pss) {
         result = gcert_from_gsec(gsec_random_bytes(salt, s->digest, NULL));
         if (result == GCERT_OK) {
-          result = gcert_from_gsec(gsec_rsa_private_pss_sign(s->hash, s->hash, k->n, k->n_len,
-              k->e, k->e_len, k->d, k->d_len, msg, msg_len, out, sl, salt, s->digest));
+          result = gcert_from_gsec(k->rsa != NULL
+              ? gsec_rsa_private_key_pss_sign(k->rsa, s->hash, s->hash, msg, msg_len, out, sl,
+                  salt, s->digest)
+              : gsec_rsa_private_pss_sign(s->hash, s->hash, k->n, k->n_len, k->e, k->e_len,
+                  k->d, k->d_len, msg, msg_len, out, sl, salt, s->digest));
         }
         (void)gsec_wipe(salt, sizeof salt);
       } else {
-        result = gcert_from_gsec(gsec_rsa_private_pkcs1_v15_sign(s->hash, k->n, k->n_len, k->e,
-            k->e_len, k->d, k->d_len, msg, msg_len, out, sl));
+        result = gcert_from_gsec(k->rsa != NULL
+            ? gsec_rsa_private_key_pkcs1_v15_sign(k->rsa, s->hash, msg, msg_len, out, sl)
+            : gsec_rsa_private_pkcs1_v15_sign(s->hash, k->n, k->n_len, k->e, k->e_len, k->d,
+                k->d_len, msg, msg_len, out, sl));
       }
       if (result == GCERT_OK) {
         *out_len = sl;

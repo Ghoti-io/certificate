@@ -47,6 +47,14 @@
  * on either curve: 0x0403 is SHA-256 with a P-256 or a P-384 key. The other
  * schemes mean the same thing in both versions.
  *
+ * An RSA key that carries its CRT values (prime1 to coefficient, RFC 8017
+ * appendix A.1.2), as the files of OpenSSL and every common tool do, signs
+ * with them, which is several times faster than with the private exponent
+ * alone. Loading it checks that they are one key with the modulus and public
+ * exponent, and refuses it (::GCERT_ERR_MISMATCH) when they are not. A key
+ * that lacks them, or gives one as zero, signs with the private exponent. The
+ * private exponent is checked at load in either case.
+ *
  * A loaded key holds secret bytes. ::gcert_key_free wipes them. The key
  * object is not thread-safe to free while another thread signs; signing
  * with one key from several threads is.
