@@ -622,16 +622,12 @@ namespace {
 /* Counts what a build asks to have verified. */
 struct Asked {
   size_t calls = 0;
-  bool refuse_first = false;  /* say no to a question the first time only */
-  std::vector<std::pair<const void *, const void *>> seen;
+  bool refuse_one = false;  /* say no to the first call, the truth after it */
 
   static GCERT_Result sig(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer) {
     auto * a = static_cast<Asked *>(ctx);
     a->calls++;
-    std::pair<const void *, const void *> q(cert->der, signer->spki);
-    bool before = std::find(a->seen.begin(), a->seen.end(), q) != a->seen.end();
-    a->seen.push_back(q);
-    if (a->refuse_first && !before) {
+    if (a->refuse_one && a->calls == 1) {
       return GCERT_ERR_MISMATCH;
     }
     return gcert_x509_signed_by(cert, signer);
@@ -668,19 +664,30 @@ TEST(Chain, TheValidationAsksNothingTheSearchAlreadyDid) {
 }
 
 TEST(Chain, ARememberedRefusalStaysOne) {
-  /* The hook would say yes the second time it was asked. A build that asked
-   * again, or kept the question and not the answer, would accept. */
+  /* Two re-issues of i2 carry one key, so the search asks twice whether that
+   * key signed the leaf. The hook says no the first time and the truth after:
+   * a build that asked again, or kept the question and not the answer, would
+   * accept the second route. */
   Tree t;
   Store st;
   st.add(t.root);
   Pool p;
   p.add(t.i2);
+  pki::Spec again;
+  again.subject = "i2";
+  again.issuer = "i1";
+  again.subject_key = t.k2;
+  again.signer = t.k1;
+  again.ca = true;
+  again.serial = 9;
+  p.add(pki::issue(again));
   p.add(t.i1);
   Asked asked;
-  asked.refuse_first = true;
+  asked.refuse_one = true;
   GCERT_Chain c;
   EXPECT_EQ(counted(st, t.leaf, p, &asked, &c), GCERT_ERR_MISMATCH);
   EXPECT_EQ(c.failure, GCERT_CHAIN_BAD_SIGNATURE);
+  EXPECT_EQ(asked.calls, 1u);
 }
 
 TEST(Chain, ABadSignatureIsCheckedOnceAndStaysBad) {
