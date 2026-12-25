@@ -32,6 +32,7 @@
 #include <ghoti.io/security/secret.h>
 
 #include "../der/der_int.h"
+#include "../mldsa/mldsa_int.h"
 #include "pbes2.h"
 
 static const unsigned char OID_RSA[] = {
@@ -60,6 +61,10 @@ static void clear_out(GCERT_Pkcs8 * out) {
   out->d_len = 0;
   out->scalar = NULL;
   out->scalar_len = 0;
+  out->expanded = NULL;
+  out->expanded_len = 0;
+  out->pub = NULL;
+  out->pub_len = 0;
 }
 
 static GCERT_Result parse_rsa(const unsigned char * p, size_t n, GCERT_Pkcs8 * out) {
@@ -170,6 +175,84 @@ static GCERT_Result parse_ec(const unsigned char * p, size_t n, size_t want,
   return GCERT_OK;
 }
 
+/* RFC 9881 section 6: the privateKey of an ML-DSA key is one of
+ *   seed [0] IMPLICIT OCTET STRING (SIZE (32)),
+ *   expandedKey OCTET STRING,
+ *   both SEQUENCE { seed OCTET STRING, expandedKey OCTET STRING },
+ * told apart by the tag. Bytes with no tag around them are none of these. */
+static GCERT_Result parse_mldsa(const unsigned char * p, size_t n, const GCERT_MlDsa * m,
+    GCERT_Pkcs8 * out) {
+  GCERT_Der value;
+  GCERT_Der seed;
+  GCERT_Der expanded;
+  const unsigned char * cursor;
+  size_t left;
+  GCERT_Result result = gcert_der_tlv(p, n, &value);
+
+  if (result != GCERT_OK || value.total_len != n) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (gcert_der_is(&value, GCERT_DER_CONTEXT, 0, 0)) {
+    if (value.value_len != GSEC_MLDSA_SEED_LEN) {
+      return GCERT_ERR_CORRUPT;
+    }
+    out->scalar = value.value;
+    out->scalar_len = value.value_len;
+  } else if (gcert_der_is(&value, GCERT_DER_UNIVERSAL, 0, 4)) {
+    if (value.value_len != m->sk_len) {
+      return GCERT_ERR_CORRUPT;
+    }
+    out->expanded = value.value;
+    out->expanded_len = value.value_len;
+  } else if (gcert_der_is(&value, GCERT_DER_UNIVERSAL, 1, 16)) {
+    cursor = value.value;
+    left = value.value_len;
+    if (gcert_der_next(&cursor, &left, &seed) != GCERT_OK ||
+        !gcert_der_is(&seed, GCERT_DER_UNIVERSAL, 0, 4) ||
+        seed.value_len != GSEC_MLDSA_SEED_LEN ||
+        gcert_der_next(&cursor, &left, &expanded) != GCERT_OK ||
+        !gcert_der_is(&expanded, GCERT_DER_UNIVERSAL, 0, 4) ||
+        expanded.value_len != m->sk_len || left != 0) {
+      return GCERT_ERR_CORRUPT;
+    }
+    out->scalar = seed.value;
+    out->scalar_len = seed.value_len;
+    out->expanded = expanded.value;
+    out->expanded_len = expanded.value_len;
+  } else {
+    return GCERT_ERR_CORRUPT;
+  }
+  out->kind = m->pkcs8_kind;
+  return GCERT_OK;
+}
+
+/* What may follow an ML-DSA privateKey (RFC 5958 section 2): attributes [0],
+ * and in a version 2 structure the publicKey [1], which is read, since a key
+ * whose public half is not its own is not one to use. */
+static GCERT_Result parse_mldsa_tail(const unsigned char * cursor, size_t left, int version,
+    const GCERT_MlDsa * m, GCERT_Pkcs8 * out) {
+  GCERT_Der field;
+  int attributes = 0;
+
+  while (left != 0) {
+    if (gcert_der_next(&cursor, &left, &field) != GCERT_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
+    if (!attributes && out->pub == NULL &&
+        gcert_der_is(&field, GCERT_DER_CONTEXT, 1, 0)) {
+      attributes = 1;
+    } else if (version == 1 && out->pub == NULL &&
+        gcert_der_is(&field, GCERT_DER_CONTEXT, 0, 1) &&
+        field.value_len == m->pk_len + 1u && field.value[0] == 0) {
+      out->pub = field.value + 1;
+      out->pub_len = m->pk_len;
+    } else {
+      return GCERT_ERR_CORRUPT;
+    }
+  }
+  return GCERT_OK;
+}
+
 GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) {
   GCERT_Der seq;
   GCERT_Der field;
@@ -180,6 +263,8 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
   size_t left;
   const unsigned char * be;
   size_t be_len;
+  const GCERT_MlDsa * mldsa = NULL;
+  int version;
 
   if (out == NULL || (der == NULL && len != 0)) {
     return GCERT_ERR_INVALID;
@@ -210,6 +295,7 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
     clear_out(out);
     return GCERT_ERR_CORRUPT;
   }
+  version = be[0];
   result = gcert_der_next(&cursor, &left, &field);
   if (result != GCERT_OK || !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 1, 16)) {
     clear_out(out);
@@ -300,6 +386,22 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
       out->scalar_len = 32;
       out->kind = GCERT_PKCS8_ED25519;
       result = GCERT_OK;
+    } else if ((mldsa = gcert_mldsa_by_oid(&oid)) != NULL) {
+      /* RFC 9881 section 2: the parameters are absent. */
+      if (alg_left != 0) {
+        clear_out(out);
+        return GCERT_ERR_CORRUPT;
+      }
+      result = gcert_der_next(&cursor, &left, &field);
+      if (result != GCERT_OK || !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 4)) {
+        clear_out(out);
+        return GCERT_ERR_CORRUPT;
+      }
+      result = parse_mldsa(field.value, field.value_len, mldsa, out);
+      if (result == GCERT_OK) {
+        result = parse_mldsa_tail(cursor, left, version, mldsa, out);
+        left = 0;
+      }
     } else {
       clear_out(out);
       return GCERT_ERR_UNSUPPORTED;

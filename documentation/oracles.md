@@ -3,11 +3,14 @@
 The encodings this library implements are judged by something that is not
 this library. `make check-oracle` first checks that the image still produces
 the published SHA-256 of `abc`, which judges the oracle. It then has OpenSSL
-write a certificate (for RSA, P-256, P-384 and Ed25519), its PEM, an
+write a certificate (for RSA, P-256, P-384, Ed25519 and the three ML-DSA
+sets), its PEM, an
 unencrypted PKCS#8 key, a PBES2 key, a PBES1 key, a PKCS#12 archive, a CRL,
 and an OCSP response, and this library reads them. A difference fails the
 target. A comparison the probe skips is a failure, and an encoding with an
-outside judge that the probe never asks about is a failure.
+outside judge that the probe never asks about is a failure. It also has
+OpenSSL read and verify certificates this library issues, for every key kind
+and each of ML-DSA's three private-key forms.
 
 Past the encodings, `make check-oracle` runs differentials on populations it
 makes, and each has a short list of *declared* differences: a disagreement

@@ -27,8 +27,8 @@
  * `signature verify <cert.der> <scheme> <message> <signature>` prints `valid`
  * and exits 0, or `invalid` and exits 1. The scheme is one of rsa-pkcs1-sha256,
  * rsa-pkcs1-sha384, rsa-pkcs1-sha512, rsa-pss-sha256, rsa-pss-sha384,
- * rsa-pss-sha512, ecdsa-p256-sha256, ecdsa-p384-sha384 or ed25519, read as
- * TLS 1.3 reads them; or tls12-ecdsa-sha256, tls12-ecdsa-sha384 or
+ * rsa-pss-sha512, ecdsa-p256-sha256, ecdsa-p384-sha384, ed25519, mldsa44,
+ * mldsa65 or mldsa87, read as TLS 1.3 reads them; or tls12-ecdsa-sha256, tls12-ecdsa-sha384 or
  * tls12-ecdsa-sha512, ECDSA as TLS 1.2 reads it: the hash is the scheme's and
  * the key may be P-256 or P-384. `make check-oracle` has OpenSSL verify what
  * this signs and sign what this checks.
@@ -55,6 +55,9 @@ static const struct {
   {"ecdsa-p256-sha256", GCERT_SIG_ECDSA_P256_SHA256, 0},
   {"ecdsa-p384-sha384", GCERT_SIG_ECDSA_P384_SHA384, 0},
   {"ed25519", GCERT_SIG_ED25519, 0},
+  {"mldsa44", GCERT_SIG_MLDSA44, 0},
+  {"mldsa65", GCERT_SIG_MLDSA65, 0},
+  {"mldsa87", GCERT_SIG_MLDSA87, 0},
   {"tls12-ecdsa-sha256", GCERT_SIG_ECDSA_P256_SHA256, 1},
   {"tls12-ecdsa-sha384", GCERT_SIG_ECDSA_P384_SHA384, 1},
   {"tls12-ecdsa-sha512", GCERT_SIG_ECDSA_SHA512, 1},

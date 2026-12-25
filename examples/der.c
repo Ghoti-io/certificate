@@ -31,12 +31,13 @@
 #include <ghoti.io/certificate/macros.h>
 
 #include <ghoti.io/certificate/der.h>
+#include <ghoti.io/certificate/x509.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define DER_MAX 4096u
+#define DER_MAX GCERT_X509_DER_MAX
 
 static int nibble(char c) {
   if (c >= '0' && c <= '9') {
@@ -52,7 +53,7 @@ static int nibble(char c) {
 }
 
 int main(int argc, char ** argv) {
-  unsigned char buf[DER_MAX];
+  static unsigned char buf[DER_MAX];
   size_t n;
   size_t i;
   GCERT_Der view;

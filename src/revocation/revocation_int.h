@@ -52,15 +52,17 @@ typedef struct GCERT_RevUnread {
 
 /**
  * Every signature a check verifies, asked of the caller instead. Each
- * function answers 1 when @p signer's key verifies the signature and 0
- * otherwise, and may answer 0 without verifying (a budget spent), which the
- * check reads as a signature that does not verify.
+ * function answers ::GCERT_OK when @p signer's key verifies the signature,
+ * ::GCERT_ERR_OOM when there was no memory to find out, which ends the check
+ * with that result, and anything else otherwise. It may answer otherwise
+ * without verifying (a budget spent), which the check reads as a signature
+ * that does not verify.
  */
 typedef struct GCERT_RevHook {
   void * ctx;
-  int (*crl_sig)(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer);
-  int (*ocsp_sig)(void * ctx, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer);
-  int (*cert_sig)(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer);
+  GCERT_Result (*crl_sig)(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer);
+  GCERT_Result (*ocsp_sig)(void * ctx, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer);
+  GCERT_Result (*cert_sig)(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer);
   /* A CRL (complete or delta) that passed every step before the status
    * (RFC 5280 6.3.3 (a) to (j): issuer, scope, a signer accepted with its own
    * path, fresh, its entries usable, its signer's own status good) and so

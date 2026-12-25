@@ -512,7 +512,7 @@ GCERT_Result gcert_pkcs12_open(const void * der, size_t len, const void * passwo
   }
   iter_max = caps.max_pbe_iterations;
   memset(out, 0, sizeof *out);
-  if (len == 0 || len > GCERT_X509_DER_MAX) {
+  if (len == 0 || len > GCERT_PKCS12_DER_MAX) {
     return len == 0 ? GCERT_ERR_CORRUPT : GCERT_ERR_LIMIT;
   }
   result = gcert_pkcs12_bmp(password, password_len, bmp, &bmp_len);

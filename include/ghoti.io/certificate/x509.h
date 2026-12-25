@@ -95,6 +95,19 @@ extern "C" {
  */
 #define GCERT_X509_ECDSA 5u
 
+/**
+ * ML-DSA-44, ML-DSA-65 and ML-DSA-87 (FIPS 204), as keys and as signatures,
+ * encoded as RFC 9881 says. The public key is the standard's byte string,
+ * 1312, 1952 or 2592 bytes, and a signature 2420, 3309 or 4627. HashML-DSA,
+ * which RFC 9881 section 8.3 forbids in certificates, CRLs and OCSP, is not
+ * read.
+ */
+#define GCERT_X509_MLDSA44 6u
+/** See ::GCERT_X509_MLDSA44. */
+#define GCERT_X509_MLDSA65 7u
+/** See ::GCERT_X509_MLDSA44. */
+#define GCERT_X509_MLDSA87 8u
+
 /** extendedKeyUsage: anyExtendedKeyUsage. */
 #define GCERT_X509_EKU_ANY 0x01u
 
@@ -209,14 +222,14 @@ typedef struct GCERT_X509 {
   size_t subject_len;             ///< Length of @p subject.
   int64_t not_before;             ///< notBefore, as seconds since 1970-01-01 UTC.
   int64_t not_after;              ///< notAfter, in the same units.
-  uint32_t key;                   ///< Subject key kind: ::GCERT_X509_RSA, ::GCERT_X509_P256, ::GCERT_X509_P384 or ::GCERT_X509_ED25519.
+  uint32_t key;                   ///< Subject key kind: ::GCERT_X509_RSA, ::GCERT_X509_P256, ::GCERT_X509_P384, ::GCERT_X509_ED25519 or an ML-DSA one (::GCERT_X509_MLDSA44).
   const unsigned char * n;        ///< RSA modulus, when @p key is RSA.
   size_t n_len;                   ///< Length of @p n.
   const unsigned char * e;        ///< RSA public exponent, when @p key is RSA.
   size_t e_len;                   ///< Length of @p e.
-  const unsigned char * point;    ///< x then y for a curve key, or the 32-byte Ed25519 public key.
+  const unsigned char * point;    ///< x then y for a curve key, or the Ed25519 or ML-DSA public key.
   size_t point_len;               ///< Length of @p point.
-  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA or ::GCERT_X509_ED25519.
+  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519 or an ML-DSA one (::GCERT_X509_MLDSA44).
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
   const unsigned char * sig;      ///< The signature bits (for ECDSA, see @p ecdsa_raw).
   size_t sig_len;                 ///< Length of @p sig.
@@ -430,7 +443,14 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  *   still verifies them, which is how an old certificate is identified
  *   before being refused.
  * - **An RSA key below ::GCERT_X509_RSA_MIN_BITS** anywhere in the chain is
- *   ::GCERT_ERR_UNSUPPORTED.
+ *   ::GCERT_ERR_UNSUPPORTED. The three ML-DSA parameter sets are all
+ *   accepted: the weakest, ML-DSA-44, is in FIPS 204's security category 2.
+ * - **A keyUsage that RFC 9881 section 5 forbids for an ML-DSA key**, on any
+ *   certificate of the path, the anchor included, is ::GCERT_ERR_MISMATCH:
+ *   when the extension is present it must have at least one of
+ *   digitalSignature, nonRepudiation, keyCertSign and cRLSign, and none of
+ *   keyEncipherment, dataEncipherment, keyAgreement, encipherOnly and
+ *   decipherOnly. ::gcert_x509_parse reads such a certificate.
  * - **The anchor's own validity period** is checked, though RFC 5280 §6.1
  *   treats the anchor as trusted input whose dates are not examined. An
  *   expired root is a thing that happens, and accepting one silently is
@@ -953,17 +973,19 @@ typedef struct GCERT_X509_Tbs {
  * @brief The issuer's private key.
  *
  * @p hash selects the RSA digest. P-256 signs with SHA-256 and P-384 with
- * SHA-384. Ed25519 ignores @p hash. @p d is the private exponent, the
- * scalar, or the Ed25519 seed.
+ * SHA-384. Ed25519 and ML-DSA ignore @p hash. @p d is the private exponent,
+ * the scalar, the Ed25519 seed, or for ML-DSA either the 32-byte seed or the
+ * expanded private key of FIPS 204 (2560, 4032 or 4896 bytes). An ML-DSA
+ * signature is made with the empty context and with fresh randomness.
  */
 typedef struct GCERT_X509_Signer {
   uint32_t key;        ///< Issuer key kind, a ::GCERT_X509_RSA or other key constant.
-  uint32_t hash;       ///< RSA digest id; ignored for the curve and Ed25519 keys.
+  uint32_t hash;       ///< RSA digest id; ignored for the curve, Ed25519 and ML-DSA keys.
   const void * n;      ///< RSA modulus, when @p key is RSA.
   size_t n_len;        ///< Length of @p n.
   const void * e;      ///< RSA public exponent, when @p key is RSA.
   size_t e_len;        ///< Length of @p e.
-  const void * d;      ///< The private exponent, the scalar, or the Ed25519 seed.
+  const void * d;      ///< The private exponent, scalar, Ed25519 seed, or ML-DSA seed or expanded key.
   size_t d_len;        ///< Length of @p d.
 } GCERT_X509_Signer;
 
@@ -976,6 +998,9 @@ typedef struct GCERT_X509_Signer {
  * subject and authority key identifiers when theirs are; and then
  * @p tbs->extensions, as given. Nothing else is written.
  *
+ * A certificate with an ML-DSA subject key whose keyUsage RFC 9881 section 5
+ * forbids (see ::gcert_x509_path) is ::GCERT_ERR_INVALID.
+ *
  * The certificate is parsed with ::gcert_x509_parse before it is returned,
  * and a certificate that parse refuses is ::GCERT_ERR_INVALID with the
  * output wiped, whatever parse returned: a malformed extension, any
@@ -984,10 +1009,11 @@ typedef struct GCERT_X509_Signer {
  * ::GCERT_ERR_LIMIT or ::GCERT_ERR_UNSUPPORTED. So a result of ::GCERT_OK
  * always parses.
  *
- * @param out The certificate. Wiped on failure.
+ * @param out The certificate. Wiped on failure. ::GCERT_X509_DER_MAX bytes
+ *   holds any; one signed by ML-DSA-87 with an ML-DSA-87 key is about 7.5 KiB.
  * @param out_len Receives the certificate length.
- * @return ::GCERT_OK, ::GCERT_ERR_INVALID, ::GCERT_ERR_LIMIT, ::GCERT_ERR_IO,
- *   or ::GCERT_ERR_INTERNAL.
+ * @return ::GCERT_OK, ::GCERT_ERR_INVALID, ::GCERT_ERR_LIMIT, ::GCERT_ERR_OOM,
+ *   ::GCERT_ERR_IO, or ::GCERT_ERR_INTERNAL.
  */
 GCERT_API GCERT_Result gcert_x509_issue(const GCERT_X509_Tbs * tbs,
     const GCERT_X509_Signer * signer, void * out, size_t out_cap,

@@ -42,11 +42,12 @@ extern "C" {
 #endif
 
 /**
- * Did @p signer's key sign @p cert? 1 or 0; 0 also when the caller declined
- * to verify (a budget spent), which the search reads as a signature that does
- * not verify.
+ * Did @p signer's key sign @p cert? ::GCERT_OK when it did; ::GCERT_ERR_OOM
+ * when there was no memory to find out, which ends the search and is not an
+ * answer about the signature; anything else when it did not, the caller's
+ * declining to verify (a budget spent) included.
  */
-typedef int (*GCERT_ChainSigFn)(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer);
+typedef GCERT_Result (*GCERT_ChainSigFn)(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer);
 
 /* gcert_chain_build, with every signature asked of @p sig (NULL: verify
  * directly), which receives @p sig_ctx. */

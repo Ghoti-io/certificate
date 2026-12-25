@@ -25,7 +25,8 @@
  *
  * The one place the handshake and this library share a type. A caller loads
  * a key from a file once; the handshake asks it to sign a transcript with a
- * named scheme and never learns whether the key is RSA, ECDSA or Ed25519.
+ * named scheme and never learns whether the key is RSA, ECDSA, Ed25519 or
+ * ML-DSA.
  * The other direction is ::gcert_x509_verify_signature: a peer's
  * CertificateVerify is checked against the certificate's key by scheme, with
  * the key kind dispatched here.
@@ -86,11 +87,17 @@ typedef enum GCERT_SigScheme {
   GCERT_SIG_RSA_PSS_SHA256 = 0x0804,     ///< RSASSA-PSS (salt = digest length) with SHA-256; an RSA key.
   GCERT_SIG_RSA_PSS_SHA384 = 0x0805,     ///< RSASSA-PSS with SHA-384; an RSA key.
   GCERT_SIG_RSA_PSS_SHA512 = 0x0806,     ///< RSASSA-PSS with SHA-512; an RSA key.
-  GCERT_SIG_ED25519 = 0x0807             ///< Ed25519; an Ed25519 key.
+  GCERT_SIG_ED25519 = 0x0807,            ///< Ed25519; an Ed25519 key.
+  /** ML-DSA-44 (FIPS 204) with the empty context; an ML-DSA-44 key. TLS 1.3
+   * only: draft-ietf-tls-mldsa gives TLS 1.2 no such scheme, and the TLS 1.2
+   * functions refuse this and the two below. */
+  GCERT_SIG_MLDSA44 = 0x0904,
+  GCERT_SIG_MLDSA65 = 0x0905,            ///< ML-DSA-65; an ML-DSA-65 key. TLS 1.3 only.
+  GCERT_SIG_MLDSA87 = 0x0906             ///< ML-DSA-87; an ML-DSA-87 key. TLS 1.3 only.
 } GCERT_SigScheme;
 
-/** Largest signature ::gcert_key_sign produces, in bytes: a 4096-bit RSA modulus. */
-#define GCERT_SIG_MAX 512u
+/** Largest signature ::gcert_key_sign produces, in bytes: ML-DSA-87's. */
+#define GCERT_SIG_MAX 4627u
 
 /** @brief An opaque private key. Holds secret bytes; free it with ::gcert_key_free. */
 typedef struct GCERT_Key GCERT_Key;
@@ -105,6 +112,12 @@ typedef struct GCERT_Key GCERT_Key;
  * their own and are checked against their certificate by
  * ::gcert_key_matches. RSA moduli above 4096 bits and public exponents above
  * 8 bytes are ::GCERT_ERR_UNSUPPORTED.
+ *
+ * An ML-DSA key may hold its seed, its expanded private key, or both
+ * (RFC 9881 section 6). A seed is expanded here. An expanded key given with
+ * its seed must be the one the seed gives, and a public key carried in the
+ * file must be the key's own; a disagreement is ::GCERT_ERR_CORRUPT, as is an
+ * expanded key alone that is not a well-formed one.
  *
  * @param allocator NULL for cutil's default. Kept; it must outlive the key.
  * @param out Receives the key. Not NULL.
@@ -153,8 +166,8 @@ typedef struct GCERT_KeyPublic {
   size_t n_len;                  ///< Length of @p n; 0 for the others.
   const unsigned char * e;       ///< RSA public exponent, no leading zero bytes; NULL for the others.
   size_t e_len;                  ///< Length of @p e; 0 for the others.
-  const unsigned char * point;   ///< x then y for a curve key, or the 32-byte Ed25519 public key; NULL for RSA.
-  size_t point_len;              ///< Length of @p point: 64, 96 or 32; 0 for RSA.
+  const unsigned char * point;   ///< x then y for a curve key, or the Ed25519 or ML-DSA public key; NULL for RSA.
+  size_t point_len;              ///< Length of @p point: 64, 96, 32, or 1312, 1952 or 2592; 0 for RSA.
 } GCERT_KeyPublic;
 
 /**
@@ -190,7 +203,7 @@ GCERT_API int gcert_key_scheme_fits(GCERT_SigScheme scheme, uint32_t kind);
  * @brief Sign @p msg with @p scheme.
  *
  * ECDSA signatures are the DER ECDSA-Sig-Value TLS puts on the wire. RSA-PSS
- * draws its salt from the kernel generator.
+ * draws its salt, and ML-DSA its randomizer, from the kernel generator.
  *
  * @param out Signature. At most ::GCERT_SIG_MAX bytes; NULL only when
  *   @p cap is 0. Wiped on every failure but
@@ -198,7 +211,8 @@ GCERT_API int gcert_key_scheme_fits(GCERT_SigScheme scheme, uint32_t kind);
  * @param out_len Receives the length. Not NULL.
  * @return ::GCERT_OK; ::GCERT_ERR_UNSUPPORTED when @p scheme does not fit
  *   the key; ::GCERT_ERR_LIMIT when @p cap is too small; ::GCERT_ERR_IO when
- *   the generator failed; ::GCERT_ERR_INTERNAL; or ::GCERT_ERR_INVALID.
+ *   the generator failed; ::GCERT_ERR_OOM (ML-DSA allocates while it signs);
+ *   ::GCERT_ERR_INTERNAL; or ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_key_sign(const GCERT_Key * key, GCERT_SigScheme scheme,
     const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len);
@@ -213,7 +227,8 @@ GCERT_API GCERT_Result gcert_key_sign(const GCERT_Key * key, GCERT_SigScheme sch
  *
  * @return ::GCERT_OK; ::GCERT_ERR_MISMATCH when it does not verify;
  *   ::GCERT_ERR_UNSUPPORTED when @p scheme does not fit the certificate's
- *   key; or ::GCERT_ERR_INVALID.
+ *   key; ::GCERT_ERR_OOM, which says nothing about the signature; or
+ *   ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert,
     GCERT_SigScheme scheme, const void * msg, size_t msg_len, const void * sig,
@@ -232,7 +247,8 @@ GCERT_API GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert,
  * - SHA-224 (0x0301, 0x0302, 0x0303) and DSA (0x0402, 0x0502, 0x0602), which
  *   no TLS profile this library serves allows (RFC 8446 section 4.2.3 does not
  *   define them);
- * - the rsa_pss_pss schemes and Ed448, because this library reads neither key.
+ * - the rsa_pss_pss schemes and Ed448, because this library reads neither key;
+ * - the ML-DSA schemes, which are TLS 1.3 only.
  *
  * @return 1 if so, 0 if not.
  */

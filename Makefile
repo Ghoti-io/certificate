@@ -396,13 +396,25 @@ $(OBJ_DIR)/tests/%.o: tests/unit/%.cpp $(FLAGS_STAMP) | $(LIBVER_GEN)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(INCLUDE) -Itests -DGCERT_TEST_DATA=\"$(TEST_DATA)\" -c $< -MMD -MP -MF $(@:.o=.d) -o $@
 
+# testMldsa makes ML-DSA verification run out of memory: the linker sends the
+# library's calls through the test's wrappers. The symbol names carry security's
+# version namespace, so they are read from its header. Not on Windows, where
+# the calls go into a DLL and are not the linker's to redirect.
+ifneq ($(OS_NAME), Windows)
+MLDSA_HASH := \#
+MLDSA_WRAP = $(shell printf '%s\n' '$(MLDSA_HASH)include <ghoti.io/security/mldsa.h>' \
+    'wrap gsec_mldsa44_verify gsec_mldsa65_verify gsec_mldsa87_verify' \
+    | $(CC) $(INCLUDE) -E -P -x c - | sed -n 's/^wrap //p')
+TEST_WRAP_testMldsa = $(addprefix -Xlinker --wrap=,$(MLDSA_WRAP))
+endif
+
 define test-executable-rule
 TEST_OBJ_$1 := $(OBJ_DIR)/tests/$(basename $(notdir $1)).o
 
 $(APP_DIR)/$2$(EXE_EXTENSION): $$(TEST_OBJ_$1) $(TEST_HELPER_OBJ) \
 		$(APP_DIR)/$(STATIC_TARGET) | $(APP_DIR)/$(TARGET)
 	@mkdir -p $$(@D)
-	$(CXX) $(CXXFLAGS) -o $$@ $$(TEST_OBJ_$1) $(TEST_HELPER_OBJ) $(LDFLAGS) $(TEST_LDFLAGS) $(CERTLIBRARY) $(DEP_LIBS) $(TESTFLAGS)
+	$(CXX) $(CXXFLAGS) -o $$@ $$(TEST_OBJ_$1) $(TEST_HELPER_OBJ) $(LDFLAGS) $(TEST_LDFLAGS) $$(TEST_WRAP_$2) $(CERTLIBRARY) $(DEP_LIBS) $(TESTFLAGS)
 endef
 
 $(foreach pair,$(TEST_PAIRS),\
@@ -842,7 +854,7 @@ ASAN_TEST_OBJ_$1 := $(ASAN_OBJ_DIR)/tests/$(basename $(notdir $1)).o
 
 $(ASAN_APP_DIR)/$2$(EXE_EXTENSION): $$(ASAN_TEST_OBJ_$1) $(ASAN_ARCHIVE)
 	@mkdir -p $$(@D)
-	$(CXX) $(ASAN_CXXFLAGS) -o $$@ $$(ASAN_TEST_OBJ_$1) $(ASAN_LDFLAGS) $(ASAN_CERTLIBRARY) $(DEP_LIBS) $(TESTFLAGS)
+	$(CXX) $(ASAN_CXXFLAGS) -o $$@ $$(ASAN_TEST_OBJ_$1) $(ASAN_LDFLAGS) $$(TEST_WRAP_$2) $(ASAN_CERTLIBRARY) $(DEP_LIBS) $(TESTFLAGS)
 endef
 
 $(foreach pair,$(TEST_PAIRS),\
@@ -1045,12 +1057,14 @@ check-oracle: $(APP_DIR)/examples/x509$(EXE_EXTENSION) 		$(APP_DIR)/examples/pem
 		$(APP_DIR)/examples/names$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/chain$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/signature$(EXE_EXTENSION) \
+		$(APP_DIR)/examples/issue$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/revoke$(EXE_EXTENSION) \
 		$(APP_DIR)/testCrl$(EXE_EXTENSION) ## Fail if OpenSSL and this library disagree
 	@GHOTI_ORACLE_REQUIRED=1 		GCERT_X509_BIN="$(APP_DIR)/examples/x509$(EXE_EXTENSION)" 		GCERT_PEM_BIN="$(APP_DIR)/examples/pem$(EXE_EXTENSION)" 		GCERT_PKCS8_BIN="$(APP_DIR)/examples/pkcs8$(EXE_EXTENSION)" 		GCERT_PKCS12_BIN="$(APP_DIR)/examples/pkcs12$(EXE_EXTENSION)" 		GCERT_CRL_BIN="$(APP_DIR)/examples/crl$(EXE_EXTENSION)" 		GCERT_OCSP_BIN="$(APP_DIR)/examples/ocsp$(EXE_EXTENSION)" 		GCERT_DER_BIN="$(APP_DIR)/examples/der$(EXE_EXTENSION)" \
 		GCERT_NAMES_BIN="$(APP_DIR)/examples/names$(EXE_EXTENSION)" \
 		GCERT_CHAIN_BIN="$(APP_DIR)/examples/chain$(EXE_EXTENSION)" \
 		GCERT_SIGNATURE_BIN="$(APP_DIR)/examples/signature$(EXE_EXTENSION)" \
+		GCERT_ISSUE_BIN="$(APP_DIR)/examples/issue$(EXE_EXTENSION)" \
 		GCERT_REVOKE_BIN="$(APP_DIR)/examples/revoke$(EXE_EXTENSION)" \
 		GCERT_CRL_POPULATION_BIN="$(APP_DIR)/testCrl$(EXE_EXTENSION)" \
 				$(ORACLE_RUN) openssl -- python3 $(ORACLE)/openssl_kat.py

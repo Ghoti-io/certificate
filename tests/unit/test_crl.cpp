@@ -2310,15 +2310,15 @@ GCERT_RevHook counted_hook(Counted * c) {
   GCERT_RevHook h;
   std::memset(&h, 0, sizeof h);
   h.ctx = c;
-  h.crl_sig = [](void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer) -> int {
+  h.crl_sig = [](void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer) -> GCERT_Result {
     static_cast<Counted *>(ctx)->crl_sigs++;
-    return gcert_crl_signed_by(crl, signer) == GCERT_OK;
+    return gcert_crl_signed_by(crl, signer);
   };
-  h.ocsp_sig = [](void *, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer) -> int {
-    return gcert_ocsp_signed_by(ocsp, signer) == GCERT_OK;
+  h.ocsp_sig = [](void *, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer) -> GCERT_Result {
+    return gcert_ocsp_signed_by(ocsp, signer);
   };
-  h.cert_sig = [](void *, const GCERT_X509 * cert, const GCERT_X509 * signer) -> int {
-    return gcert_x509_signed_by(cert, signer) == GCERT_OK;
+  h.cert_sig = [](void *, const GCERT_X509 * cert, const GCERT_X509 * signer) -> GCERT_Result {
+    return gcert_x509_signed_by(cert, signer);
   };
   h.crl_used = [](void * ctx, const GCERT_Crl * crl, const GCERT_X509 *, int) {
     static_cast<Counted *>(ctx)->used.push_back(crl->this_update);

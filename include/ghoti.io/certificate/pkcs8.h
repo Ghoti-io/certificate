@@ -30,6 +30,14 @@
  *
  * RSA yields the modulus, the public exponent, and the private exponent.
  * P-256 and P-384 yield the scalar. Ed25519 yields the 32-byte seed.
+ *
+ * ML-DSA is read as RFC 9881 section 6 writes it, in any of its three forms:
+ * the 32-byte seed, the expanded private key, or both. Which of them a key
+ * holds shows in the result: @p scalar is the seed and @p expanded the
+ * expanded key, and one that is absent is NULL. The public key of an
+ * RFC 5958 version 2 structure, when there, is @p pub. Parsing does not
+ * check that the parts belong to one key; loading the key does
+ * (::gcert_key_from_pkcs8).
  */
 
 #ifndef GHOTI_IO_GCERT_PKCS8_H
@@ -57,6 +65,15 @@ extern "C" {
 /** Ed25519 seed, 32 bytes. */
 #define GCERT_PKCS8_ED25519 4u
 
+/** ML-DSA-44: a 32-byte seed, a 2560-byte expanded key, or both. */
+#define GCERT_PKCS8_MLDSA44 5u
+
+/** ML-DSA-65: a 32-byte seed, a 4032-byte expanded key, or both. */
+#define GCERT_PKCS8_MLDSA65 6u
+
+/** ML-DSA-87: a 32-byte seed, a 4896-byte expanded key, or both. */
+#define GCERT_PKCS8_MLDSA87 7u
+
 /**
  * @brief Key material viewed inside the PKCS#8 buffer.
  *
@@ -71,8 +88,12 @@ typedef struct GCERT_Pkcs8 {
   size_t e_len;                   ///< Length of @p e.
   const unsigned char * d;        ///< RSA private exponent.
   size_t d_len;                   ///< Length of @p d.
-  const unsigned char * scalar;   ///< Elliptic-curve scalar or Ed25519 seed.
+  const unsigned char * scalar;   ///< Elliptic-curve scalar, or Ed25519 or ML-DSA seed.
   size_t scalar_len;              ///< Length of @p scalar.
+  const unsigned char * expanded; ///< ML-DSA expanded private key.
+  size_t expanded_len;            ///< Length of @p expanded.
+  const unsigned char * pub;      ///< ML-DSA public key, when the file carries it.
+  size_t pub_len;                 ///< Length of @p pub.
 } GCERT_Pkcs8;
 
 /**

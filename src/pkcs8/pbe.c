@@ -42,7 +42,9 @@
 
 #include <string.h>
 
-#define CT_MAX 65536u
+/* The largest ciphertext: a whole PKCS#12 bag of certificates, which with
+ * ML-DSA's keys and signatures passes 64 KiB at eight certificates. */
+#define CT_MAX 131072u
 #define SALT_MAX 128u
 #define BMP_MAX 514u
 

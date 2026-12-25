@@ -44,6 +44,7 @@
 #include "../chain/chain_int.h"
 #include "../x509/crl_int.h"
 #include "../x509/ocsp_int.h"
+#include "../x509/signed.h"
 #include "revocation_int.h"
 
 #include <stdint.h>
@@ -825,9 +826,16 @@ static int signed_by(Ctx * c, size_t i, const GCERT_X509 * x) {
   Memo * m = &c->memo[i];
   if (m->sig_by != x) {
     uint32_t before = refused(c);
+    GCERT_Result r = c->hook != NULL ? c->hook->crl_sig(c->hook->ctx, c->crls[i].crl, x)
+                                     : gcert_crl_signed_by(c->crls[i].crl, x);
+    if (r == GCERT_ERR_OOM) {
+      c->error = r;  /* no answer about this key: none is remembered */
+      m->sig_by = NULL;
+      m->sig_refused = 0;
+      return 0;
+    }
     m->sig_by = x;
-    m->sig_ok = c->hook != NULL ? c->hook->crl_sig(c->hook->ctx, c->crls[i].crl, x)
-                                : gcert_crl_signed_by(c->crls[i].crl, x) == GCERT_OK;
+    m->sig_ok = r == GCERT_OK;
     m->sig_refused = refused(c) != before;
   }
   return m->sig_ok;
@@ -2185,27 +2193,28 @@ static int in_force(const GCERT_X509 * c, int64_t now, int64_t skew) {
 }
 
 /* Did @p signer's key sign @p ocsp, asked of @p hook when there is one. */
-static int ocsp_sig(const GCERT_RevHook * hook, const GCERT_Ocsp * ocsp,
+static GCERT_Result ocsp_sig(const GCERT_RevHook * hook, const GCERT_Ocsp * ocsp,
     const GCERT_X509 * signer) {
   return hook != NULL ? hook->ocsp_sig(hook->ctx, ocsp, signer)
-                      : gcert_ocsp_signed_by(ocsp, signer) == GCERT_OK;
+                      : gcert_ocsp_signed_by(ocsp, signer);
 }
 
 /* RFC 6960 4.2.2.2, the third criterion: issued directly by the CA that
  * issued the certificate in question, for OCSP signing; and in force @p at.
- * The signature is checked last, so that a certificate that fails a cheaper
- * test costs no verification. */
-static int delegated_ok(const GCERT_X509 * r, const GCERT_X509 * issuer, int64_t at,
+ * ::GCERT_OK when it is such a certificate, ::GCERT_ERR_OOM when that could
+ * not be found out. The signature is checked last, so that a certificate that
+ * fails a cheaper test costs no verification. */
+static GCERT_Result delegated_ok(const GCERT_X509 * r, const GCERT_X509 * issuer, int64_t at,
     int64_t skew, const GCERT_RevHook * hook) {
   if (r->tbs == NULL || r->issuer == NULL ||
       !gcert_dn_same(r->issuer, r->issuer_len, issuer->subject, issuer->subject_len) ||
       !r->eku_set || (r->eku & GCERT_X509_EKU_OCSP_SIGNING) == 0 ||
       (r->key_usage_set && (r->key_usage & GCERT_X509_KU_DIGITAL_SIGNATURE) == 0) ||
-      !in_force(r, at, skew)) {
-    return 0;
+      gcert_x509_usage_fits_key(r) != GCERT_OK || !in_force(r, at, skew)) {
+    return GCERT_ERR_MISMATCH;
   }
   return hook != NULL ? hook->cert_sig(hook->ctx, r, issuer)
-                      : gcert_x509_signed_by(r, issuer) == GCERT_OK;
+                      : gcert_x509_signed_by(r, issuer);
 }
 
 static int same_tbs(const GCERT_X509 * a, const GCERT_X509 * b) {
@@ -2225,6 +2234,7 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
   int qualified = 0;
   int cannot_sign = 0;
   int named;
+  GCERT_Result made;
   size_t i;
 
   *signer = NULL;
@@ -2243,7 +2253,11 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
       continue;
     }
     qualified = 1;
-    if (ocsp_sig(hook, ocsp, lr->responder)) {
+    made = ocsp_sig(hook, ocsp, lr->responder);
+    if (made == GCERT_ERR_OOM) {
+      return made;
+    }
+    if (made == GCERT_OK) {
       *signer = lr->responder;
       *kind = GCERT_OCSP_SIGNER_LOCAL;
       return GCERT_OK;
@@ -2258,7 +2272,11 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
       cannot_sign = 1;
     } else {
       qualified = 1;
-      if (ocsp_sig(hook, ocsp, issuer)) {
+      made = ocsp_sig(hook, ocsp, issuer);
+      if (made == GCERT_ERR_OOM) {
+        return made;
+      }
+      if (made == GCERT_OK) {
         *signer = issuer;
         *kind = GCERT_OCSP_SIGNER_ISSUER;
         return GCERT_OK;
@@ -2270,13 +2288,19 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
     if (named < 0) {
       return GCERT_ERR_INTERNAL;
     }
-    if (named && delegated_ok(opt->responder, issuer, at, p->clock_skew, hook)) {
+    made = named ? delegated_ok(opt->responder, issuer, at, p->clock_skew, hook)
+                 : GCERT_ERR_MISMATCH;
+    if (made == GCERT_OK) {
       qualified = 1;
-      if (ocsp_sig(hook, ocsp, opt->responder)) {
+      made = ocsp_sig(hook, ocsp, opt->responder);
+      if (made == GCERT_OK) {
         *signer = opt->responder;
         *kind = GCERT_OCSP_SIGNER_DELEGATED;
         return GCERT_OK;
       }
+    }
+    if (made == GCERT_ERR_OOM) {
+      return made;
     }
   }
   {
@@ -2301,13 +2325,19 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
         if (named < 0) {
           return GCERT_ERR_INTERNAL;
         }
-        if (named && delegated_ok(held, issuer, at, p->clock_skew, hook)) {
+        made = named ? delegated_ok(held, issuer, at, p->clock_skew, hook)
+                     : GCERT_ERR_MISMATCH;
+        if (made == GCERT_OK) {
           qualified = 1;
-          if (ocsp_sig(hook, ocsp, held)) {
+          made = ocsp_sig(hook, ocsp, held);
+          if (made == GCERT_OK) {
             *signer = held;
             *kind = GCERT_OCSP_SIGNER_DELEGATED;
             return GCERT_OK;
           }
+        }
+        if (made == GCERT_ERR_OOM) {
+          return made;
         }
       }
       cursor += one.total_len;
@@ -2582,7 +2612,8 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   }
   if (result != GCERT_OK) {
     unusable(out, GCERT_REVOCATION_MALFORMED);
-    return result == GCERT_ERR_LIMIT || result == GCERT_ERR_INTERNAL ? result : GCERT_OK;
+    return result == GCERT_ERR_LIMIT || result == GCERT_ERR_INTERNAL ||
+        result == GCERT_ERR_OOM ? result : GCERT_OK;
   }
   if (signer == NULL) {
     if (hook != NULL && hook->refused != NULL && *hook->refused != before) {

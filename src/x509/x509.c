@@ -37,6 +37,7 @@
 
 #include "../chain/chain_int.h"
 #include "../der/der_int.h"
+#include "../mldsa/mldsa_int.h"
 #include "../names/dn_int.h"
 #include "constraints_int.h"
 #include "extensions_int.h"
@@ -256,6 +257,20 @@ static GCERT_Result parse_spki(const GCERT_Der * spki, GCERT_X509 * out) {
       out->point_len = 32;
       out->key = GCERT_X509_ED25519;
       return GCERT_OK;
+    }
+    {
+      /* RFC 9881 section 4: the parameters are absent, and the BIT STRING is
+       * the raw public key, with nothing around it. */
+      const GCERT_MlDsa * m = gcert_mldsa_by_oid(&oid);
+      if (m != NULL) {
+        if (alg_left != 0 || bits_len != m->pk_len) {
+          return GCERT_ERR_CORRUPT;
+        }
+        out->point = bits;
+        out->point_len = m->pk_len;
+        out->key = m->kind;
+        return GCERT_OK;
+      }
     }
   }
   return GCERT_ERR_UNSUPPORTED;
@@ -936,16 +951,11 @@ GCERT_Result gcert_x509_parse(const void * der, size_t len, GCERT_X509 * out) {
     clear_cert(out);
     return result != GCERT_OK ? result : GCERT_ERR_CORRUPT;
   }
-  if (out->sig_key == GCERT_X509_RSA || out->sig_key == GCERT_X509_ED25519) {
-    out->sig = bits;
-    out->sig_len = bits_len;
-  } else {
-    result = x509_sig_bits(out->sig_key, bits, bits_len, &out->sig, &out->sig_len,
-        out->ecdsa_raw);
-    if (result != GCERT_OK) {
-      clear_cert(out);
-      return result;
-    }
+  result = x509_sig_bits(out->sig_key, bits, bits_len, &out->sig, &out->sig_len,
+      out->ecdsa_raw);
+  if (result != GCERT_OK) {
+    clear_cert(out);
+    return result;
   }
   out->der = (const unsigned char *)der;
   out->der_len = len;
@@ -1013,6 +1023,22 @@ static GCERT_Result key_big_enough(const GCERT_X509 * cert) {
   return GCERT_OK;
 }
 
+/* RFC 9881 section 5: what the keyUsage of a certificate with an ML-DSA key
+ * may and must say, when the extension is present. A signature key that also
+ * claims to encipher or agree keys is misissued, and is not trusted. */
+GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert) {
+  unsigned sign = GCERT_X509_KU_DIGITAL_SIGNATURE | GCERT_X509_KU_CONTENT_COMMITMENT |
+      GCERT_X509_KU_KEY_CERT_SIGN | GCERT_X509_KU_CRL_SIGN;
+  unsigned other = GCERT_X509_KU_KEY_ENCIPHERMENT | GCERT_X509_KU_DATA_ENCIPHERMENT |
+      GCERT_X509_KU_KEY_AGREEMENT | GCERT_X509_KU_ENCIPHER_ONLY |
+      GCERT_X509_KU_DECIPHER_ONLY;
+  if (gcert_mldsa_by_kind(cert->key) == NULL || !cert->key_usage_set) {
+    return GCERT_OK;
+  }
+  return (cert->key_usage & sign) != 0 && (cert->key_usage & other) == 0
+      ? GCERT_OK : GCERT_ERR_MISMATCH;
+}
+
 static GCERT_Result check_link(const GCERT_X509 * cert, const GCERT_X509 * parent,
     int64_t unix_time, const GCERT_X509 * const * prior, size_t prior_n,
     int require_ca, int constrained, GCERT_ChainSigFn sig, void * sig_ctx) {
@@ -1030,8 +1056,17 @@ static GCERT_Result check_link(const GCERT_X509 * cert, const GCERT_X509 * paren
   if (result != GCERT_OK) {
     return result;
   }
+  result = gcert_x509_usage_fits_key(cert);
+  if (result != GCERT_OK) {
+    return result;
+  }
   if (sig != NULL) {
-    result = sig(sig_ctx, cert, parent) ? GCERT_OK : GCERT_ERR_MISMATCH;
+    /* Anything but a verified signature refuses the link, and only running
+     * out of memory is told apart: that says nothing about the signature. */
+    result = sig(sig_ctx, cert, parent);
+    if (result != GCERT_OK && result != GCERT_ERR_OOM) {
+      result = GCERT_ERR_MISMATCH;
+    }
   } else {
     result = gcert_x509_signed_by(cert, parent);
   }
@@ -1143,6 +1178,10 @@ GCERT_Result gcert_x509_path_sig(const void * leaf, size_t leaf_len, const void 
     return GCERT_ERR_MISMATCH;
   }
   result = key_big_enough(&trust);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  result = gcert_x509_usage_fits_key(&trust);
   if (result != GCERT_OK) {
     return result;
   }

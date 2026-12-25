@@ -115,7 +115,9 @@ includes every one of them.
 | Read an OCSP response, or build the request for one | [`ocsp.h`](include/ghoti.io/certificate/ocsp.h) | `gcert_ocsp_parse()`, `gcert_ocsp_request_build()` |
 | Walk raw DER | [`der.h`](include/ghoti.io/certificate/der.h) | `gcert_der_tlv()` |
 
-Keys can be RSA (up to 4096 bits), P-256, P-384 or Ed25519.
+Keys can be RSA (up to 4096 bits), P-256, P-384, Ed25519, or ML-DSA-44, -65
+or -87 (FIPS 204, encoded as RFC 9881 says), in certificates, CRLs, OCSP
+responses and private-key files alike.
 
 ## More examples
 

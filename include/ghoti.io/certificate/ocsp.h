@@ -90,7 +90,7 @@ extern "C" {
 typedef struct GCERT_Ocsp {
   const unsigned char * tbs;      ///< The signed ResponseData, header included.
   size_t tbs_len;                 ///< Length of @p tbs.
-  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA or ::GCERT_X509_ED25519.
+  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519 or an ML-DSA one (::GCERT_X509_MLDSA44).
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
   const unsigned char * sig;      ///< The signature bits (for ECDSA, see @p ecdsa_raw).
   size_t sig_len;                 ///< Length of @p sig.

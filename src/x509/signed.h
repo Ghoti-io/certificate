@@ -33,11 +33,22 @@
 #include <ghoti.io/certificate/der.h>
 #include <ghoti.io/certificate/x509.h>
 
+#include "../mldsa/mldsa_int.h"
+
 GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash);
 
 GCERT_Result x509_sig_bits(uint32_t key, const unsigned char * bits,
     size_t bits_len, const unsigned char ** sig, size_t * sig_len,
     unsigned char raw[96]);
+
+/* Verify @p sig over @p msg under the public key of set @p m, with the empty
+ * context. ::GCERT_OK, ::GCERT_ERR_MISMATCH, or ::GCERT_ERR_OOM. */
+GCERT_Result x509_mldsa_verify(const GCERT_MlDsa * m, const unsigned char * pk,
+    size_t pk_len, const void * msg, size_t msg_len, const void * sig, size_t sig_len);
+
+/* ::GCERT_ERR_MISMATCH when @p cert has an ML-DSA key and a keyUsage that
+ * RFC 9881 section 5 forbids for one; ::GCERT_OK otherwise. */
+GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert);
 
 GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash, const unsigned char * sig,
     size_t sig_len, const unsigned char * tbs, size_t tbs_len,

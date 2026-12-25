@@ -238,7 +238,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     revocation_agrees(data, size, &cert);
     /* sig is the exception the header names: an ECDSA signature is copied
      * into the result, so it points at cert, not at data. */
-    if (cert.sig_key == GCERT_X509_RSA || cert.sig_key == GCERT_X509_ED25519) {
+    if (cert.sig_key != GCERT_X509_ECDSA) {
       inside(data, size, cert.sig, cert.sig_len);
     }
   }

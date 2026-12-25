@@ -256,29 +256,34 @@ static int memo_key(const GCERT_X509 * signer, unsigned char key[32]) {
 
 /* @p verify is the verification itself, run only when nothing is remembered
  * and the budget allows. */
-static int rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer, int (*verify)(Rec *,
-    const GCERT_X509 *)) {
+static GCERT_Result rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer,
+    GCERT_Result (*verify)(Rec *, const GCERT_X509 *)) {
   unsigned char key[32];
   int have_key = memo_key(signer, key);
   int ok = 0;
+  GCERT_Result made;
   size_t i;
   if (have_key) {
     if (rec->entry != NULL) {
       if (gcert_revstore_memo_get(c->in->store, rec->entry, key, c->now, &ok)) {
-        return ok;
+        return ok ? GCERT_OK : GCERT_ERR_MISMATCH;
       }
     } else {
       for (i = 0; i < rec->memo_count; i++) {
         if (gcert_der_eq(rec->memo[i].key, 32, key, 32)) {
-          return rec->memo[i].ok;
+          return rec->memo[i].ok ? GCERT_OK : GCERT_ERR_MISMATCH;
         }
       }
     }
   }
   if (!spend(c, rec->origin)) {
-    return 0;
+    return GCERT_ERR_MISMATCH;
   }
-  ok = verify(rec, signer);
+  made = verify(rec, signer);
+  if (made == GCERT_ERR_OOM) {
+    return made;  /* nothing was learned, so nothing is remembered */
+  }
+  ok = made == GCERT_OK;
   if (have_key) {
     if (rec->entry != NULL) {
       gcert_revstore_memo_put(c->in->store, rec->entry, key, ok, c->now);
@@ -291,27 +296,28 @@ static int rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer, int (*verify)(
       rec->memo_count++;
     }
   }
-  return ok;
+  return ok ? GCERT_OK : GCERT_ERR_MISMATCH;
 }
 
-static int verify_crl(Rec * rec, const GCERT_X509 * signer) {
-  return gcert_crl_signed_by(&rec->crl, signer) == GCERT_OK;
+static GCERT_Result verify_crl(Rec * rec, const GCERT_X509 * signer) {
+  return gcert_crl_signed_by(&rec->crl, signer);
 }
 
-static int verify_ocsp(Rec * rec, const GCERT_X509 * signer) {
-  return gcert_ocsp_signed_by(&rec->ocsp, signer) == GCERT_OK;
+static GCERT_Result verify_ocsp(Rec * rec, const GCERT_X509 * signer) {
+  return gcert_ocsp_signed_by(&rec->ocsp, signer);
 }
 
-static int hook_crl(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer) {
+static GCERT_Result hook_crl(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * signer) {
   return rec_sig((Ctx *)ctx, rec_of(crl, offsetof(Rec, crl)), signer, verify_crl);
 }
 
-static int hook_ocsp(void * ctx, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer) {
+static GCERT_Result hook_ocsp(void * ctx, const GCERT_Ocsp * ocsp, const GCERT_X509 * signer) {
   return rec_sig((Ctx *)ctx, rec_of(ocsp, offsetof(Rec, ocsp)), signer, verify_ocsp);
 }
 
-static int hook_cert(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer) {
+static GCERT_Result hook_cert(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * signer) {
   Ctx * c = (Ctx *)ctx;
+  GCERT_Result made;
   CertMemo m;
   int have = cert->der != NULL && memo_key(signer, m.key) &&
       gsec_sha256(cert->der, cert->der_len, m.cert) == GSEC_OK;
@@ -320,14 +326,18 @@ static int hook_cert(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * sig
     for (i = 0; i < c->cmemo_count; i++) {
       if (gcert_der_eq(c->cmemo[i].cert, 32, m.cert, 32) &&
           gcert_der_eq(c->cmemo[i].key, 32, m.key, 32)) {
-        return c->cmemo[i].ok;
+        return c->cmemo[i].ok ? GCERT_OK : GCERT_ERR_MISMATCH;
       }
     }
   }
   if (!spend(c, c->reading)) {
-    return 0;
+    return GCERT_ERR_MISMATCH;
   }
-  m.ok = gcert_x509_signed_by(cert, signer) == GCERT_OK;
+  made = gcert_x509_signed_by(cert, signer);
+  if (made == GCERT_ERR_OOM) {
+    return made;
+  }
+  m.ok = made == GCERT_OK;
   if (have) {
     /* Every new entry cost one verification, so the budget bounds the
      * table. Out of memory, the answer is only not remembered. */
@@ -347,7 +357,7 @@ static int hook_cert(void * ctx, const GCERT_X509 * cert, const GCERT_X509 * sig
       c->cmemo[c->cmemo_count++] = m;
     }
   }
-  return m.ok;
+  return m.ok ? GCERT_OK : GCERT_ERR_MISMATCH;
 }
 
 /* Does the store know of newer evidence than this, which is its own? */

@@ -27,6 +27,10 @@
 
 #include <ghoti.io/certificate/macros.h>
 #include "../core/sec_result.h"
+#include "../mldsa/mldsa_int.h"
+#include "signed.h"
+
+#include <ghoti.io/certificate/allocator.h>
 
 #include <ghoti.io/security/ecdsa_p256.h>
 #include <ghoti.io/security/ecdsa_p384.h>
@@ -37,16 +41,18 @@
 
 #include <string.h>
 
-#define ISSUE_MAX 8192u
-
+/* The one buffer a certificate is composed in. A value is written where it
+ * stays: its contents first, between open_tlv() and close_tlv(), which puts
+ * the tag and length in front of them. So a key or a signature of any size is
+ * copied once, and nothing is held on the stack. */
 typedef struct {
-  unsigned char b[ISSUE_MAX];
+  unsigned char * b;  /* GCERT_X509_DER_MAX bytes: no parser reads more */
   size_t n;
-  int bad;
+  int bad;            /* it did not fit, or a field cannot be written */
 } Buf;
 
 static void add(Buf * o, const void * p, size_t n) {
-  if (o->bad || o->n + n > ISSUE_MAX) {
+  if (o->bad || n > GCERT_X509_DER_MAX - o->n) {
     o->bad = 1;
     return;
   }
@@ -56,35 +62,65 @@ static void add(Buf * o, const void * p, size_t n) {
   o->n += n;
 }
 
-static void add_len(Buf * o, size_t n) {
-  unsigned char h[3];
+static void add_byte(Buf * o, unsigned char byte) {
+  add(o, &byte, 1);
+}
 
+/* The tag and definite length for @p n bytes of contents; the header's size. */
+static size_t tlv_header(unsigned char h[4], unsigned char tag, size_t n) {
+  h[0] = tag;
   if (n < 128u) {
-    h[0] = (unsigned char)n;
-    add(o, h, 1);
-  } else if (n < 256u) {
-    h[0] = 0x81;
     h[1] = (unsigned char)n;
-    add(o, h, 2);
-  } else {
-    h[0] = 0x82;
-    h[1] = (unsigned char)(n >> 8);
-    h[2] = (unsigned char)n;
-    add(o, h, 3);
+    return 2;
   }
+  if (n < 256u) {
+    h[1] = 0x81;
+    h[2] = (unsigned char)n;
+    return 3;
+  }
+  h[1] = 0x82;
+  h[2] = (unsigned char)(n >> 8);
+  h[3] = (unsigned char)n;
+  return 4;
+}
+
+static size_t open_tlv(const Buf * o) {
+  return o->n;
+}
+
+/* Make everything written since @p mark the contents of a @p tag value. */
+static void close_tlv(Buf * o, size_t mark, unsigned char tag) {
+  unsigned char h[4] = {0};
+  size_t n;
+  size_t size;
+
+  if (o->bad) {
+    return;
+  }
+  n = o->n - mark;
+  size = tlv_header(h, tag, n);
+  if (n > 0xffffu || size > GCERT_X509_DER_MAX - o->n) {
+    o->bad = 1;
+    return;
+  }
+  memmove(o->b + mark + size, o->b + mark, n);
+  memcpy(o->b + mark, h, size);
+  o->n += size;
 }
 
 static void add_tlv(Buf * o, unsigned char tag, const void * p, size_t n) {
-  unsigned char t = tag;
-  add(o, &t, 1);
-  add_len(o, n);
+  unsigned char h[4] = {0};
+  if (n > 0xffffu) {
+    o->bad = 1;
+    return;
+  }
+  add(o, h, tlv_header(h, tag, n));
   add(o, p, n);
 }
 
 static void add_uint(Buf * o, const unsigned char * be, size_t n) {
   size_t i = 0;
   unsigned char zero = 0;
-  unsigned char tag = 0x02;
 
   while (i < n && be[i] == 0) {
     i++;
@@ -94,21 +130,13 @@ static void add_uint(Buf * o, const unsigned char * be, size_t n) {
     return;
   }
   if ((be[i] & 0x80u) != 0) {
-    add(o, &tag, 1);
-    add_len(o, n - i + 1u);
+    size_t mark = open_tlv(o);
     add(o, &zero, 1);
     add(o, be + i, n - i);
+    close_tlv(o, mark, 0x02);
     return;
   }
   add_tlv(o, 0x02, be + i, n - i);
-}
-
-static void add_seq(Buf * o, const Buf * inner) {
-  if (inner->bad) {
-    o->bad = 1;
-    return;
-  }
-  add_tlv(o, 0x30, inner->b, inner->n);
 }
 
 static void two_digits(unsigned char * p, int v) {
@@ -187,10 +215,6 @@ static void add_oid(Buf * o, const unsigned char * oid, size_t n) {
   add_tlv(o, 0x06, oid, n);
 }
 
-static void add_alg(Buf * o, const unsigned char * alg, size_t n) {
-  add(o, alg, n);
-}
-
 static const unsigned char ALG_ECDSA_SHA256[] = {
   0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02
 };
@@ -249,7 +273,13 @@ static int alg_for(const GCERT_X509_Signer * signer, const unsigned char ** alg,
     return 1;
   }
   if (signer->key != GCERT_X509_RSA) {
-    return 0;
+    const GCERT_MlDsa * m = gcert_mldsa_by_kind(signer->key);
+    if (m == NULL) {
+      return 0;
+    }
+    *alg = m->alg;
+    *alg_len = sizeof m->alg;
+    return 1;
   }
   if (signer->hash == GSEC_RSA_SHA256) {
     *alg = ALG_RSA_SHA256;
@@ -267,12 +297,10 @@ static int alg_for(const GCERT_X509_Signer * signer, const unsigned char ** alg,
 }
 
 static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
-  Buf alg;
-  Buf seq;
-  unsigned char bits[1u + 96u + 1u];
+  const GCERT_MlDsa * mldsa = gcert_mldsa_by_kind(tbs->subject_key);
+  size_t spki = open_tlv(o);
+  size_t mark;
 
-  memset(&alg, 0, sizeof alg);
-  memset(&seq, 0, sizeof seq);
   if (tbs->subject_key == GCERT_X509_P256 || tbs->subject_key == GCERT_X509_P384) {
     size_t want = tbs->subject_key == GCERT_X509_P256 ? 32u : 48u;
     const unsigned char * curve = want == 32u ? OID_P256 : OID_P384;
@@ -281,94 +309,94 @@ static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
       o->bad = 1;
       return;
     }
-    add_oid(&alg, OID_EC, sizeof OID_EC);
-    add_oid(&alg, curve, curve_len);
-    add_seq(&seq, &alg);
-    bits[0] = 0x00;
-    bits[1] = 0x04;
-    memcpy(bits + 2, tbs->point, tbs->point_len);
-    add_tlv(&seq, 0x03, bits, 2u + tbs->point_len);
-  } else if (tbs->subject_key == GCERT_X509_ED25519) {
-    if (tbs->point == NULL || tbs->point_len != 32u) {
+    mark = open_tlv(o);
+    add_oid(o, OID_EC, sizeof OID_EC);
+    add_oid(o, curve, curve_len);
+    close_tlv(o, mark, 0x30);
+    mark = open_tlv(o);
+    add_byte(o, 0x00);
+    add_byte(o, 0x04);
+    add(o, tbs->point, tbs->point_len);
+    close_tlv(o, mark, 0x03);
+  } else if (tbs->subject_key == GCERT_X509_ED25519 || mldsa != NULL) {
+    size_t want = mldsa != NULL ? mldsa->pk_len : 32u;
+    if (tbs->point == NULL || tbs->point_len != want) {
       o->bad = 1;
       return;
     }
-    add_oid(&alg, OID_ED25519, sizeof OID_ED25519);
-    add_seq(&seq, &alg);
-    bits[0] = 0x00;
-    memcpy(bits + 1, tbs->point, 32);
-    add_tlv(&seq, 0x03, bits, 33);
+    if (mldsa != NULL) {
+      add(o, mldsa->alg, sizeof mldsa->alg);
+    } else {
+      mark = open_tlv(o);
+      add_oid(o, OID_ED25519, sizeof OID_ED25519);
+      close_tlv(o, mark, 0x30);
+    }
+    mark = open_tlv(o);
+    add_byte(o, 0x00);
+    add(o, tbs->point, want);
+    close_tlv(o, mark, 0x03);
   } else if (tbs->subject_key == GCERT_X509_RSA) {
+    size_t key;
     if (tbs->n == NULL || tbs->e == NULL || tbs->n_len == 0 || tbs->e_len == 0 ||
         tbs->n_len > 512u) {
       o->bad = 1;
       return;
     }
+    mark = open_tlv(o);
+    add_oid(o, OID_RSA, sizeof OID_RSA);
+    add(o, NULL_TLV, sizeof NULL_TLV);
+    close_tlv(o, mark, 0x30);
+    mark = open_tlv(o);
+    add_byte(o, 0x00);
+    key = open_tlv(o);
+    add_uint(o, tbs->n, tbs->n_len);
+    add_uint(o, tbs->e, tbs->e_len);
+    close_tlv(o, key, 0x30);
+    close_tlv(o, mark, 0x03);
   } else {
     o->bad = 1;
     return;
   }
-  if (tbs->subject_key == GCERT_X509_RSA) {
-    Buf alg_only;
-    Buf key;
-    Buf spki;
-    Buf bitsb;
-    memset(&alg_only, 0, sizeof alg_only);
-    memset(&key, 0, sizeof key);
-    memset(&spki, 0, sizeof spki);
-    memset(&bitsb, 0, sizeof bitsb);
-    add_oid(&alg_only, OID_RSA, sizeof OID_RSA);
-    add(&alg_only, NULL_TLV, sizeof NULL_TLV);
-    add_seq(&spki, &alg_only);
-    add_uint(&key, tbs->n, tbs->n_len);
-    add_uint(&key, tbs->e, tbs->e_len);
-    bits[0] = 0x00;
-    add(&bitsb, bits, 1);
-    add_seq(&bitsb, &key);
-    add_tlv(&spki, 0x03, bitsb.b, bitsb.n);
-    if (bitsb.bad) {
-      spki.bad = 1;
-    }
-    add_seq(o, &spki);
-    return;
-  }
-  add_seq(o, &seq);
+  close_tlv(o, spki, 0x30);
 }
 
-static void add_extension(Buf * o, const unsigned char * oid, size_t oid_len,
-    int critical, const Buf * value) {
-  Buf ext;
-  Buf oct;
+/* An Extension is begun, its value written, and then ended. */
+typedef struct {
+  size_t extension;
+  size_t value;
+} Extension;
+
+static Extension open_extension(Buf * o, const unsigned char * oid, size_t oid_len,
+    int critical) {
+  Extension e;
   unsigned char yes = 0xff;
 
-  memset(&ext, 0, sizeof ext);
-  memset(&oct, 0, sizeof oct);
-  add_oid(&ext, oid, oid_len);
+  e.extension = open_tlv(o);
+  add_oid(o, oid, oid_len);
   if (critical) {
-    add_tlv(&ext, 0x01, &yes, 1);
+    add_tlv(o, 0x01, &yes, 1);
   }
-  add_tlv(&oct, 0x04, value->b, value->n);
-  if (value->bad) {
-    oct.bad = 1;
-  }
-  add(&ext, oct.b, oct.n);
-  if (oct.bad) {
-    ext.bad = 1;
-  }
-  add_seq(o, &ext);
+  e.value = open_tlv(o);
+  return e;
+}
+
+static void close_extension(Buf * o, Extension e) {
+  close_tlv(o, e.value, 0x04);
+  close_tlv(o, e.extension, 0x30);
 }
 
 static void add_extensions(Buf * o, const GCERT_X509_Tbs * tbs) {
-  Buf list;
-  Buf body;
-  Buf one;
+  size_t all = open_tlv(o);
+  size_t list = open_tlv(o);
+  size_t mark;
+  Extension e;
   int any = 0;
 
-  memset(&list, 0, sizeof list);
   if (tbs->ca) {
     unsigned char yes = 0xff;
-    memset(&body, 0, sizeof body);
-    add_tlv(&body, 0x01, &yes, 1);
+    e = open_extension(o, OID_BC, sizeof OID_BC, 1);
+    mark = open_tlv(o);
+    add_tlv(o, 0x01, &yes, 1);
     if (tbs->path_len_set) {
       unsigned char path_byte;
       if (tbs->path_len > 255u) {
@@ -376,15 +404,13 @@ static void add_extensions(Buf * o, const GCERT_X509_Tbs * tbs) {
         return;
       }
       path_byte = (unsigned char)tbs->path_len;
-      add_uint(&body, &path_byte, 1);
+      add_uint(o, &path_byte, 1);
     }
-    memset(&one, 0, sizeof one);
-    add_seq(&one, &body);
-    add_extension(&list, OID_BC, sizeof OID_BC, 1, &one);
+    close_tlv(o, mark, 0x30);
+    close_extension(o, e);
     any = 1;
   }
   if (tbs->dns_len != 0 || tbs->ip_len != 0 || tbs->uri_len != 0 || tbs->email_len != 0) {
-    Buf name;
     size_t i;
     const unsigned char * dns = tbs->dns;
     const unsigned char * uri = tbs->uri;
@@ -413,22 +439,22 @@ static void add_extensions(Buf * o, const GCERT_X509_Tbs * tbs) {
         return;
       }
     }
-    memset(&name, 0, sizeof name);
+    e = open_extension(o, OID_SAN, sizeof OID_SAN, 0);
+    mark = open_tlv(o);
     if (tbs->email_len != 0) {
-      add_tlv(&name, 0x81, email, tbs->email_len);
+      add_tlv(o, 0x81, email, tbs->email_len);
     }
     if (tbs->dns_len != 0) {
-      add_tlv(&name, 0x82, dns, tbs->dns_len);
+      add_tlv(o, 0x82, dns, tbs->dns_len);
     }
     if (tbs->uri_len != 0) {
-      add_tlv(&name, 0x86, uri, tbs->uri_len);
+      add_tlv(o, 0x86, uri, tbs->uri_len);
     }
     if (tbs->ip_len != 0) {
-      add_tlv(&name, 0x87, tbs->ip, tbs->ip_len);
+      add_tlv(o, 0x87, tbs->ip, tbs->ip_len);
     }
-    memset(&one, 0, sizeof one);
-    add_seq(&one, &name);
-    add_extension(&list, OID_SAN, sizeof OID_SAN, 0, &one);
+    close_tlv(o, mark, 0x30);
+    close_extension(o, e);
     any = 1;
   }
   if (tbs->ski_len != 0) {
@@ -436,22 +462,21 @@ static void add_extensions(Buf * o, const GCERT_X509_Tbs * tbs) {
       o->bad = 1;
       return;
     }
-    memset(&one, 0, sizeof one);
-    add_tlv(&one, 0x04, tbs->ski, tbs->ski_len);
-    add_extension(&list, OID_SKI, sizeof OID_SKI, 0, &one);
+    e = open_extension(o, OID_SKI, sizeof OID_SKI, 0);
+    add_tlv(o, 0x04, tbs->ski, tbs->ski_len);
+    close_extension(o, e);
     any = 1;
   }
   if (tbs->aki_len != 0) {
-    Buf kid;
     if (tbs->aki == NULL) {
       o->bad = 1;
       return;
     }
-    memset(&kid, 0, sizeof kid);
-    add_tlv(&kid, 0x80, tbs->aki, tbs->aki_len);
-    memset(&one, 0, sizeof one);
-    add_seq(&one, &kid);
-    add_extension(&list, OID_AKI, sizeof OID_AKI, 0, &one);
+    e = open_extension(o, OID_AKI, sizeof OID_AKI, 0);
+    mark = open_tlv(o);
+    add_tlv(o, 0x80, tbs->aki, tbs->aki_len);
+    close_tlv(o, mark, 0x30);
+    close_extension(o, e);
     any = 1;
   }
   /* The caller's own, verbatim. Whether they are well formed is the parse
@@ -461,18 +486,15 @@ static void add_extensions(Buf * o, const GCERT_X509_Tbs * tbs) {
       o->bad = 1;
       return;
     }
-    add(&list, tbs->extensions, tbs->extensions_len);
+    add(o, tbs->extensions, tbs->extensions_len);
     any = 1;
   }
   if (!any) {
+    /* No [3] at all: what was begun is taken back. Nothing was written. */
     return;
   }
-  memset(&body, 0, sizeof body);
-  add_seq(&body, &list);
-  add_tlv(o, 0xa3, body.b, body.n);
-  if (body.bad || list.bad) {
-    o->bad = 1;
-  }
+  close_tlv(o, list, 0x30);
+  close_tlv(o, all, 0xa3);
 }
 
 static GCERT_Result issue_fail(void * out, size_t out_cap, GCERT_Result result) {
@@ -480,19 +502,140 @@ static GCERT_Result issue_fail(void * out, size_t out_cap, GCERT_Result result) 
   return result;
 }
 
+/* What one call needs beside the certificate itself, in one allocation: an
+ * ML-DSA key and signature are thousands of bytes each. */
+typedef struct {
+  unsigned char cert[GCERT_X509_DER_MAX];
+  unsigned char sig[GSEC_MLDSA87_SIG_LEN];
+  unsigned char pk[GSEC_MLDSA87_PK_LEN];
+  unsigned char sk[GSEC_MLDSA87_SK_LEN];
+} Work;
+
+/* Sign @p msg with the issuer's key. ECDSA leaves r then s; @p sig_len says
+ * how many bytes were written. */
+static GCERT_Result sign_tbs(Work * work, const GCERT_X509_Signer * signer,
+    const void * msg, size_t msg_len, size_t * sig_len) {
+  const GCERT_MlDsa * mldsa = gcert_mldsa_by_kind(signer->key);
+  unsigned char * sig = work->sig;
+
+  if (signer->key == GCERT_X509_P256) {
+    if (signer->d_len != GSEC_ECDSA_P256_LEN) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = 64;
+    return gcert_from_gsec(gsec_ecdsa_p256_sign(signer->d, msg, msg_len, sig));
+  }
+  if (signer->key == GCERT_X509_P384) {
+    if (signer->d_len != GSEC_ECDSA_P384_LEN) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = 96;
+    return gcert_from_gsec(gsec_ecdsa_p384_sign(signer->d, msg, msg_len, sig));
+  }
+  if (signer->key == GCERT_X509_ED25519) {
+    if (signer->d_len != 32u) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = 64;
+    return gcert_from_gsec(gsec_ed25519_sign(signer->d, msg, msg_len, sig));
+  }
+  if (mldsa != NULL) {
+    const void * sk = signer->d;
+    GSEC_Result made;
+    if (signer->d_len == GSEC_MLDSA_SEED_LEN) {
+      made = mldsa->keygen_from_seed(signer->d, work->pk, work->sk);
+      if (made != GSEC_OK) {
+        return gcert_from_gsec(made);
+      }
+      sk = work->sk;
+    } else if (signer->d_len != mldsa->sk_len) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = mldsa->sig_len;
+    made = mldsa->sign(sk, mldsa->sk_len, msg, msg_len, NULL, 0, sig);
+    /* A key the primitive finds malformed is a bad argument here. */
+    return made == GSEC_ERR_CORRUPT ? GCERT_ERR_INVALID : gcert_from_gsec(made);
+  }
+  {
+    size_t k = signer->n_len;
+    const unsigned char * n = signer->n;
+    if (signer->n == NULL || signer->e == NULL || k == 0) {
+      return GCERT_ERR_INVALID;
+    }
+    while (k > 0 && n[0] == 0x00) {
+      n++;
+      k--;
+    }
+    if (k == 0 || k > 512u) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = k;
+    return gcert_from_gsec(gsec_rsa_private_pkcs1_v15_sign(signer->hash, signer->n,
+        signer->n_len, signer->e, signer->e_len, signer->d, signer->d_len,
+        msg, msg_len, sig, k));
+  }
+}
+
+/* The TBSCertificate, the algorithm and the signature, composed in @p work. */
+static GCERT_Result compose(Work * work, const GCERT_X509_Tbs * tbs,
+    const GCERT_X509_Signer * signer, const unsigned char * alg, size_t alg_len,
+    size_t * cert_len) {
+  static const unsigned char version[3] = {0x02, 0x01, 0x02};
+  Buf o = {work->cert, 0, 0};
+  size_t cert = open_tlv(&o);
+  size_t mark = open_tlv(&o);
+  size_t validity;
+  size_t sig_len = 0;
+  GCERT_Result result;
+
+  add_tlv(&o, 0xa0, version, sizeof version);
+  add_uint(&o, tbs->serial, tbs->serial_len);
+  add(&o, alg, alg_len);
+  add(&o, tbs->issuer, tbs->issuer_len);
+  validity = open_tlv(&o);
+  add_time(&o, tbs->not_before);
+  add_time(&o, tbs->not_after);
+  close_tlv(&o, validity, 0x30);
+  add(&o, tbs->subject, tbs->subject_len);
+  add_spki(&o, tbs);
+  add_extensions(&o, tbs);
+  close_tlv(&o, mark, 0x30);
+  if (o.bad) {
+    return GCERT_ERR_LIMIT;
+  }
+  result = sign_tbs(work, signer, o.b + mark, o.n - mark, &sig_len);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  add(&o, alg, alg_len);
+  mark = open_tlv(&o);
+  add_byte(&o, 0x00);
+  if (signer->key == GCERT_X509_P256 || signer->key == GCERT_X509_P384) {
+    size_t seq = open_tlv(&o);
+    add_uint(&o, work->sig, sig_len / 2u);
+    add_uint(&o, work->sig + sig_len / 2u, sig_len / 2u);
+    close_tlv(&o, seq, 0x30);
+  } else {
+    add(&o, work->sig, sig_len);
+  }
+  close_tlv(&o, mark, 0x03);
+  close_tlv(&o, cert, 0x30);
+  if (o.bad) {
+    return GCERT_ERR_LIMIT;
+  }
+  *cert_len = o.n;
+  return GCERT_OK;
+}
+
 GCERT_Result gcert_x509_issue(const GCERT_X509_Tbs * tbs,
     const GCERT_X509_Signer * signer, void * out, size_t out_cap,
     size_t * out_len) {
-  Buf tbs_buf;
-  Buf cert;
-  Buf validity;
+  const GCERT_Allocator * alloc = gcert_allocator_default();
   const unsigned char * alg = NULL;
   size_t alg_len = 0;
-  unsigned char version[3] = {0x02, 0x01, 0x02};
-  unsigned char sig[512];
-  unsigned char der_sig[520];
-  size_t der_len = 0;
-  GCERT_Result result = GCERT_OK;
+  size_t cert_len = 0;
+  Work * work;
+  GCERT_Result result;
 
   if (out == NULL) {
     return GCERT_ERR_INVALID;
@@ -507,128 +650,28 @@ GCERT_Result gcert_x509_issue(const GCERT_X509_Tbs * tbs,
   if (!alg_for(signer, &alg, &alg_len)) {
     return issue_fail(out, out_cap, GCERT_ERR_INVALID);
   }
-  memset(&tbs_buf, 0, sizeof tbs_buf);
-  add_tlv(&tbs_buf, 0xa0, version, sizeof version);
-  add_uint(&tbs_buf, tbs->serial, tbs->serial_len);
-  add_alg(&tbs_buf, alg, alg_len);
-  add(&tbs_buf, tbs->issuer, tbs->issuer_len);
-  memset(&validity, 0, sizeof validity);
-  add_time(&validity, tbs->not_before);
-  add_time(&validity, tbs->not_after);
-  add_seq(&tbs_buf, &validity);
-  add(&tbs_buf, tbs->subject, tbs->subject_len);
-  add_spki(&tbs_buf, tbs);
-  add_extensions(&tbs_buf, tbs);
-  if (tbs_buf.bad || validity.bad) {
-    return issue_fail(out, out_cap, GCERT_ERR_LIMIT);
+  work = (Work *)alloc->calloc_fn(alloc->ctx, 1, sizeof *work);
+  if (work == NULL) {
+    return issue_fail(out, out_cap, GCERT_ERR_OOM);
   }
-  {
-    Buf wrapped;
-    memset(&wrapped, 0, sizeof wrapped);
-    add_seq(&wrapped, &tbs_buf);
-    if (wrapped.bad) {
-      return issue_fail(out, out_cap, GCERT_ERR_LIMIT);
-    }
-    memcpy(tbs_buf.b, wrapped.b, wrapped.n);
-    tbs_buf.n = wrapped.n;
-  }
-  if (signer->key == GCERT_X509_P256) {
-    if (signer->d_len != GSEC_ECDSA_P256_LEN) {
-      return issue_fail(out, out_cap, GCERT_ERR_INVALID);
-    }
-    result = gcert_from_gsec(gsec_ecdsa_p256_sign(signer->d, tbs_buf.b, tbs_buf.n, sig));
-    der_len = 64;
-  } else if (signer->key == GCERT_X509_P384) {
-    if (signer->d_len != GSEC_ECDSA_P384_LEN) {
-      return issue_fail(out, out_cap, GCERT_ERR_INVALID);
-    }
-    result = gcert_from_gsec(gsec_ecdsa_p384_sign(signer->d, tbs_buf.b, tbs_buf.n, sig));
-    der_len = 96;
-  } else if (signer->key == GCERT_X509_ED25519) {
-    if (signer->d_len != 32u) {
-      return issue_fail(out, out_cap, GCERT_ERR_INVALID);
-    }
-    result = gcert_from_gsec(gsec_ed25519_sign(signer->d, tbs_buf.b, tbs_buf.n, sig));
-    der_len = 64;
-  } else {
-    size_t k = signer->n_len;
-    const unsigned char * n = signer->n;
-    if (signer->n == NULL || signer->e == NULL || k == 0) {
-      return issue_fail(out, out_cap, GCERT_ERR_INVALID);
-    }
-    while (k > 0 && n[0] == 0x00) {
-      n++;
-      k--;
-    }
-    if (k == 0 || k > sizeof sig) {
-      return issue_fail(out, out_cap, GCERT_ERR_INVALID);
-    }
-    result = gcert_from_gsec(gsec_rsa_private_pkcs1_v15_sign(signer->hash, signer->n,
-        signer->n_len, signer->e, signer->e_len, signer->d, signer->d_len,
-        tbs_buf.b, tbs_buf.n, sig, k));
-    der_len = k;
-  }
-  if (result != GCERT_OK) {
-    gsec_wipe(sig, sizeof sig);
-    return issue_fail(out, out_cap, result);
-  }
-  if (signer->key == GCERT_X509_P256 || signer->key == GCERT_X509_P384) {
-    Buf nums;
-    Buf seq;
-    size_t half = der_len / 2u;
-    memset(&nums, 0, sizeof nums);
-    memset(&seq, 0, sizeof seq);
-    add_uint(&nums, sig, half);
-    add_uint(&nums, sig + half, half);
-    add_seq(&seq, &nums);
-    if (seq.bad || seq.n > sizeof der_sig) {
-      gsec_wipe(sig, sizeof sig);
-      return issue_fail(out, out_cap, GCERT_ERR_LIMIT);
-    }
-    memcpy(der_sig, seq.b, seq.n);
-    der_len = seq.n;
-  } else {
-    if (der_len > sizeof der_sig) {
-      gsec_wipe(sig, sizeof sig);
-      return issue_fail(out, out_cap, GCERT_ERR_LIMIT);
-    }
-    memcpy(der_sig, sig, der_len);
-  }
-  gsec_wipe(sig, sizeof sig);
-  memset(&cert, 0, sizeof cert);
-  add(&cert, tbs_buf.b, tbs_buf.n);
-  add_alg(&cert, alg, alg_len);
-  {
-    Buf bits;
-    unsigned char zero = 0;
-    memset(&bits, 0, sizeof bits);
-    add(&bits, &zero, 1);
-    add(&bits, der_sig, der_len);
-    add_tlv(&cert, 0x03, bits.b, bits.n);
-    if (bits.bad) {
-      cert.bad = 1;
-    }
-  }
-  {
-    Buf wrapped;
-    memset(&wrapped, 0, sizeof wrapped);
-    add_seq(&wrapped, &cert);
-    if (wrapped.bad || wrapped.n > out_cap) {
-      gsec_wipe(der_sig, sizeof der_sig);
-      return issue_fail(out, out_cap, GCERT_ERR_LIMIT);
-    }
-    memcpy(out, wrapped.b, wrapped.n);
-    gsec_wipe(der_sig, sizeof der_sig);
+  result = compose(work, tbs, signer, alg, alg_len, &cert_len);
+  if (result == GCERT_OK) {
     /* What was built is what a reader will see, so it is read before it is
      * handed back. The caller's extensions are copied in unchecked, and a
-     * malformed or repeated one makes a certificate no parser accepts. */
-    {
-      GCERT_X509 check;
-      if (gcert_x509_parse(out, wrapped.n, &check) != GCERT_OK) {
-        return issue_fail(out, out_cap, GCERT_ERR_INVALID);
-      }
+     * malformed or repeated one makes a certificate no parser accepts; one
+     * that gives an ML-DSA key a usage RFC 9881 forbids is not issued. */
+    GCERT_X509 check;
+    if (gcert_x509_parse(work->cert, cert_len, &check) != GCERT_OK ||
+        gcert_x509_usage_fits_key(&check) != GCERT_OK) {
+      result = GCERT_ERR_INVALID;
+    } else if (cert_len > out_cap) {
+      result = GCERT_ERR_LIMIT;
+    } else {
+      memcpy(out, work->cert, cert_len);
+      *out_len = cert_len;
     }
-    *out_len = wrapped.n;
   }
-  return GCERT_OK;
+  gsec_wipe(work, sizeof *work);
+  alloc->free_fn(alloc->ctx, work);
+  return result == GCERT_OK ? result : issue_fail(out, out_cap, result);
 }

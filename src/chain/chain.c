@@ -131,9 +131,15 @@ static int spend(Search * s) {
   return 1;
 }
 
+/* 1 when the signature verified. Running out of memory is not "it did not":
+ * it is set aside as what ends the search. */
 static int sig_ok(Search * s, const GCERT_X509 * cert, const GCERT_X509 * signer) {
-  return s->sig != NULL ? s->sig(s->sig_ctx, cert, signer)
-                        : gcert_x509_signed_by(cert, signer) == GCERT_OK;
+  GCERT_Result r = s->sig != NULL ? s->sig(s->sig_ctx, cert, signer)
+                                  : gcert_x509_signed_by(cert, signer);
+  if (r == GCERT_ERR_OOM) {
+    s->hard = r;
+  }
+  return r == GCERT_OK;
 }
 
 static int rank_of(const GCERT_X509 * child, const GCERT_X509 * issuer) {
@@ -255,6 +261,9 @@ static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t d
       return 0;
     }
     if (!sig_ok(s, cur, a)) {
+      if (s->hard != GCERT_OK) {
+        return 0;
+      }
       note(s, GCERT_CHAIN_BAD_SIGNATURE);
       continue;
     }
@@ -286,6 +295,9 @@ static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t d
         return 0;
       }
       if (!sig_ok(s, cur, &c->x)) {
+        if (s->hard != GCERT_OK) {
+          return 0;
+        }
         note(s, GCERT_CHAIN_BAD_SIGNATURE);
         continue;
       }

@@ -154,6 +154,9 @@ def diff_certs():
         ("p384", ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:secp384r1",
             "-sha384"]),
         ("ed25519", ["-newkey", "ed25519"]),
+        ("mldsa44", ["-newkey", "ML-DSA-44"]),
+        ("mldsa65", ["-newkey", "ML-DSA-65"]),
+        ("mldsa87", ["-newkey", "ML-DSA-87"]),
     )
     config = (
         "[req]\n"
@@ -236,7 +239,7 @@ def diff_certs():
     if diff_pkcs8_encrypted() != 0 or diff_pkcs12() != 0 \
             or diff_crl() != 0 or diff_ocsp() != 0 or diff_names() != 0 \
             or diff_chain() != 0 or diff_policy() != 0 or diff_signature() != 0 \
-            or diff_revocation() != 0:
+            or diff_revocation() != 0 or diff_issue() != 0:
         return 1
     return finish()
 
@@ -1607,6 +1610,9 @@ def diff_signature():
               ("tls12-ecdsa-sha256", "sha256", []), ("tls12-ecdsa-sha384", "sha384", []),
               ("tls12-ecdsa-sha512", "sha512", [])]),
             ("ed25519", ["-algorithm", "ED25519"], "sha256", [("ed25519", None, [])]),
+            ("mldsa44", ["-algorithm", "ML-DSA-44"], None, [("mldsa44", None, [])]),
+            ("mldsa65", ["-algorithm", "ML-DSA-65"], None, [("mldsa65", None, [])]),
+            ("mldsa87", ["-algorithm", "ML-DSA-87"], None, [("mldsa87", None, [])]),
         )
 
         def pss(digest):
@@ -1622,7 +1628,8 @@ def diff_signature():
             must(ossl(["genpkey"] + genargs + ["-out", key], scratch), "genpkey " + name)
             must(ossl(["pkey", "-in", key, "-pubout", "-out", pub], scratch), "pkey")
             must(ossl(["req", "-x509", "-key", key, "-subj", "/CN=" + name, "-days", "2",
-                       "-out", cert] + ([] if name == "ed25519" else ["-" + cert_digest]),
+                       "-out", cert] + ([] if name == "ed25519" or cert_digest is None
+                                        else ["-" + cert_digest]),
                       scratch), "req " + name)
             to_der(scratch, cert, der)
             for scheme, digest, mode in schemes:
@@ -1682,6 +1689,50 @@ def diff_signature():
         shutil.rmtree(scratch, ignore_errors=True)
     return 0
 
+
+
+def diff_issue():
+    """This library issues a self-signed certificate; OpenSSL reads and verifies it."""
+    saw("x509", "x509_verify", "key")
+    binary = os.environ["GCERT_ISSUE_BIN"]
+    scratch = tempfile.mkdtemp(prefix="gcert-issue-")
+    try:
+        kinds = [
+            ("rsa", ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]),
+            ("p256", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]),
+            ("p384", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"]),
+            ("ed25519", ["-algorithm", "ED25519"]),
+        ]
+        # Each of RFC 9881's private key forms: the seed, the expanded key, both.
+        for bits in ("44", "65", "87"):
+            for form in ("seed-only", "priv-only", "seed-priv"):
+                kinds.append(("mldsa%s-%s" % (bits, form), [
+                    "-provparam", "ml-dsa.output_formats=" + form,
+                    "-algorithm", "ML-DSA-" + bits]))
+        for name, genargs in kinds:
+            key = os.path.join(scratch, name + ".key")
+            der = os.path.join(scratch, name + ".der")
+            pem = os.path.join(scratch, name + ".pem")
+            must(ossl(["genpkey"] + genargs + ["-out", key], scratch), "genpkey " + name)
+            done = subprocess.run([binary, key, der], capture_output=True, text=True)
+            if done.returncode != 0:
+                sys.stderr.write("issue %s: %s\n" % (name, done.stderr))
+                return 1
+            must(ossl(["x509", "-inform", "DER", "-in", der, "-out", pem], scratch),
+                 "reference reads " + name)
+            must(ossl(["verify", "-check_ss_sig", "-x509_strict", "-CAfile", pem, pem], scratch),
+                 "reference verifies " + name)
+            theirs = ossl(["pkey", "-in", key, "-pubout"], scratch)
+            ours = ossl(["x509", "-in", pem, "-noout", "-pubkey"], scratch)
+            must(theirs, "pkey " + name)
+            must(ours, "x509 -pubkey " + name)
+            if theirs.stdout != ours.stdout:
+                sys.stderr.write("issue %s: the certificate has another public key\n" % name)
+                return 1
+        print("issue: OpenSSL verifies %d certificates this library issued" % len(kinds))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return 0
 
 
 # PKITS 4.4 (CRLs), 4.14 (distribution points) and 4.15 (delta CRLs), as

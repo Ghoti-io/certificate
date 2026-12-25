@@ -68,6 +68,12 @@ int main(int argc, char ** argv) {
     name = "p384";
   } else if (cert.key == GCERT_X509_ED25519) {
     name = "ed25519";
+  } else if (cert.key == GCERT_X509_MLDSA44) {
+    name = "mldsa44";
+  } else if (cert.key == GCERT_X509_MLDSA65) {
+    name = "mldsa65";
+  } else if (cert.key == GCERT_X509_MLDSA87) {
+    name = "mldsa87";
   } else {
     return 1;
   }

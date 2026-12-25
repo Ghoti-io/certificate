@@ -93,14 +93,16 @@ static void exercise(GCERT_Key * k) {
     static_cast<GCERT_SigScheme>(0x0302), static_cast<GCERT_SigScheme>(0x0303),
     static_cast<GCERT_SigScheme>(0x0809), static_cast<GCERT_SigScheme>(0x080a),
     static_cast<GCERT_SigScheme>(0x080b), static_cast<GCERT_SigScheme>(0x0808),
+    GCERT_SIG_MLDSA44, GCERT_SIG_MLDSA65, GCERT_SIG_MLDSA87,
     /* 0x0fff and not 0xffff: a C++ enum's values stop at the smallest bit
      * width that holds its enumerators, and loading one past that is undefined. */
     static_cast<GCERT_SigScheme>(0x0fff)};
   const uint32_t kind = gcert_key_kind(k);
-  if (kind < GCERT_X509_RSA || kind > GCERT_X509_ED25519) {
+  if ((kind < GCERT_X509_RSA || kind > GCERT_X509_ED25519) &&
+      (kind < GCERT_X509_MLDSA44 || kind > GCERT_X509_MLDSA87)) {
     __builtin_trap();
   }
-  unsigned char der[4096];
+  unsigned char der[16384];
   GCERT_X509 cert;
   certify(k, der, sizeof der, &cert);
   for (GCERT_SigScheme s : all) {

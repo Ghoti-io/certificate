@@ -101,6 +101,12 @@ int main(int argc, char ** argv) {
     name = "p384";
   } else if (key.kind == GCERT_PKCS8_ED25519) {
     name = "ed25519";
+  } else if (key.kind == GCERT_PKCS8_MLDSA44) {
+    name = "mldsa44";
+  } else if (key.kind == GCERT_PKCS8_MLDSA65) {
+    name = "mldsa65";
+  } else if (key.kind == GCERT_PKCS8_MLDSA87) {
+    name = "mldsa87";
   } else {
     return 1;
   }

@@ -38,8 +38,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FILE_MAX 65536u
-#define SCRATCH_MAX 65536u
+#define FILE_MAX GCERT_PKCS12_DER_MAX
+#define SCRATCH_MAX GCERT_PKCS12_DER_MAX
 
 static int read_file(const char * path, unsigned char * buf, size_t cap,
     size_t * n) {
@@ -68,8 +68,8 @@ static void write_hex(const unsigned char * p, size_t n) {
 }
 
 int main(int argc, char ** argv) {
-  unsigned char file[FILE_MAX];
-  unsigned char scratch[SCRATCH_MAX];
+  static unsigned char file[FILE_MAX];
+  static unsigned char scratch[SCRATCH_MAX];
   size_t n = 0;
   size_t i;
   GCERT_Pkcs12 bag;
@@ -103,6 +103,12 @@ int main(int argc, char ** argv) {
     name = "p384";
   } else if (key.kind == GCERT_PKCS8_ED25519) {
     name = "ed25519";
+  } else if (key.kind == GCERT_PKCS8_MLDSA44) {
+    name = "mldsa44";
+  } else if (key.kind == GCERT_PKCS8_MLDSA65) {
+    name = "mldsa65";
+  } else if (key.kind == GCERT_PKCS8_MLDSA87) {
+    name = "mldsa87";
   } else {
     gsec_wipe(file, sizeof file);
     gsec_wipe(scratch, sizeof scratch);

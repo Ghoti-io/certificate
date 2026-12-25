@@ -42,12 +42,16 @@
 
 #include "../core/sec_result.h"
 #include "../der/der_int.h"
+#include "../mldsa/mldsa_int.h"
 #include "../x509/signed.h"
 
 #include <string.h>
 
 #define RSA_MAX 512u
 #define RSA_E_MAX 8u
+
+/* The largest signature here is ML-DSA-87's; GCERT_SIG_MAX must hold it. */
+typedef char gcert_sig_max_holds_mldsa87[GCERT_SIG_MAX >= GSEC_MLDSA87_SIG_LEN ? 1 : -1];
 
 struct GCERT_Key {
   const GCERT_Allocator * alloc;
@@ -60,8 +64,9 @@ struct GCERT_Key {
   size_t d_len;
   unsigned char scalar[48];   /* EC scalar, or the Ed25519 seed */
   size_t scalar_len;
-  unsigned char pub[96];      /* x then y, or the Ed25519 public key */
+  unsigned char pub[GSEC_MLDSA87_PK_LEN];  /* x then y, or the Ed25519 or ML-DSA public key */
   size_t pub_len;
+  unsigned char mldsa_sk[GSEC_MLDSA87_SK_LEN];  /* the expanded ML-DSA private key */
 };
 
 static const unsigned char * strip(const unsigned char * p, size_t * n) {
@@ -100,6 +105,9 @@ static const SchemeInfo SCHEMES[] = {
   {GCERT_SIG_ECDSA_P384_SHA384, GCERT_X509_P384, 0, GSEC_HMAC_SHA384, 0, 48},
   {GCERT_SIG_ECDSA_SHA512, 0, 0, GSEC_HMAC_SHA512, 0, 64},
   {GCERT_SIG_ED25519, GCERT_X509_ED25519, 0, 0, 0, 0},
+  {GCERT_SIG_MLDSA44, GCERT_X509_MLDSA44, 0, 0, 0, 0},
+  {GCERT_SIG_MLDSA65, GCERT_X509_MLDSA65, 0, 0, 0, 0},
+  {GCERT_SIG_MLDSA87, GCERT_X509_MLDSA87, 0, 0, 0, 0},
 };
 
 static const SchemeInfo * scheme_info(GCERT_SigScheme scheme) {
@@ -115,6 +123,11 @@ static const SchemeInfo * scheme_info(GCERT_SigScheme scheme) {
 /* Does row @p s sign with a key of @p kind, under TLS 1.2 when @p tls12. */
 static int fits(const SchemeInfo * s, uint32_t kind, int tls12) {
   if (s == NULL || kind == 0) {
+    return 0;
+  }
+  /* ML-DSA is a TLS 1.3 algorithm only (draft-ietf-tls-mldsa): TLS 1.2 has
+   * no code point for it. */
+  if (tls12 && gcert_mldsa_by_kind(s->kind) != NULL) {
     return 0;
   }
   if (tls12 && s->ec_hash != 0) {
@@ -147,6 +160,44 @@ static GCERT_Result digest_of(uint32_t ec_hash, const void * msg, size_t msg_len
 }
 
 /* ---- loading ---------------------------------------------------------- */
+
+/* RFC 9881 section 6 and appendix C: a seed is expanded; an expanded key that
+ * came with it must be the same key, and one that came alone is checked as far
+ * as the standard can check it; and a public key carried beside either must be
+ * its own. Any disagreement is a malformed key, ::GCERT_ERR_CORRUPT. */
+static GCERT_Result load_mldsa(GCERT_Key * k, const GCERT_MlDsa * m, const GCERT_Pkcs8 * v) {
+  GSEC_Result made;
+
+  if (v->scalar != NULL) {
+    if (v->scalar_len != GSEC_MLDSA_SEED_LEN) {
+      return GCERT_ERR_CORRUPT;
+    }
+    made = m->keygen_from_seed(v->scalar, k->pub, k->mldsa_sk);
+    if (made != GSEC_OK) {
+      return gcert_from_gsec(made);
+    }
+    if (v->expanded != NULL && (v->expanded_len != m->sk_len ||
+        gsec_equal(v->expanded, k->mldsa_sk, m->sk_len) != GSEC_OK)) {
+      return GCERT_ERR_CORRUPT;
+    }
+  } else {
+    if (v->expanded == NULL || v->expanded_len != m->sk_len) {
+      return GCERT_ERR_CORRUPT;
+    }
+    memcpy(k->mldsa_sk, v->expanded, m->sk_len);
+    made = m->public_of(k->mldsa_sk, m->sk_len, k->pub);
+    if (made != GSEC_OK) {
+      return gcert_from_gsec(made);
+    }
+  }
+  if (v->pub != NULL && (v->pub_len != m->pk_len ||
+      gsec_equal(v->pub, k->pub, m->pk_len) != GSEC_OK)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  k->kind = m->kind;
+  k->pub_len = m->pk_len;
+  return GCERT_OK;
+}
 
 static void wipe_key(GCERT_Key * k) {
   (void)gsec_wipe(k, sizeof *k);
@@ -248,9 +299,11 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
       k->pub_len = 32;
       result = gcert_from_gsec(gsec_ed25519_public(k->scalar, k->pub));
       break;
-    default:
-      result = GCERT_ERR_UNSUPPORTED;
+    default: {
+      const GCERT_MlDsa * m = gcert_mldsa_by_pkcs8(v->kind);
+      result = m != NULL ? load_mldsa(k, m, v) : GCERT_ERR_UNSUPPORTED;
       break;
+    }
   }
   if (result == GCERT_ERR_INVALID) {
     result = GCERT_ERR_CORRUPT;  /* a scalar out of range is a bad file, not a bad call */
@@ -632,9 +685,23 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
       }
       break;
     }
-    default:
-      result = GCERT_ERR_INTERNAL;
+    default: {
+      const GCERT_MlDsa * m = gcert_mldsa_by_kind(k->kind);
+      if (m == NULL) {
+        result = GCERT_ERR_INTERNAL;
+        break;
+      }
+      if (cap < m->sig_len) {
+        result = GCERT_ERR_LIMIT;
+        break;
+      }
+      /* The empty context, and fresh randomness (FIPS 204's hedged form). */
+      result = gcert_from_gsec(m->sign(k->mldsa_sk, m->sk_len, msg, msg_len, NULL, 0, out));
+      if (result == GCERT_OK) {
+        *out_len = m->sig_len;
+      }
       break;
+    }
   }
   (void)gsec_wipe(raw, sizeof raw);
   if (result != GCERT_OK && out != NULL) {
@@ -706,8 +773,11 @@ static GCERT_Result verify_by(const GCERT_X509 * cert, GCERT_SigScheme scheme, i
       }
       return gcert_from_gsec(gsec_rsa_pkcs1_v15_verify(s->hash, cert->n, cert->n_len, cert->e,
           cert->e_len, msg, msg_len, sig, sig_len));
-    default:
-      return GCERT_ERR_UNSUPPORTED;
+    default: {
+      const GCERT_MlDsa * m = gcert_mldsa_by_kind(cert->key);
+      return m == NULL ? GCERT_ERR_UNSUPPORTED
+          : x509_mldsa_verify(m, cert->point, cert->point_len, msg, msg_len, sig, sig_len);
+    }
   }
 }
 
