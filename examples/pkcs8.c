@@ -40,6 +40,23 @@
 
 #define KEY_MAX 8192u
 
+/* "slhdsa-sha2-128s" or "hash-slhdsa-sha2-128s" for an SLH-DSA kind, the
+ * twelve pure sets from @p pure and the twelve HashSLH-DSA ones after them;
+ * NULL for any other kind. */
+static const char * slhdsa_name(uint32_t kind, uint32_t pure) {
+  static const char * const sets[12] = {"sha2-128s", "sha2-128f", "sha2-192s", "sha2-192f",
+    "sha2-256s", "sha2-256f", "shake-128s", "shake-128f", "shake-192s", "shake-192f",
+    "shake-256s", "shake-256f"};
+  static char name[32];
+  if (kind < pure || kind >= pure + 24u) {
+    return NULL;
+  }
+  /* check-secret: allow printf -- a key kind's public name */
+  snprintf(name, sizeof name, "%sslhdsa-%s", kind >= pure + 12u ? "hash-" : "",
+      sets[(kind - pure) % 12u]);
+  return name;
+}
+
 int main(int argc, char ** argv) {
   FILE * in;
   unsigned char buf[KEY_MAX];
@@ -107,7 +124,7 @@ int main(int argc, char ** argv) {
     name = "mldsa65";
   } else if (key.kind == GCERT_PKCS8_MLDSA87) {
     name = "mldsa87";
-  } else {
+  } else if ((name = slhdsa_name(key.kind, GCERT_PKCS8_SLHDSA_SHA2_128S)) == NULL) {
     return 1;
   }
   /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */

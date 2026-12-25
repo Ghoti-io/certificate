@@ -197,8 +197,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     }
   }
 
-  if (size > GCERT_X509_DER_MAX) {
-    size = GCERT_X509_DER_MAX;
+  if (size > GCERT_OCSP_DER_MAX) {
+    size = GCERT_OCSP_DER_MAX;
   }
   result = gcert_ocsp_parse(data, size, &ocsp);
   if (result != GCERT_OK && result != GCERT_ERR_CORRUPT &&

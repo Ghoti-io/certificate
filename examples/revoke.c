@@ -32,7 +32,7 @@
  * `--nonce <64 hex digits>` (the nonce the request carried) and `--require-nonce`.
  * Prints `good`, `revoked` (`revoked stale` when the evidence has expired,
  * `revoked delta` when the CRL is a delta) or
- * `unusable <reason>` and exits 0, 1 or 2. These read each file into a buffer of GCERT_X509_DER_MAX bytes; `revoke path`
+ * `unusable <reason>` and exits 0, 1 or 2. These read each file into a buffer of GCERT_X509_DER_MAX bytes, the response or list being checked into one of GCERT_OCSP_DER_MAX; `revoke path`
  * reads a list of any size.
  *
  * `revoke path <now> <anchor.der> <cert.der>... [--crl <list.der>]... [--pool
@@ -70,25 +70,30 @@
 
 #define MAX_CRLS 4
 
-static unsigned char evidence_buf[GCERT_X509_DER_MAX];
+static unsigned char evidence_buf[GCERT_OCSP_DER_MAX];
 static unsigned char issuer_buf[GCERT_X509_DER_MAX];
 static unsigned char cert_buf[GCERT_X509_DER_MAX];
 static unsigned char responder_buf[GCERT_X509_DER_MAX];
 static unsigned char local_buf[GCERT_X509_DER_MAX];
 static unsigned char crl_buf[MAX_CRLS][GCERT_X509_DER_MAX];
 
-static int read_file(const char * path, unsigned char * b, size_t * n) {
+static int read_file_max(const char * path, unsigned char * b, size_t max, size_t * n) {
   FILE * in = fopen(path, "rb");
   if (in == NULL) {
     return 0;
   }
-  *n = fread(b, 1, GCERT_X509_DER_MAX, in);
+  *n = fread(b, 1, max, in);
   if (!feof(in)) {
     fclose(in);
     return 0;
   }
   fclose(in);
   return 1;
+}
+
+/* A certificate or a CRL, into one of the certificate-sized buffers. */
+static int read_file(const char * path, unsigned char * b, size_t * n) {
+  return read_file_max(path, b, GCERT_X509_DER_MAX, n);
 }
 
 static int hex_digit(char c) {
@@ -545,7 +550,8 @@ int main(int argc, char ** argv) {
   /* check-secret: allow strcmp -- command-line words, never a secret */
   is_crl = strcmp(argv[1], "crl") == 0;
   now = atoll(argv[5]);
-  if (!read_file(argv[2], evidence_buf, &n[0]) || !read_file(argv[3], issuer_buf, &n[1]) ||
+  if (!read_file_max(argv[2], evidence_buf, sizeof evidence_buf, &n[0]) ||
+      !read_file(argv[3], issuer_buf, &n[1]) ||
       !read_file(argv[4], cert_buf, &n[2]) ||
       gcert_x509_parse(issuer_buf, n[1], &issuer) != GCERT_OK ||
       gcert_x509_parse(cert_buf, n[2], &cert) != GCERT_OK) {

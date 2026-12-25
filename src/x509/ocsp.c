@@ -224,7 +224,7 @@ GCERT_Result gcert_ocsp_parse(const void * der, size_t len, GCERT_Ocsp * out) {
     return GCERT_ERR_INVALID;
   }
   memset(out, 0, sizeof *out);
-  if (len == 0 || len > GCERT_X509_DER_MAX) {
+  if (len == 0 || len > GCERT_OCSP_DER_MAX) {
     return len == 0 ? GCERT_ERR_CORRUPT : GCERT_ERR_LIMIT;
   }
   result = gcert_der_tlv(der, len, &seq);

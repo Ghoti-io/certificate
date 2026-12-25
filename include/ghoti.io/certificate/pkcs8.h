@@ -38,6 +38,10 @@
  * RFC 5958 version 2 structure, when there, is @p pub. Parsing does not
  * check that the parts belong to one key; loading the key does
  * (::gcert_key_from_pkcs8).
+ *
+ * SLH-DSA is read as RFC 9909 section 7 writes it: the privateKey is the
+ * standard's 4n bytes with nothing around them, given in @p scalar. A public
+ * key carried beside it is @p pub, as for ML-DSA.
  */
 
 #ifndef GHOTI_IO_GCERT_PKCS8_H
@@ -75,6 +79,62 @@ extern "C" {
 /** ML-DSA-87: a 32-byte seed, a 4896-byte expanded key, or both. */
 #define GCERT_PKCS8_MLDSA87 7u
 
+/*
+ * SLH-DSA private keys (RFC 9909 section 7): the standard's 4n bytes, SK.seed,
+ * SK.prf, PK.seed and PK.root, given in the view's @c scalar. Pure SLH-DSA
+ * here and HashSLH-DSA below; the key bytes are the same kind of thing, and the
+ * identifier says which signatures the key is for.
+ */
+/** SLH-DSA-SHA2-128s. */
+#define GCERT_PKCS8_SLHDSA_SHA2_128S 8u
+/** SLH-DSA-SHA2-128f. */
+#define GCERT_PKCS8_SLHDSA_SHA2_128F 9u
+/** SLH-DSA-SHA2-192s. */
+#define GCERT_PKCS8_SLHDSA_SHA2_192S 10u
+/** SLH-DSA-SHA2-192f. */
+#define GCERT_PKCS8_SLHDSA_SHA2_192F 11u
+/** SLH-DSA-SHA2-256s. */
+#define GCERT_PKCS8_SLHDSA_SHA2_256S 12u
+/** SLH-DSA-SHA2-256f. */
+#define GCERT_PKCS8_SLHDSA_SHA2_256F 13u
+/** SLH-DSA-SHAKE-128s. */
+#define GCERT_PKCS8_SLHDSA_SHAKE_128S 14u
+/** SLH-DSA-SHAKE-128f. */
+#define GCERT_PKCS8_SLHDSA_SHAKE_128F 15u
+/** SLH-DSA-SHAKE-192s. */
+#define GCERT_PKCS8_SLHDSA_SHAKE_192S 16u
+/** SLH-DSA-SHAKE-192f. */
+#define GCERT_PKCS8_SLHDSA_SHAKE_192F 17u
+/** SLH-DSA-SHAKE-256s. */
+#define GCERT_PKCS8_SLHDSA_SHAKE_256S 18u
+/** SLH-DSA-SHAKE-256f. */
+#define GCERT_PKCS8_SLHDSA_SHAKE_256F 19u
+
+/** HashSLH-DSA, SLH-DSA-SHA2-128s with SHA-256. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHA2_128S 20u
+/** HashSLH-DSA, SLH-DSA-SHA2-128f with SHA-256. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHA2_128F 21u
+/** HashSLH-DSA, SLH-DSA-SHA2-192s with SHA-512. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHA2_192S 22u
+/** HashSLH-DSA, SLH-DSA-SHA2-192f with SHA-512. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHA2_192F 23u
+/** HashSLH-DSA, SLH-DSA-SHA2-256s with SHA-512. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHA2_256S 24u
+/** HashSLH-DSA, SLH-DSA-SHA2-256f with SHA-512. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHA2_256F 25u
+/** HashSLH-DSA, SLH-DSA-SHAKE-128s with SHAKE128. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHAKE_128S 26u
+/** HashSLH-DSA, SLH-DSA-SHAKE-128f with SHAKE128. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHAKE_128F 27u
+/** HashSLH-DSA, SLH-DSA-SHAKE-192s with SHAKE256. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHAKE_192S 28u
+/** HashSLH-DSA, SLH-DSA-SHAKE-192f with SHAKE256. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHAKE_192F 29u
+/** HashSLH-DSA, SLH-DSA-SHAKE-256s with SHAKE256. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHAKE_256S 30u
+/** HashSLH-DSA, SLH-DSA-SHAKE-256f with SHAKE256. */
+#define GCERT_PKCS8_HASH_SLHDSA_SHAKE_256F 31u
+
 /**
  * @brief Key material viewed inside the PKCS#8 buffer.
  *
@@ -89,11 +149,11 @@ typedef struct GCERT_Pkcs8 {
   size_t e_len;                   ///< Length of @p e.
   const unsigned char * d;        ///< RSA private exponent.
   size_t d_len;                   ///< Length of @p d.
-  const unsigned char * scalar;   ///< Elliptic-curve scalar, or Ed25519 or ML-DSA seed.
+  const unsigned char * scalar;   ///< Elliptic-curve scalar, Ed25519 or ML-DSA seed, or SLH-DSA private key.
   size_t scalar_len;              ///< Length of @p scalar.
   const unsigned char * expanded; ///< ML-DSA expanded private key.
   size_t expanded_len;            ///< Length of @p expanded.
-  const unsigned char * pub;      ///< ML-DSA public key, when the file carries it.
+  const unsigned char * pub;      ///< ML-DSA or SLH-DSA public key, when the file carries it.
   size_t pub_len;                 ///< Length of @p pub.
   /* The five CRT values of an RSA key (RFC 8017 appendix A.1.2): all set, or
    * all NULL when the file lacks any of them or gives one as zero. */

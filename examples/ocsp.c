@@ -86,7 +86,7 @@ static int parse_hex(const char * text, unsigned char * out, size_t cap,
 }
 
 int main(int argc, char ** argv) {
-  unsigned char response[GCERT_X509_DER_MAX];
+  static unsigned char response[GCERT_OCSP_DER_MAX];
   unsigned char issuer[GCERT_X509_DER_MAX];
   unsigned char serial[32];
   unsigned char point[1u + 96u];

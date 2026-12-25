@@ -29,6 +29,8 @@
 #include <ghoti.io/certificate/macros.h>
 #include "../core/sec_result.h"
 
+#include <ghoti.io/certificate/pkcs12.h>
+
 #include <ghoti.io/security/des.h>
 #include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/md5.h>
@@ -44,7 +46,7 @@
 
 /* The largest ciphertext: a whole PKCS#12 bag of certificates, which with
  * ML-DSA's keys and signatures passes 64 KiB at eight certificates. */
-#define CT_MAX 131072u
+#define CT_MAX GCERT_PKCS12_DER_MAX
 #define SALT_MAX 128u
 #define BMP_MAX 514u
 

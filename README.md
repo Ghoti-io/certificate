@@ -115,9 +115,11 @@ includes every one of them.
 | Read an OCSP response, or build the request for one | [`ocsp.h`](include/ghoti.io/certificate/ocsp.h) | `gcert_ocsp_parse()`, `gcert_ocsp_request_build()` |
 | Walk raw DER | [`der.h`](include/ghoti.io/certificate/der.h) | `gcert_der_tlv()` |
 
-Keys can be RSA (up to 4096 bits), P-256, P-384, Ed25519, or ML-DSA-44, -65
-or -87 (FIPS 204, encoded as RFC 9881 says), in certificates, CRLs, OCSP
-responses and private-key files alike.
+Keys can be RSA (up to 4096 bits), P-256, P-384, Ed25519, ML-DSA-44, -65 or
+-87 (FIPS 204, encoded as RFC 9881 says), or any of SLH-DSA's twelve sets
+(FIPS 205, as RFC 9909 says), pure or HashSLH-DSA, in certificates, CRLs, OCSP
+responses and private-key files alike. SLH-DSA has no adopted TLS signature
+scheme, so such a key signs certificates but no handshake.
 
 ## More examples
 

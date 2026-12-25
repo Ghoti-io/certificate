@@ -42,7 +42,7 @@
 
 #include "../core/sec_result.h"
 #include "../der/der_int.h"
-#include "../mldsa/mldsa_int.h"
+#include "../pqsig/pqsig_int.h"
 #include "../pkcs8/pkcs8_int.h"
 #include "../x509/signed.h"
 
@@ -51,7 +51,8 @@
 #define RSA_MAX 512u
 #define RSA_E_MAX 8u
 
-/* The largest signature here is ML-DSA-87's; GCERT_SIG_MAX must hold it. */
+/* The largest signature made here is ML-DSA-87's; GCERT_SIG_MAX must hold it.
+ * No scheme signs with an SLH-DSA key, so its signatures never pass here. */
 typedef char gcert_sig_max_holds_mldsa87[GCERT_SIG_MAX >= GSEC_MLDSA87_SIG_LEN ? 1 : -1];
 
 struct GCERT_Key {
@@ -66,7 +67,7 @@ struct GCERT_Key {
   GSEC_RsaPrivateKey * rsa;   /* the CRT key object, or NULL; never changed */
   unsigned char scalar[48];   /* EC scalar, or the Ed25519 seed */
   size_t scalar_len;
-  unsigned char pub[GSEC_MLDSA87_PK_LEN];  /* x then y, or the Ed25519 or ML-DSA public key */
+  unsigned char pub[GSEC_MLDSA87_PK_LEN];  /* x then y, or the Ed25519, ML-DSA or SLH-DSA public key */
   size_t pub_len;
   unsigned char mldsa_sk[GSEC_MLDSA87_SK_LEN];  /* the expanded ML-DSA private key */
 };
@@ -129,7 +130,7 @@ static int fits(const SchemeInfo * s, uint32_t kind, int tls12) {
   }
   /* ML-DSA is a TLS 1.3 algorithm only (draft-ietf-tls-mldsa): TLS 1.2 has
    * no code point for it. */
-  if (tls12 && gcert_mldsa_by_kind(s->kind) != NULL) {
+  if (tls12 && gcert_pqsig_by_kind(s->kind) != NULL) {
     return 0;
   }
   if (tls12 && s->ec_hash != 0) {
@@ -167,14 +168,14 @@ static GCERT_Result digest_of(uint32_t ec_hash, const void * msg, size_t msg_len
  * came with it must be the same key, and one that came alone is checked as far
  * as the standard can check it; and a public key carried beside either must be
  * its own. Any disagreement is a malformed key, ::GCERT_ERR_CORRUPT. */
-static GCERT_Result load_mldsa(GCERT_Key * k, const GCERT_MlDsa * m, const GCERT_Pkcs8 * v) {
+static GCERT_Result load_mldsa(GCERT_Key * k, const GCERT_PqSig * m, const GCERT_Pkcs8 * v) {
   GSEC_Result made;
 
   if (v->scalar != NULL) {
     if (v->scalar_len != GSEC_MLDSA_SEED_LEN) {
       return GCERT_ERR_CORRUPT;
     }
-    made = m->keygen_from_seed(v->scalar, k->pub, k->mldsa_sk);
+    made = m->mldsa->keygen_from_seed(v->scalar, k->pub, k->mldsa_sk);
     if (made != GSEC_OK) {
       return gcert_from_gsec(made);
     }
@@ -187,7 +188,7 @@ static GCERT_Result load_mldsa(GCERT_Key * k, const GCERT_MlDsa * m, const GCERT
       return GCERT_ERR_CORRUPT;
     }
     memcpy(k->mldsa_sk, v->expanded, m->sk_len);
-    made = m->public_of(k->mldsa_sk, m->sk_len, k->pub);
+    made = m->mldsa->public_of(k->mldsa_sk, m->sk_len, k->pub);
     if (made != GSEC_OK) {
       return gcert_from_gsec(made);
     }
@@ -198,6 +199,29 @@ static GCERT_Result load_mldsa(GCERT_Key * k, const GCERT_MlDsa * m, const GCERT
   }
   k->kind = m->kind;
   k->pub_len = m->pk_len;
+  return GCERT_OK;
+}
+
+/* An SLH-DSA key is loaded to be matched with its certificate and to give its
+ * public half: no scheme signs with it, so the private key is not kept. It is
+ * checked all the same, as FIPS 205 section 3.1 proves possession: PK.root is
+ * made again from the seeds, so a damaged key does not load. */
+static GCERT_Result load_slhdsa(GCERT_Key * k, const GCERT_PqSig * s, const GCERT_Pkcs8 * v) {
+  GSEC_Result made;
+
+  if (v->scalar == NULL || v->scalar_len != s->sk_len) {
+    return GCERT_ERR_CORRUPT;
+  }
+  made = gsec_slhdsa_public(s->slhdsa, v->scalar, v->scalar_len, k->pub, s->pk_len);
+  if (made != GSEC_OK) {
+    return gcert_from_gsec(made);
+  }
+  if (v->pub != NULL && (v->pub_len != s->pk_len ||
+      gsec_equal(v->pub, k->pub, s->pk_len) != GSEC_OK)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  k->kind = s->kind;
+  k->pub_len = s->pk_len;
   return GCERT_OK;
 }
 
@@ -343,8 +367,12 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
       result = gcert_from_gsec(gsec_ed25519_public(k->scalar, k->pub));
       break;
     default: {
-      const GCERT_MlDsa * m = gcert_mldsa_by_pkcs8(v->kind);
-      result = m != NULL ? load_mldsa(k, m, v) : GCERT_ERR_UNSUPPORTED;
+      const GCERT_PqSig * m = gcert_pqsig_by_pkcs8(v->kind);
+      if (m == NULL) {
+        result = GCERT_ERR_UNSUPPORTED;
+      } else {
+        result = m->mldsa != NULL ? load_mldsa(k, m, v) : load_slhdsa(k, m, v);
+      }
       break;
     }
   }
@@ -735,8 +763,9 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
       break;
     }
     default: {
-      const GCERT_MlDsa * m = gcert_mldsa_by_kind(k->kind);
-      if (m == NULL) {
+      /* Only ML-DSA's rows of the scheme table are left: see fits(). */
+      const GCERT_PqSig * m = gcert_pqsig_by_kind(k->kind);
+      if (m == NULL || m->mldsa == NULL) {
         result = GCERT_ERR_INTERNAL;
         break;
       }
@@ -745,7 +774,7 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
         break;
       }
       /* The empty context, and fresh randomness (FIPS 204's hedged form). */
-      result = gcert_from_gsec(m->sign(k->mldsa_sk, m->sk_len, msg, msg_len, NULL, 0, out));
+      result = gcert_from_gsec(gcert_pqsig_sign(m, k->mldsa_sk, msg, msg_len, out));
       if (result == GCERT_OK) {
         *out_len = m->sig_len;
       }
@@ -823,9 +852,9 @@ static GCERT_Result verify_by(const GCERT_X509 * cert, GCERT_SigScheme scheme, i
       return gcert_from_gsec(gsec_rsa_pkcs1_v15_verify(s->hash, cert->n, cert->n_len, cert->e,
           cert->e_len, msg, msg_len, sig, sig_len));
     default: {
-      const GCERT_MlDsa * m = gcert_mldsa_by_kind(cert->key);
+      const GCERT_PqSig * m = gcert_pqsig_by_kind(cert->key);
       return m == NULL ? GCERT_ERR_UNSUPPORTED
-          : x509_mldsa_verify(m, cert->point, cert->point_len, msg, msg_len, sig, sig_len);
+          : x509_pqsig_verify(m, cert->point, cert->point_len, msg, msg_len, sig, sig_len);
     }
   }
 }

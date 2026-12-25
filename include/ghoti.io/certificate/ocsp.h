@@ -85,12 +85,20 @@ extern "C" {
 #define GCERT_OCSP_REQUEST_MAX 512u
 
 /**
+ * Largest OCSP response this library reads, in bytes. A response is a
+ * signature and, when a delegated responder signed it, that responder's
+ * certificate: with SLH-DSA each is up to about 50 KiB, so this is larger
+ * than ::GCERT_X509_DER_MAX.
+ */
+#define GCERT_OCSP_DER_MAX 262144u
+
+/**
  * @brief A parsed basic OCSP response. The view is valid while the DER is.
  */
 typedef struct GCERT_Ocsp {
   const unsigned char * tbs;      ///< The signed ResponseData, header included.
   size_t tbs_len;                 ///< Length of @p tbs.
-  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519 or an ML-DSA one (::GCERT_X509_MLDSA44).
+  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S).
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
   const unsigned char * sig;      ///< The signature bits (for ECDSA, see @p ecdsa_raw).
   size_t sig_len;                 ///< Length of @p sig.
@@ -145,7 +153,7 @@ typedef struct GCERT_Ocsp_Single {
  * by ::gcert_ocsp_nonce and ::gcert_ocsp_cert_next.
  *
  * @param der DER encoding. NULL only when @p len is 0.
- * @param len Length of @p der. Above ::GCERT_X509_DER_MAX is
+ * @param len Length of @p der. Above ::GCERT_OCSP_DER_MAX is
  *   ::GCERT_ERR_LIMIT.
  * @param out View. Not NULL.
  * @return ::GCERT_OK, ::GCERT_ERR_CORRUPT, ::GCERT_ERR_UNSUPPORTED,

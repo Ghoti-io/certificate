@@ -108,6 +108,71 @@ extern "C" {
 /** See ::GCERT_X509_MLDSA44. */
 #define GCERT_X509_MLDSA87 8u
 
+/**
+ * SLH-DSA (FIPS 205), as keys and as signatures, encoded as RFC 9909 says: the
+ * twelve parameter sets of pure SLH-DSA here, and the twelve of HashSLH-DSA
+ * below. Each has its own object identifier, so a key of one form does not
+ * verify a signature of the other (RFC 9909 section 8). The public key is the
+ * standard's 2n bytes, 32, 48 or 64, and a signature 7856 to 49856 bytes. A
+ * certificate signed with the largest leaves about 15 KiB of
+ * ::GCERT_X509_DER_MAX for everything else; one that does not fit is
+ * ::GCERT_ERR_LIMIT.
+ */
+/** SLH-DSA-SHA2-128s. */
+#define GCERT_X509_SLHDSA_SHA2_128S 9u
+/** SLH-DSA-SHA2-128f. */
+#define GCERT_X509_SLHDSA_SHA2_128F 10u
+/** SLH-DSA-SHA2-192s. */
+#define GCERT_X509_SLHDSA_SHA2_192S 11u
+/** SLH-DSA-SHA2-192f. */
+#define GCERT_X509_SLHDSA_SHA2_192F 12u
+/** SLH-DSA-SHA2-256s. */
+#define GCERT_X509_SLHDSA_SHA2_256S 13u
+/** SLH-DSA-SHA2-256f. */
+#define GCERT_X509_SLHDSA_SHA2_256F 14u
+/** SLH-DSA-SHAKE-128s. */
+#define GCERT_X509_SLHDSA_SHAKE_128S 15u
+/** SLH-DSA-SHAKE-128f. */
+#define GCERT_X509_SLHDSA_SHAKE_128F 16u
+/** SLH-DSA-SHAKE-192s. */
+#define GCERT_X509_SLHDSA_SHAKE_192S 17u
+/** SLH-DSA-SHAKE-192f. */
+#define GCERT_X509_SLHDSA_SHAKE_192F 18u
+/** SLH-DSA-SHAKE-256s. */
+#define GCERT_X509_SLHDSA_SHAKE_256S 19u
+/** SLH-DSA-SHAKE-256f. */
+#define GCERT_X509_SLHDSA_SHAKE_256F 20u
+
+/*
+ * HashSLH-DSA: the same parameter sets, each signing a digest of the message
+ * under the pre-hash its name carries (RFC 9909 sections 3 and 4). Each kind
+ * is its pure set's plus 12.
+ */
+/** HashSLH-DSA, SLH-DSA-SHA2-128s with SHA-256. */
+#define GCERT_X509_HASH_SLHDSA_SHA2_128S 21u
+/** HashSLH-DSA, SLH-DSA-SHA2-128f with SHA-256. */
+#define GCERT_X509_HASH_SLHDSA_SHA2_128F 22u
+/** HashSLH-DSA, SLH-DSA-SHA2-192s with SHA-512. */
+#define GCERT_X509_HASH_SLHDSA_SHA2_192S 23u
+/** HashSLH-DSA, SLH-DSA-SHA2-192f with SHA-512. */
+#define GCERT_X509_HASH_SLHDSA_SHA2_192F 24u
+/** HashSLH-DSA, SLH-DSA-SHA2-256s with SHA-512. */
+#define GCERT_X509_HASH_SLHDSA_SHA2_256S 25u
+/** HashSLH-DSA, SLH-DSA-SHA2-256f with SHA-512. */
+#define GCERT_X509_HASH_SLHDSA_SHA2_256F 26u
+/** HashSLH-DSA, SLH-DSA-SHAKE-128s with SHAKE128. */
+#define GCERT_X509_HASH_SLHDSA_SHAKE_128S 27u
+/** HashSLH-DSA, SLH-DSA-SHAKE-128f with SHAKE128. */
+#define GCERT_X509_HASH_SLHDSA_SHAKE_128F 28u
+/** HashSLH-DSA, SLH-DSA-SHAKE-192s with SHAKE256. */
+#define GCERT_X509_HASH_SLHDSA_SHAKE_192S 29u
+/** HashSLH-DSA, SLH-DSA-SHAKE-192f with SHAKE256. */
+#define GCERT_X509_HASH_SLHDSA_SHAKE_192F 30u
+/** HashSLH-DSA, SLH-DSA-SHAKE-256s with SHAKE256. */
+#define GCERT_X509_HASH_SLHDSA_SHAKE_256S 31u
+/** HashSLH-DSA, SLH-DSA-SHAKE-256f with SHAKE256. */
+#define GCERT_X509_HASH_SLHDSA_SHAKE_256F 32u
+
 /** extendedKeyUsage: anyExtendedKeyUsage. */
 #define GCERT_X509_EKU_ANY 0x01u
 
@@ -222,14 +287,14 @@ typedef struct GCERT_X509 {
   size_t subject_len;             ///< Length of @p subject.
   int64_t not_before;             ///< notBefore, as seconds since 1970-01-01 UTC.
   int64_t not_after;              ///< notAfter, in the same units.
-  uint32_t key;                   ///< Subject key kind: ::GCERT_X509_RSA, ::GCERT_X509_P256, ::GCERT_X509_P384, ::GCERT_X509_ED25519 or an ML-DSA one (::GCERT_X509_MLDSA44).
+  uint32_t key;                   ///< Subject key kind: ::GCERT_X509_RSA, ::GCERT_X509_P256, ::GCERT_X509_P384, ::GCERT_X509_ED25519, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
   const unsigned char * n;        ///< RSA modulus, when @p key is RSA.
   size_t n_len;                   ///< Length of @p n.
   const unsigned char * e;        ///< RSA public exponent, when @p key is RSA.
   size_t e_len;                   ///< Length of @p e.
-  const unsigned char * point;    ///< x then y for a curve key, or the Ed25519 or ML-DSA public key.
+  const unsigned char * point;    ///< x then y for a curve key, or the Ed25519, ML-DSA or SLH-DSA public key.
   size_t point_len;               ///< Length of @p point.
-  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519 or an ML-DSA one (::GCERT_X509_MLDSA44).
+  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
   const unsigned char * sig;      ///< The signature bits (for ECDSA, see @p ecdsa_raw).
   size_t sig_len;                 ///< Length of @p sig.
@@ -445,8 +510,10 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  * - **An RSA key below ::GCERT_X509_RSA_MIN_BITS** anywhere in the chain is
  *   ::GCERT_ERR_UNSUPPORTED. The three ML-DSA parameter sets are all
  *   accepted: the weakest, ML-DSA-44, is in FIPS 204's security category 2.
- * - **A keyUsage that RFC 9881 section 5 forbids for an ML-DSA key**, on any
- *   certificate of the path, the anchor included, is ::GCERT_ERR_MISMATCH:
+ *   All of SLH-DSA's are too, the 128-bit ones being category 1.
+ * - **A keyUsage that RFC 9881 section 5 forbids for an ML-DSA key, or
+ *   RFC 9909 section 6 for an SLH-DSA key**, on any certificate of the path,
+ *   the anchor included, is ::GCERT_ERR_MISMATCH. The two rules are one:
  *   when the extension is present it must have at least one of
  *   digitalSignature, nonRepudiation, keyCertSign and cRLSign, and none of
  *   keyEncipherment, dataEncipherment, keyAgreement, encipherOnly and
@@ -973,19 +1040,22 @@ typedef struct GCERT_X509_Tbs {
  * @brief The issuer's private key.
  *
  * @p hash selects the RSA digest. P-256 signs with SHA-256 and P-384 with
- * SHA-384. Ed25519 and ML-DSA ignore @p hash. @p d is the private exponent,
- * the scalar, the Ed25519 seed, or for ML-DSA either the 32-byte seed or the
- * expanded private key of FIPS 204 (2560, 4032 or 4896 bytes). An ML-DSA
- * signature is made with the empty context and with fresh randomness.
+ * SHA-384. Ed25519, ML-DSA and SLH-DSA ignore @p hash: each SLH-DSA kind
+ * fixes its own. @p d is the private exponent, the scalar, the Ed25519 seed,
+ * for ML-DSA either the 32-byte seed or the expanded private key of FIPS 204
+ * (2560, 4032 or 4896 bytes), or for SLH-DSA the 4n-byte private key of
+ * FIPS 205 (64, 96 or 128 bytes), which is what ::gcert_pkcs8_parse gives in
+ * @c scalar. An ML-DSA or SLH-DSA signature is made with the empty context and
+ * with fresh randomness.
  */
 typedef struct GCERT_X509_Signer {
   uint32_t key;        ///< Issuer key kind, a ::GCERT_X509_RSA or other key constant.
-  uint32_t hash;       ///< RSA digest id; ignored for the curve, Ed25519 and ML-DSA keys.
+  uint32_t hash;       ///< RSA digest id; ignored for every other kind of key.
   const void * n;      ///< RSA modulus, when @p key is RSA.
   size_t n_len;        ///< Length of @p n.
   const void * e;      ///< RSA public exponent, when @p key is RSA.
   size_t e_len;        ///< Length of @p e.
-  const void * d;      ///< The private exponent, scalar, Ed25519 seed, or ML-DSA seed or expanded key.
+  const void * d;      ///< The private exponent, scalar, Ed25519 seed, ML-DSA seed or expanded key, or SLH-DSA private key.
   size_t d_len;        ///< Length of @p d.
 } GCERT_X509_Signer;
 
@@ -998,7 +1068,7 @@ typedef struct GCERT_X509_Signer {
  * subject and authority key identifiers when theirs are; and then
  * @p tbs->extensions, as given. Nothing else is written.
  *
- * A certificate with an ML-DSA subject key whose keyUsage RFC 9881 section 5
+ * A certificate with an ML-DSA or SLH-DSA subject key whose keyUsage its RFC
  * forbids (see ::gcert_x509_path) is ::GCERT_ERR_INVALID.
  *
  * The certificate is parsed with ::gcert_x509_parse before it is returned,
@@ -1010,7 +1080,9 @@ typedef struct GCERT_X509_Signer {
  * always parses.
  *
  * @param out The certificate. Wiped on failure. ::GCERT_X509_DER_MAX bytes
- *   holds any; one signed by ML-DSA-87 with an ML-DSA-87 key is about 7.5 KiB.
+ *   holds any; one signed by ML-DSA-87 with an ML-DSA-87 key is about 7.5 KiB,
+ *   and one signed with SLH-DSA-SHA2-256f about 50 KiB. Signing with a small
+ *   SLH-DSA set ("s") takes up to seconds.
  * @param out_len Receives the certificate length.
  * @return ::GCERT_OK, ::GCERT_ERR_INVALID, ::GCERT_ERR_LIMIT, ::GCERT_ERR_OOM,
  *   ::GCERT_ERR_IO, or ::GCERT_ERR_INTERNAL.

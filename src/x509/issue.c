@@ -27,7 +27,7 @@
 
 #include <ghoti.io/certificate/macros.h>
 #include "../core/sec_result.h"
-#include "../mldsa/mldsa_int.h"
+#include "../pqsig/pqsig_int.h"
 #include "signed.h"
 
 #include <ghoti.io/certificate/allocator.h>
@@ -273,7 +273,7 @@ static int alg_for(const GCERT_X509_Signer * signer, const unsigned char ** alg,
     return 1;
   }
   if (signer->key != GCERT_X509_RSA) {
-    const GCERT_MlDsa * m = gcert_mldsa_by_kind(signer->key);
+    const GCERT_PqSig * m = gcert_pqsig_by_kind(signer->key);
     if (m == NULL) {
       return 0;
     }
@@ -297,7 +297,7 @@ static int alg_for(const GCERT_X509_Signer * signer, const unsigned char ** alg,
 }
 
 static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
-  const GCERT_MlDsa * mldsa = gcert_mldsa_by_kind(tbs->subject_key);
+  const GCERT_PqSig * pq = gcert_pqsig_by_kind(tbs->subject_key);
   size_t spki = open_tlv(o);
   size_t mark;
 
@@ -318,14 +318,14 @@ static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
     add_byte(o, 0x04);
     add(o, tbs->point, tbs->point_len);
     close_tlv(o, mark, 0x03);
-  } else if (tbs->subject_key == GCERT_X509_ED25519 || mldsa != NULL) {
-    size_t want = mldsa != NULL ? mldsa->pk_len : 32u;
+  } else if (tbs->subject_key == GCERT_X509_ED25519 || pq != NULL) {
+    size_t want = pq != NULL ? pq->pk_len : 32u;
     if (tbs->point == NULL || tbs->point_len != want) {
       o->bad = 1;
       return;
     }
-    if (mldsa != NULL) {
-      add(o, mldsa->alg, sizeof mldsa->alg);
+    if (pq != NULL) {
+      add(o, pq->alg, sizeof pq->alg);
     } else {
       mark = open_tlv(o);
       add_oid(o, OID_ED25519, sizeof OID_ED25519);
@@ -503,10 +503,11 @@ static GCERT_Result issue_fail(void * out, size_t out_cap, GCERT_Result result) 
 }
 
 /* What one call needs beside the certificate itself, in one allocation: an
- * ML-DSA key and signature are thousands of bytes each. */
+ * ML-DSA key is thousands of bytes, and an SLH-DSA signature tens of
+ * thousands. */
 typedef struct {
   unsigned char cert[GCERT_X509_DER_MAX];
-  unsigned char sig[GSEC_MLDSA87_SIG_LEN];
+  unsigned char sig[GSEC_SLHDSA_SIGNATURE_MAX];  /* the longest of any kind */
   unsigned char pk[GSEC_MLDSA87_PK_LEN];
   unsigned char sk[GSEC_MLDSA87_SK_LEN];
 } Work;
@@ -515,7 +516,7 @@ typedef struct {
  * how many bytes were written. */
 static GCERT_Result sign_tbs(Work * work, const GCERT_X509_Signer * signer,
     const void * msg, size_t msg_len, size_t * sig_len) {
-  const GCERT_MlDsa * mldsa = gcert_mldsa_by_kind(signer->key);
+  const GCERT_PqSig * pq = gcert_pqsig_by_kind(signer->key);
   unsigned char * sig = work->sig;
 
   if (signer->key == GCERT_X509_P256) {
@@ -539,20 +540,20 @@ static GCERT_Result sign_tbs(Work * work, const GCERT_X509_Signer * signer,
     *sig_len = 64;
     return gcert_from_gsec(gsec_ed25519_sign(signer->d, msg, msg_len, sig));
   }
-  if (mldsa != NULL) {
+  if (pq != NULL) {
     const void * sk = signer->d;
     GSEC_Result made;
-    if (signer->d_len == GSEC_MLDSA_SEED_LEN) {
-      made = mldsa->keygen_from_seed(signer->d, work->pk, work->sk);
+    if (pq->mldsa != NULL && signer->d_len == GSEC_MLDSA_SEED_LEN) {
+      made = pq->mldsa->keygen_from_seed(signer->d, work->pk, work->sk);
       if (made != GSEC_OK) {
         return gcert_from_gsec(made);
       }
       sk = work->sk;
-    } else if (signer->d_len != mldsa->sk_len) {
+    } else if (signer->d_len != pq->sk_len) {
       return GCERT_ERR_INVALID;
     }
-    *sig_len = mldsa->sig_len;
-    made = mldsa->sign(sk, mldsa->sk_len, msg, msg_len, NULL, 0, sig);
+    *sig_len = pq->sig_len;
+    made = gcert_pqsig_sign(pq, sk, msg, msg_len, sig);
     /* A key the primitive finds malformed is a bad argument here. */
     return made == GSEC_ERR_CORRUPT ? GCERT_ERR_INVALID : gcert_from_gsec(made);
   }
@@ -659,7 +660,7 @@ GCERT_Result gcert_x509_issue(const GCERT_X509_Tbs * tbs,
     /* What was built is what a reader will see, so it is read before it is
      * handed back. The caller's extensions are copied in unchecked, and a
      * malformed or repeated one makes a certificate no parser accepts; one
-     * that gives an ML-DSA key a usage RFC 9881 forbids is not issued. */
+     * that gives an ML-DSA or SLH-DSA key a usage its RFC forbids is not issued. */
     GCERT_X509 check;
     if (gcert_x509_parse(work->cert, cert_len, &check) != GCERT_OK ||
         gcert_x509_usage_fits_key(&check) != GCERT_OK) {

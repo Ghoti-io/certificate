@@ -28,6 +28,8 @@
 #include <ghoti.io/certificate/macros.h>
 #include "../core/sec_result.h"
 
+#include <ghoti.io/certificate/pkcs12.h>
+
 #include <ghoti.io/security/aes_cbc.h>
 #include <ghoti.io/security/des.h>
 #include <ghoti.io/security/pbkdf2.h>
@@ -336,8 +338,8 @@ GCERT_Result gcert_pbes2_decrypt(uint32_t iter_max, const GCERT_Der * alg,
   iv = field.value;
   iv_len = field.value_len;
   if (ct_len == 0 || (ct_len % block) != 0 || ct_len > out_cap ||
-      ct_len > 65536u) {
-    return ct_len > out_cap || ct_len > 65536u ? GCERT_ERR_LIMIT
+      ct_len > GCERT_PKCS12_DER_MAX) {
+    return ct_len > out_cap || ct_len > GCERT_PKCS12_DER_MAX ? GCERT_ERR_LIMIT
         : GCERT_ERR_CORRUPT;
   }
   /* The count was checked against this library's own limit, which is the one

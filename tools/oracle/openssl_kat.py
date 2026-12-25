@@ -38,6 +38,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compare
 import oracle_env
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import slhdsa_prehash
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
@@ -157,7 +160,8 @@ def diff_certs():
         ("mldsa44", ["-newkey", "ML-DSA-44"]),
         ("mldsa65", ["-newkey", "ML-DSA-65"]),
         ("mldsa87", ["-newkey", "ML-DSA-87"]),
-    )
+    ) + tuple(("slhdsa-" + name, ["-newkey", "SLH-DSA-" + name.upper()])
+              for name in slhdsa_prehash.SETS)
     config = (
         "[req]\n"
         "distinguished_name = dn\n"
@@ -1709,6 +1713,8 @@ def diff_issue():
                 kinds.append(("mldsa%s-%s" % (bits, form), [
                     "-provparam", "ml-dsa.output_formats=" + form,
                     "-algorithm", "ML-DSA-" + bits]))
+        for name in slhdsa_prehash.SETS:
+            kinds.append(("slhdsa-" + name, ["-algorithm", "SLH-DSA-" + name.upper()]))
         for name, genargs in kinds:
             key = os.path.join(scratch, name + ".key")
             der = os.path.join(scratch, name + ".der")
@@ -1730,8 +1736,59 @@ def diff_issue():
                 sys.stderr.write("issue %s: the certificate has another public key\n" % name)
                 return 1
         print("issue: OpenSSL verifies %d certificates this library issued" % len(kinds))
+        if diff_issue_hash_slhdsa(binary, scratch) != 0:
+            return 1
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+    return 0
+
+
+def diff_issue_hash_slhdsa(binary, scratch):
+    """The same under the HashSLH-DSA identifiers, which OpenSSL does not
+    have: the key is OpenSSL's under the other identifier, and OpenSSL checks
+    the signature over the message slhdsa_prehash builds."""
+    for name in slhdsa_prehash.SETS:
+        pure_key = os.path.join(scratch, name + ".pure.key")
+        key = os.path.join(scratch, name + ".hash.key")
+        der = os.path.join(scratch, name + ".hash.der")
+        public = os.path.join(scratch, name + ".hash.pub")
+        must(ossl(["genpkey", "-algorithm", "SLH-DSA-" + name.upper(), "-out", pure_key],
+                  scratch), "genpkey " + name)
+        with open(pure_key, "r", encoding="ascii") as handle:
+            body = "".join(line for line in handle.read().split()
+                           if "-" not in line and line not in ("PRIVATE", "KEY"))
+        info = base64.b64decode(body)
+        pure_oid = slhdsa_prehash.pure_oid(name)
+        if info.count(pure_oid) != 1:
+            sys.stderr.write("issue hash-%s: no identifier to replace\n" % name)
+            return 1
+        info = info.replace(pure_oid, slhdsa_prehash.hash_oid(name))
+        write(key, "-----BEGIN PRIVATE KEY-----\n%s-----END PRIVATE KEY-----\n"
+              % base64.encodebytes(info).decode("ascii"))
+        done = subprocess.run([binary, key, der], capture_output=True, text=True)
+        if done.returncode != 0:
+            sys.stderr.write("issue hash-%s: %s\n" % (name, done.stderr))
+            return 1
+        must(ossl(["pkey", "-in", pure_key, "-pubout", "-out", public], scratch),
+             "pkey " + name)
+        with open(der, "rb") as handle:
+            certificate = handle.read()
+        # The public key is PK.seed and PK.root, the second half of the key.
+        public_len = 32 if "128" in name else 48 if "192" in name else 64
+        if info[-public_len:] not in certificate:
+            sys.stderr.write("issue hash-%s: the certificate has another public key\n" % name)
+            return 1
+        if not slhdsa_prehash.verify(certificate, name, public, scratch,
+                                     lambda args: ossl(args, scratch)):
+            sys.stderr.write("issue hash-%s: the reference refuses the signature\n" % name)
+            return 1
+        damaged = certificate[:-1] + bytes([certificate[-1] ^ 1])
+        if slhdsa_prehash.verify(damaged, name, public, scratch,
+                                 lambda args: ossl(args, scratch)):
+            sys.stderr.write("issue hash-%s: the reference accepts a damaged one\n" % name)
+            return 1
+    print("issue: OpenSSL verifies %d HashSLH-DSA signatures this library made"
+          % len(slhdsa_prehash.SETS))
     return 0
 
 

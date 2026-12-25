@@ -37,7 +37,7 @@
 #include <ghoti.io/security/sha512.h>
 
 #include "../der/der_int.h"
-#include "../mldsa/mldsa_int.h"
+#include "../pqsig/pqsig_int.h"
 #include "signed.h"
 
 static const unsigned char OID_RSA_MD5[] = {
@@ -131,15 +131,15 @@ GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash
     }
     return GCERT_OK;
   } else {
-    const GCERT_MlDsa * m = gcert_mldsa_by_oid(&oid);
-    if (m == NULL) {
+    const GCERT_PqSig * s = gcert_pqsig_by_oid(&oid);
+    if (s == NULL) {
       return GCERT_ERR_UNSUPPORTED;
     }
-    /* RFC 9881 section 3: the parameters are absent. */
+    /* RFC 9881 section 3 and RFC 9909 section 3: the parameters are absent. */
     if (left != 0) {
       return GCERT_ERR_CORRUPT;
     }
-    *key = m->kind;
+    *key = s->kind;
     return GCERT_OK;
   }
   if (*key == GCERT_X509_RSA) {
@@ -204,7 +204,7 @@ GCERT_Result x509_sig_bits(uint32_t key, const unsigned char * bits,
     size_t bits_len, const unsigned char ** sig, size_t * sig_len,
     unsigned char raw[96]) {
   if (key == GCERT_X509_RSA || key == GCERT_X509_ED25519 ||
-      gcert_mldsa_by_kind(key) != NULL) {
+      gcert_pqsig_by_kind(key) != NULL) {
     *sig = bits;
     *sig_len = bits_len;
     return GCERT_OK;
@@ -273,17 +273,16 @@ static GCERT_Result ecdsa_verify(uint32_t key, uint32_t hash,
       digest_len, cut));
 }
 
-GCERT_Result x509_mldsa_verify(const GCERT_MlDsa * m, const unsigned char * pk,
+GCERT_Result x509_pqsig_verify(const GCERT_PqSig * s, const unsigned char * pk,
     size_t pk_len, const void * msg, size_t msg_len, const void * sig, size_t sig_len) {
   GSEC_Result made;
 
-  if (sig_len != m->sig_len || pk_len != m->pk_len) {
+  if (sig_len != s->sig_len || pk_len != s->pk_len) {
     return GCERT_ERR_MISMATCH;
   }
-  /* The empty context, which RFC 9881 and TLS 1.3 both use. */
-  made = m->verify(pk, pk_len, msg, msg_len, sig, sig_len, NULL, 0);
-  /* A hint that is not a hint's one encoding is a signature that does not
-   * verify, not a corrupt file: the file parsed. */
+  made = gcert_pqsig_verify(s, pk, pk_len, msg, msg_len, sig, sig_len);
+  /* An ML-DSA hint that is not a hint's one encoding is a signature that does
+   * not verify, not a corrupt file: the file parsed. */
   return made == GSEC_ERR_CORRUPT ? GCERT_ERR_MISMATCH : gcert_from_gsec(made);
 }
 
@@ -311,9 +310,9 @@ GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash, const unsigned char * 
     return gcert_from_gsec(gsec_ed25519_verify(issuer->point, tbs, tbs_len, sig));
   }
   {
-    const GCERT_MlDsa * m = gcert_mldsa_by_kind(issuer->key);
-    if (m != NULL) {
-      return x509_mldsa_verify(m, issuer->point, issuer->point_len, tbs, tbs_len, sig, sig_len);
+    const GCERT_PqSig * s = gcert_pqsig_by_kind(issuer->key);
+    if (s != NULL) {
+      return x509_pqsig_verify(s, issuer->point, issuer->point_len, tbs, tbs_len, sig, sig_len);
     }
   }
   return GCERT_ERR_UNSUPPORTED;

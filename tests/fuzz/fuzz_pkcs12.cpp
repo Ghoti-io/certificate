@@ -26,8 +26,8 @@ static int expensive(const uint8_t * data, size_t size) {
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
-  /* An ML-DSA-65 archive is near 16 KiB. */
-  unsigned char scratch[32768];
+  /* An ML-DSA-65 archive is near 16 KiB and an SLH-DSA-128f one near 35. */
+  static unsigned char scratch[131072];
   GCERT_Pkcs12 bag;
   GCERT_Result result;
 

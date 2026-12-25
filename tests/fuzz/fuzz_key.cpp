@@ -99,7 +99,7 @@ static void exercise(GCERT_Key * k) {
     static_cast<GCERT_SigScheme>(0x0fff)};
   const uint32_t kind = gcert_key_kind(k);
   if ((kind < GCERT_X509_RSA || kind > GCERT_X509_ED25519) &&
-      (kind < GCERT_X509_MLDSA44 || kind > GCERT_X509_MLDSA87)) {
+      (kind < GCERT_X509_MLDSA44 || kind > GCERT_X509_HASH_SLHDSA_SHAKE_256F)) {
     __builtin_trap();
   }
   unsigned char der[16384];

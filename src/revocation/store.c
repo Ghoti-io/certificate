@@ -1009,7 +1009,7 @@ static GCERT_Result add(GCERT_RevocationStore * s, unsigned kind, const void * d
   GCERT_Result r;
 
   /* The parser's bound first, so an oversized input is not copied. */
-  if (kind == GCERT_EVIDENCE_CRL ? len > s->lim.max_crl_bytes : len > GCERT_X509_DER_MAX) {
+  if (kind == GCERT_EVIDENCE_CRL ? len > s->lim.max_crl_bytes : len > GCERT_OCSP_DER_MAX) {
     return GCERT_ERR_LIMIT;
   }
   e = (GCERT_RevEntry *)gcert_wiped_calloc(s->alloc, 1, sizeof *e);

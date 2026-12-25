@@ -32,7 +32,7 @@
 #include <ghoti.io/security/secret.h>
 
 #include "../der/der_int.h"
-#include "../mldsa/mldsa_int.h"
+#include "../pqsig/pqsig_int.h"
 #include "pbes2.h"
 #include "pkcs8_int.h"
 
@@ -226,7 +226,7 @@ static GCERT_Result parse_ec(const unsigned char * p, size_t n, size_t want,
  *   expandedKey OCTET STRING,
  *   both SEQUENCE { seed OCTET STRING, expandedKey OCTET STRING },
  * told apart by the tag. Bytes with no tag around them are none of these. */
-static GCERT_Result parse_mldsa(const unsigned char * p, size_t n, const GCERT_MlDsa * m,
+static GCERT_Result parse_mldsa(const unsigned char * p, size_t n, const GCERT_PqSig * m,
     GCERT_Pkcs8 * out) {
   GCERT_Der value;
   GCERT_Der seed;
@@ -272,11 +272,24 @@ static GCERT_Result parse_mldsa(const unsigned char * p, size_t n, const GCERT_M
   return GCERT_OK;
 }
 
-/* What may follow an ML-DSA privateKey (RFC 5958 section 2): attributes [0],
- * and in a version 2 structure the publicKey [1], which is read, since a key
- * whose public half is not its own is not one to use. */
-static GCERT_Result parse_mldsa_tail(const unsigned char * cursor, size_t left, int version,
-    const GCERT_MlDsa * m, GCERT_Pkcs8 * out) {
+/* RFC 9909 section 7: the privateKey of an SLH-DSA key is the standard's 4n
+ * bytes themselves, with nothing around them. */
+static GCERT_Result parse_slhdsa(const unsigned char * p, size_t n, const GCERT_PqSig * s,
+    GCERT_Pkcs8 * out) {
+  if (n != s->sk_len) {
+    return GCERT_ERR_CORRUPT;
+  }
+  out->scalar = p;
+  out->scalar_len = n;
+  out->kind = s->pkcs8_kind;
+  return GCERT_OK;
+}
+
+/* What may follow an ML-DSA or SLH-DSA privateKey (RFC 5958 section 2):
+ * attributes [0], and in a version 2 structure the publicKey [1], which is
+ * read, since a key whose public half is not its own is not one to use. */
+static GCERT_Result parse_pqsig_tail(const unsigned char * cursor, size_t left, int version,
+    const GCERT_PqSig * m, GCERT_Pkcs8 * out) {
   GCERT_Der field;
   int attributes = 0;
 
@@ -309,7 +322,7 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
   size_t left;
   const unsigned char * be;
   size_t be_len;
-  const GCERT_MlDsa * mldsa = NULL;
+  const GCERT_PqSig * pq = NULL;
   int version;
 
   if (out == NULL || (der == NULL && len != 0)) {
@@ -432,8 +445,9 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
       out->scalar_len = 32;
       out->kind = GCERT_PKCS8_ED25519;
       result = GCERT_OK;
-    } else if ((mldsa = gcert_mldsa_by_oid(&oid)) != NULL) {
-      /* RFC 9881 section 2: the parameters are absent. */
+    } else if ((pq = gcert_pqsig_by_oid(&oid)) != NULL) {
+      /* RFC 9881 section 2 and RFC 9909 section 3: the parameters are
+       * absent. */
       if (alg_left != 0) {
         clear_out(out);
         return GCERT_ERR_CORRUPT;
@@ -443,9 +457,10 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
         clear_out(out);
         return GCERT_ERR_CORRUPT;
       }
-      result = parse_mldsa(field.value, field.value_len, mldsa, out);
+      result = pq->mldsa != NULL ? parse_mldsa(field.value, field.value_len, pq, out)
+          : parse_slhdsa(field.value, field.value_len, pq, out);
       if (result == GCERT_OK) {
-        result = parse_mldsa_tail(cursor, left, version, mldsa, out);
+        result = parse_pqsig_tail(cursor, left, version, pq, out);
         left = 0;
       }
     } else {

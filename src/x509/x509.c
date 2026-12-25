@@ -37,7 +37,7 @@
 
 #include "../chain/chain_int.h"
 #include "../der/der_int.h"
-#include "../mldsa/mldsa_int.h"
+#include "../pqsig/pqsig_int.h"
 #include "../names/dn_int.h"
 #include "constraints_int.h"
 #include "extensions_int.h"
@@ -259,9 +259,9 @@ static GCERT_Result parse_spki(const GCERT_Der * spki, GCERT_X509 * out) {
       return GCERT_OK;
     }
     {
-      /* RFC 9881 section 4: the parameters are absent, and the BIT STRING is
-       * the raw public key, with nothing around it. */
-      const GCERT_MlDsa * m = gcert_mldsa_by_oid(&oid);
+      /* RFC 9881 section 4 and RFC 9909 section 5: the parameters are absent,
+       * and the BIT STRING is the raw public key, with nothing around it. */
+      const GCERT_PqSig * m = gcert_pqsig_by_oid(&oid);
       if (m != NULL) {
         if (alg_left != 0 || bits_len != m->pk_len) {
           return GCERT_ERR_CORRUPT;
@@ -1023,8 +1023,9 @@ static GCERT_Result key_big_enough(const GCERT_X509 * cert) {
   return GCERT_OK;
 }
 
-/* RFC 9881 section 5: what the keyUsage of a certificate with an ML-DSA key
- * may and must say, when the extension is present. A signature key that also
+/* RFC 9881 section 5 and RFC 9909 section 6, which say the same: what the
+ * keyUsage of a certificate with an ML-DSA or SLH-DSA key may and must say,
+ * when the extension is present. A signature key that also
  * claims to encipher or agree keys is misissued, and is not trusted. */
 GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert) {
   unsigned sign = GCERT_X509_KU_DIGITAL_SIGNATURE | GCERT_X509_KU_CONTENT_COMMITMENT |
@@ -1032,7 +1033,7 @@ GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert) {
   unsigned other = GCERT_X509_KU_KEY_ENCIPHERMENT | GCERT_X509_KU_DATA_ENCIPHERMENT |
       GCERT_X509_KU_KEY_AGREEMENT | GCERT_X509_KU_ENCIPHER_ONLY |
       GCERT_X509_KU_DECIPHER_ONLY;
-  if (gcert_mldsa_by_kind(cert->key) == NULL || !cert->key_usage_set) {
+  if (gcert_pqsig_by_kind(cert->key) == NULL || !cert->key_usage_set) {
     return GCERT_OK;
   }
   return (cert->key_usage & sign) != 0 && (cert->key_usage & other) == 0

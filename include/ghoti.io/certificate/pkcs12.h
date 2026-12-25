@@ -65,8 +65,9 @@ extern "C" {
 
 /** Largest PFX ::gcert_pkcs12_open reads; a longer one is ::GCERT_ERR_LIMIT.
  * It holds ::GCERT_PKCS12_CERT_MAX certificates of any kind here, the largest
- * of which (ML-DSA-87) are about 7.5 KiB each, and a key. */
-#define GCERT_PKCS12_DER_MAX 131072u
+ * of which (signed with SLH-DSA-SHA2-256f or SHAKE-256f) are about 50 KiB
+ * each, and a key. */
+#define GCERT_PKCS12_DER_MAX 524288u
 
 /**
  * @brief A private key and the certificates that travelled with it.

@@ -104,7 +104,9 @@ typedef enum GCERT_SigScheme {
   GCERT_SIG_MLDSA87 = 0x0906             ///< ML-DSA-87; an ML-DSA-87 key. TLS 1.3 only.
 } GCERT_SigScheme;
 
-/** Largest signature ::gcert_key_sign produces, in bytes: ML-DSA-87's. */
+/** Largest signature ::gcert_key_sign produces, in bytes: ML-DSA-87's.
+ * SLH-DSA's signatures are far longer and never come from it: see the note
+ * on SLH-DSA at ::gcert_key_from_pkcs8. */
 #define GCERT_SIG_MAX 4627u
 
 /** @brief An opaque private key. Holds secret bytes; free it with ::gcert_key_free. */
@@ -126,6 +128,16 @@ typedef struct GCERT_Key GCERT_Key;
  * its seed must be the one the seed gives, and a public key carried in the
  * file must be the key's own; a disagreement is ::GCERT_ERR_CORRUPT, as is an
  * expanded key alone that is not a well-formed one.
+ *
+ * An SLH-DSA key (RFC 9909 section 7) is checked as it is loaded: its public
+ * root is computed again from its seeds (FIPS 205 section 3.1), which costs
+ * what generating the key did, up to a few hundred milliseconds for a small
+ * set, and a key that disagrees, with its own root or with a public key
+ * carried beside it, is ::GCERT_ERR_CORRUPT. No ::GCERT_SigScheme signs with
+ * an SLH-DSA key, because TLS has no adopted code point for one, so the
+ * object keeps only the public half: ::gcert_key_kind, ::gcert_key_public and
+ * ::gcert_key_matches work, ::gcert_key_sign is ::GCERT_ERR_UNSUPPORTED, and
+ * ::gcert_x509_issue takes the private key bytes from ::gcert_pkcs8_parse.
  *
  * @param allocator NULL for cutil's default. Kept; it must outlive the key.
  *   The key object made for an RSA key with CRT values, which holds its
@@ -177,8 +189,8 @@ typedef struct GCERT_KeyPublic {
   size_t n_len;                  ///< Length of @p n; 0 for the others.
   const unsigned char * e;       ///< RSA public exponent, no leading zero bytes; NULL for the others.
   size_t e_len;                  ///< Length of @p e; 0 for the others.
-  const unsigned char * point;   ///< x then y for a curve key, or the Ed25519 or ML-DSA public key; NULL for RSA.
-  size_t point_len;              ///< Length of @p point: 64, 96, 32, or 1312, 1952 or 2592; 0 for RSA.
+  const unsigned char * point;   ///< x then y for a curve key, or the Ed25519, ML-DSA or SLH-DSA public key; NULL for RSA.
+  size_t point_len;              ///< Length of @p point: 64, 96, 32, 1312, 1952 or 2592, or SLH-DSA's 32, 48 or 64; 0 for RSA.
 } GCERT_KeyPublic;
 
 /**
