@@ -8,6 +8,8 @@
 #   <name>.legacy.pem   PKCS#1 or SEC1 ("RSA PRIVATE KEY", "EC PRIVATE KEY"); not for ed25519
 #   <name>.cert.der     a self-signed certificate for the key
 #   <name>.<scheme>.sig OpenSSL's signature of `message` with that scheme
+# for each P-curve also <name>.<form>.pem: compressed and hybrid points, no
+# public key, and explicit curve parameters,
 # and rsa.enc.pem, the RSA key as an ENCRYPTED PRIVATE KEY under the password in
 # `password`, and combined.pem, a certificate then a key in one file.
 #
@@ -50,6 +52,16 @@ q openssl rsa -in rsa.key -traditional -out "$OUT/rsa.legacy.pem"
 q openssl ec -in p256.key -out "$OUT/p256.legacy.pem"
 q openssl ec -in p384.key -out "$OUT/p384.legacy.pem"
 q openssl ec -in p521.key -out "$OUT/p521.legacy.pem"
+# The other forms OpenSSL writes an EC key in.
+for name in p256 p384 p521; do
+  k=$name.key
+  q openssl ec -in $k -conv_form compressed -out "$OUT/$name.compressed.legacy.pem"
+  q openssl pkey -in $k -ec_conv_form compressed -out "$OUT/$name.compressed.pk8.pem"
+  q openssl ec -in $k -no_public -out "$OUT/$name.nopub.legacy.pem"
+  q openssl ec -in $k -conv_form hybrid -out "$OUT/$name.hybrid.legacy.pem"
+  q openssl ec -in $k -param_enc explicit -out "$OUT/$name.explicit.legacy.pem"
+  q openssl pkey -in $k -ec_param_enc explicit -out "$OUT/$name.explicit.pk8.pem"
+done
 q openssl pkcs8 -topk8 -v2 aes-256-cbc -passout pass:hunter2 -in rsa.key -out "$OUT/rsa.enc.pem"
 
 openssl x509 -inform DER -in "$OUT/rsa.cert.der" -out cert.pem

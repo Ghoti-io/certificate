@@ -1222,6 +1222,26 @@ Whether the key's curve is one the peer offered in `supported_groups`
 chooses a key. These functions sign or verify on whichever curve the key is
 on.
 
+### After the private key
+
+A PKCS#8 file (RFC 5958's OneAsymmetricKey) may carry, after `privateKey`,
+attributes and then a `publicKey`, the latter only in a version 2 structure.
+Anything else there, either one twice, or the two out of order, is
+`GCERT_ERR_CORRUPT`, for every kind of key; attributes are not read. A
+`publicKey` that is not the private key's refuses the key, because what comes
+with a key is what a caller may publish for it. It is the DER of an
+RSAPublicKey with the same modulus and exponent; an elliptic-curve point,
+uncompressed or compressed, which must also be the point an ECPrivateKey
+carries when there are both (hybrid is `GCERT_ERR_UNSUPPORTED`); or the
+public key's octets for Ed25519 (RFC 8410), ML-DSA (RFC 9881) and SLH-DSA
+(RFC 9909). `gcert_pkcs8_parse` judges the form of each and compares the RSA
+one; loading the key compares the rest with the public key it derives.
+
+The field is implicitly tagged, `[1]` primitive. A file that wraps the BIT
+STRING in an explicit `[1]` is refused.
+
+X25519, X448 and Ed448 keys are `GCERT_ERR_UNSUPPORTED` with or without one.
+
 ### Elliptic curves
 
 P-256, P-384 and P-521 (secp256r1, secp384r1, secp521r1), everywhere a key or a

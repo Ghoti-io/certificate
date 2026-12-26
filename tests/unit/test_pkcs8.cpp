@@ -21,6 +21,13 @@ std::vector<unsigned char> load(const char * name) {
       std::istreambuf_iterator<char>());
 }
 
+std::vector<unsigned char> slurp(const std::string & path) {
+  std::ifstream in(path, std::ios::binary);
+  EXPECT_TRUE(in.good()) << path;
+  return std::vector<unsigned char>(std::istreambuf_iterator<char>(in),
+      std::istreambuf_iterator<char>());
+}
+
 std::string text(const char * name) {
   std::ifstream in(gsectest::data_dir() + "/certs/" + name);
   EXPECT_TRUE(in.good()) << name;
@@ -83,8 +90,12 @@ Bytes tlv(unsigned char tag, const Bytes & body) {
   Bytes out{tag};
   if (body.size() < 128) {
     out.push_back(static_cast<unsigned char>(body.size()));
-  } else {
+  } else if (body.size() < 256) {
     out.push_back(0x81);
+    out.push_back(static_cast<unsigned char>(body.size()));
+  } else {
+    out.push_back(0x82);
+    out.push_back(static_cast<unsigned char>(body.size() >> 8));
     out.push_back(static_cast<unsigned char>(body.size()));
   }
   out.insert(out.end(), body.begin(), body.end());
@@ -259,6 +270,245 @@ TEST(Pkcs8Ec, NothingElseFollowsTheScalar) {
       SCOPED_TRACE(i);
       EXPECT_EQ(load_pkcs8(pkcs8_of(c, ec_private_key(s, bad[i]))), GCERT_ERR_CORRUPT);
       EXPECT_EQ(load_sec1(ec_private_key(s, bad[i])), GCERT_ERR_CORRUPT);
+    }
+  }
+}
+
+namespace {
+
+/* RFC 5958's publicKey: [1], an implicitly tagged BIT STRING. */
+Bytes outer_public(const Bytes & key) {
+  Bytes bits{0};
+  bits.insert(bits.end(), key.begin(), key.end());
+  return tlv(0x81, bits);
+}
+
+/* The PrivateKeyInfo @p der as @p version, with @p tail after privateKey. */
+Bytes with_tail(const Bytes & der, unsigned char version, const Bytes & tail) {
+  GCERT_Der seq;
+  EXPECT_EQ(gcert_der_tlv(der.data(), der.size(), &seq), GCERT_OK);
+  /* What is inside, after the version's three octets. */
+  Bytes body(seq.value + 3, seq.value + seq.value_len);
+  return tlv(0x30, join({tlv(0x02, {version}), body, tail}));
+}
+
+Bytes der_unsigned(const unsigned char * p, size_t n) {
+  while (n > 1 && p[0] == 0) {
+    p++;
+    n--;
+  }
+  Bytes v(p, p + n);
+  if ((v[0] & 0x80) != 0) {
+    v.insert(v.begin(), 0);
+  }
+  return tlv(0x02, v);
+}
+
+/* The publicKey a PKCS#8 structure would carry for the certificate's key. */
+Bytes public_of_cert(const char * name, uint32_t kind) {
+  Bytes cert = load(name);
+  GCERT_X509 view;
+  EXPECT_EQ(gcert_x509_parse(cert.data(), cert.size(), &view), GCERT_OK);
+  if (kind == GCERT_PKCS8_RSA) {
+    return tlv(0x30, join({der_unsigned(view.n, view.n_len), der_unsigned(view.e, view.e_len)}));
+  }
+  Bytes point(view.point, view.point + view.point_len);
+  return kind == GCERT_PKCS8_ED25519 ? point : uncompressed(point);
+}
+
+} /* namespace */
+
+/* RFC 5958 section 2: attributes, then in a version 2 structure the public
+ * key, which must be the private key's; nothing else. ML-DSA and SLH-DSA are
+ * held to the same in their own tests. */
+TEST(Pkcs8Tail, ThePublicKeyMustBeThePrivateKeys) {
+  const struct {
+    const char * key;
+    const char * cert;
+    uint32_t kind;
+  } rows[] = {
+    {"rsa-leaf.pkcs8", "rsa-leaf.der", GCERT_PKCS8_RSA},
+    {"p256-leaf.pkcs8", "p256-leaf.der", GCERT_PKCS8_P256},
+    {"p384-leaf.pkcs8", "p384-leaf.der", GCERT_PKCS8_P384},
+    {"p521-leaf.pkcs8", "p521-leaf.der", GCERT_PKCS8_P521},
+    {"ed-leaf.pkcs8", "ed-leaf.der", GCERT_PKCS8_ED25519},
+  };
+  const Bytes attributes = tlv(0xa0, {});
+  const Bytes junk = {0x05, 0x00};
+  for (const auto & row : rows) {
+    SCOPED_TRACE(row.key);
+    const Bytes der = load(row.key);
+    const Bytes pub = public_of_cert(row.cert, row.kind);
+    const Bytes field = outer_public(pub);
+    EXPECT_EQ(load_pkcs8(der), GCERT_OK);
+    EXPECT_EQ(load_pkcs8(with_tail(der, 0, attributes)), GCERT_OK);
+    EXPECT_EQ(load_pkcs8(with_tail(der, 1, {})), GCERT_OK);
+    for (const Bytes & tail : {field, join({attributes, field})}) {
+      const Bytes good = with_tail(der, 1, tail);
+      GCERT_Pkcs8 view;
+      ASSERT_EQ(gcert_pkcs8_parse(good.data(), good.size(), &view), GCERT_OK);
+      ASSERT_NE(view.pub, nullptr);
+      /* An EC file with its point inside as well keeps that one. */
+      EXPECT_EQ(Bytes(view.pub, view.pub + view.pub_len), pub);
+      EXPECT_EQ(load_pkcs8(good), GCERT_OK);
+    }
+
+    Bytes middle = pub;
+    middle[middle.size() / 2] ^= 1;
+    Bytes last = pub;
+    last.back() ^= 1;
+    Bytes cut = pub;
+    cut.pop_back();
+    Bytes longer = pub;
+    longer.push_back(0);
+    Bytes unused = field;
+    unused[unused.size() - pub.size() - 1] = 1;
+    Bytes bits{0};
+    bits.insert(bits.end(), pub.begin(), pub.end());
+    const struct {
+      const char * what;
+      unsigned char version;
+      Bytes tail;
+    } bad[] = {
+      {"a byte of it changed", 1, outer_public(middle)},
+      {"its last byte changed", 1, outer_public(last)},
+      {"short", 1, outer_public(cut)},
+      {"long", 1, outer_public(longer)},
+      {"empty", 1, outer_public({})},
+      {"no octets at all", 1, tlv(0x81, {})},
+      {"unused bits", 1, unused},
+      {"in a version 1 structure", 0, field},
+      {"explicitly tagged", 1, tlv(0xa1, tlv(0x03, bits))},
+      {"twice", 1, join({field, field})},
+      {"before the attributes", 1, join({field, attributes})},
+      {"attributes twice", 0, join({attributes, attributes})},
+      {"untagged", 0, junk},
+      {"no such field", 1, tlv(0x82, {0x00})},
+      {"something after it", 1, join({field, junk})},
+      {"cut off", 1, Bytes(field.begin(), field.end() - 1)},
+    };
+    for (const auto & b : bad) {
+      SCOPED_TRACE(b.what);
+      EXPECT_EQ(load_pkcs8(with_tail(der, b.version, b.tail)), GCERT_ERR_CORRUPT);
+    }
+  }
+}
+
+/* The parser alone compares an RSA publicKey, having both halves in hand. */
+TEST(Pkcs8Tail, TheParserComparesAnRsaPublicKey) {
+  const Bytes der = load("rsa-leaf.pkcs8");
+  Bytes cert = load("rsa-leaf.der");
+  GCERT_X509 view;
+  ASSERT_EQ(gcert_x509_parse(cert.data(), cert.size(), &view), GCERT_OK);
+  const Bytes n = der_unsigned(view.n, view.n_len);
+  const Bytes e = der_unsigned(view.e, view.e_len);
+  const Bytes three = tlv(0x02, {3});
+  for (const Bytes & pub : {tlv(0x30, join({n, three})), tlv(0x30, join({e, n})),
+           tlv(0x30, join({n, e, e})), tlv(0x30, n), join({n, e}),
+           join({tlv(0x30, join({n, e})), {0x05, 0x00}})}) {
+    const Bytes bad = with_tail(der, 1, outer_public(pub));
+    GCERT_Pkcs8 parsed;
+    EXPECT_EQ(gcert_pkcs8_parse(bad.data(), bad.size(), &parsed), GCERT_ERR_CORRUPT);
+    EXPECT_EQ(parsed.n, nullptr);
+  }
+}
+
+/* An elliptic-curve file may give its point twice, inside the ECPrivateKey and
+ * after it: each must be the scalar's, in whichever form it is written. */
+TEST(Pkcs8Tail, BothEllipticPointsMustBeTheScalars) {
+  for (const TestCurve & c : kCurves) {
+    SCOPED_TRACE(c.name);
+    const Bytes s = scalar_of(c, 1);
+    const Bytes mine = xy_of(c, 1);
+    const Bytes other = xy_of(c, 2);
+    Bytes flipped = compressed(mine);
+    flipped[0] ^= 1;
+    Bytes bad_y = uncompressed(mine);
+    bad_y[bad_y.size() - 2] ^= 1; /* the right x and parity, the wrong y */
+    Bytes hybrid = uncompressed(mine);
+    hybrid[0] = static_cast<unsigned char>(6 | (mine.back() & 1));
+    const Bytes none;
+    const Bytes good[] = {uncompressed(mine), compressed(mine)};
+    const Bytes wrong[] = {uncompressed(other), compressed(other), flipped, bad_y};
+    auto load_with = [&](const Bytes & inside, const Bytes & outside) {
+      std::vector<Bytes> tail;
+      if (!inside.empty()) {
+        tail.push_back(public_key(inside));
+      }
+      return load_pkcs8(with_tail(pkcs8_of(c, ec_private_key(s, tail)), 1,
+          outer_public(outside)));
+    };
+    for (const Bytes & outside : good) {
+      EXPECT_EQ(load_with(none, outside), GCERT_OK);
+      for (const Bytes & inside : good) {
+        EXPECT_EQ(load_with(inside, outside), GCERT_OK);
+      }
+      for (const Bytes & inside : wrong) {
+        EXPECT_EQ(load_with(inside, outside), GCERT_ERR_CORRUPT);
+      }
+    }
+    for (const Bytes & outside : wrong) {
+      EXPECT_EQ(load_with(none, outside), GCERT_ERR_CORRUPT);
+      for (const Bytes & inside : good) {
+        EXPECT_EQ(load_with(inside, outside), GCERT_ERR_CORRUPT);
+      }
+    }
+    EXPECT_EQ(load_with(none, hybrid), GCERT_ERR_UNSUPPORTED);
+    EXPECT_EQ(load_with(uncompressed(mine), hybrid), GCERT_ERR_UNSUPPORTED);
+  }
+}
+
+/* X25519, X448 and Ed448 keys are not read, whatever follows them. */
+TEST(Pkcs8Tail, OtherEdwardsAndMontgomeryKeysStayUnsupported) {
+  for (unsigned char id : {0x6e, 0x6f, 0x71}) {
+    const size_t n = id == 0x6e ? 32 : (id == 0x6f ? 56 : 57);
+    const Bytes der = tlv(0x30, join({tlv(0x02, {0}), tlv(0x30, tlv(0x06, {0x2b, 0x65, id})),
+        tlv(0x04, tlv(0x04, Bytes(n, 7)))}));
+    EXPECT_EQ(load_pkcs8(der), GCERT_ERR_UNSUPPORTED);
+    EXPECT_EQ(load_pkcs8(with_tail(der, 1, outer_public(Bytes(n, 9)))), GCERT_ERR_UNSUPPORTED);
+  }
+}
+
+/* The other forms OpenSSL 3.5 writes a P-curve key in, made from the fixtures
+ * by tools/make-key-fixtures.sh. */
+TEST(Pkcs8Ec, TheFormsOpenSslWrites) {
+  const struct {
+    const char * form;
+    GCERT_Result want;
+  } forms[] = {
+    {"compressed.legacy", GCERT_OK},
+    {"compressed.pk8", GCERT_OK},
+    {"nopub.legacy", GCERT_OK},
+    {"hybrid.legacy", GCERT_ERR_UNSUPPORTED},
+    {"explicit.legacy", GCERT_ERR_UNSUPPORTED},
+    {"explicit.pk8", GCERT_ERR_UNSUPPORTED},
+  };
+  /* What "openssl ecparam -genkey" puts before the key: the named curve. */
+  const char * curves[] = {"p256", "p384", "p521"};
+  for (size_t i = 0; i < 3; i++) {
+    const std::string dir = gsectest::data_dir() + "/keys/" + curves[i];
+    const Bytes cert = slurp(dir + ".cert.der");
+    GCERT_X509 view;
+    ASSERT_EQ(gcert_x509_parse(cert.data(), cert.size(), &view), GCERT_OK);
+    for (const auto & f : forms) {
+      SCOPED_TRACE(dir + " " + f.form);
+      const Bytes pem = slurp(dir + "." + f.form + ".pem");
+      size_t n = 0;
+      std::vector<char> parameters(256);
+      const Bytes named = tlv(0x06, kCurves[i].oid);
+      ASSERT_EQ(gcert_pem_encode("EC PARAMETERS", named.data(), named.size(),
+          parameters.data(), parameters.size(), &n), GCERT_OK);
+      Bytes preceded(parameters.begin(), parameters.begin() + static_cast<std::ptrdiff_t>(n));
+      preceded.insert(preceded.end(), pem.begin(), pem.end());
+      for (const Bytes * file : {&pem, static_cast<const Bytes *>(&preceded)}) {
+        GCERT_Key * k = nullptr;
+        EXPECT_EQ(gcert_key_from_pem(nullptr, file->data(), file->size(), nullptr, 0, nullptr, &k),
+            f.want);
+        if (f.want == GCERT_OK) {
+          EXPECT_EQ(gcert_key_matches(k, &view), GCERT_OK);
+        }
+        gcert_key_free(k);
+      }
     }
   }
 }

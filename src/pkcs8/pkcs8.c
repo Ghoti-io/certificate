@@ -198,6 +198,20 @@ static uint32_t ec_curve(const GCERT_Der * oid, size_t * width) {
   return 0;
 }
 
+/* Whether @p len octets at @p point are an encoding of a point on a curve with
+ * @p width-octet coordinates that this library reads: uncompressed or
+ * compressed. */
+static GCERT_Result ec_point_form(const unsigned char * point, size_t len, size_t width) {
+  if (len == 2u * width + 1u && (point[0] == 6 || point[0] == 7)) {
+    return GCERT_ERR_UNSUPPORTED; /* the hybrid form, RFC 5480 section 2.2 */
+  }
+  if (!(len == 2u * width + 1u && point[0] == 4) &&
+      !(len == width + 1u && (point[0] == 2 || point[0] == 3))) {
+    return GCERT_ERR_CORRUPT;
+  }
+  return GCERT_OK;
+}
+
 GCERT_Result gcert_pkcs8_ec_tail(const unsigned char * cursor, size_t left,
     uint32_t kind, int curve_given, GCERT_Pkcs8 * out) {
   GCERT_Der field;
@@ -234,12 +248,9 @@ GCERT_Result gcert_pkcs8_ec_tail(const unsigned char * cursor, size_t left,
       point = inner.value + 1;
       len = inner.value_len - 1u;
       if (width != 0) {
-        if (len == 2u * width + 1u && (point[0] == 6 || point[0] == 7)) {
-          return GCERT_ERR_UNSUPPORTED; /* the hybrid form, RFC 5480 section 2.2 */
-        }
-        if (!(len == 2u * width + 1u && point[0] == 4) &&
-            !(len == width + 1u && (point[0] == 2 || point[0] == 3))) {
-          return GCERT_ERR_CORRUPT;
+        GCERT_Result form = ec_point_form(point, len, width);
+        if (form != GCERT_OK) {
+          return form;
         }
       }
       out->pub = point;
@@ -362,31 +373,123 @@ static GCERT_Result parse_slhdsa(const unsigned char * p, size_t n, const GCERT_
   return GCERT_OK;
 }
 
-/* What may follow an ML-DSA or SLH-DSA privateKey (RFC 5958 section 2):
- * attributes [0], and in a version 2 structure the publicKey [1], which is
- * read, since a key whose public half is not its own is not one to use. */
-static GCERT_Result parse_pqsig_tail(const unsigned char * cursor, size_t left, int version,
-    const GCERT_PqSig * m, GCERT_Pkcs8 * out) {
+/* What may follow the privateKey of any key (RFC 5958 section 2): attributes
+ * [0], then, in a version 2 structure, publicKey [1], an implicitly tagged BIT
+ * STRING; nothing else. @p pub is the octets of that string, or NULL. */
+static GCERT_Result parse_tail(const unsigned char * cursor, size_t left, int version,
+    const unsigned char ** pub, size_t * pub_len) {
   GCERT_Der field;
   int attributes = 0;
 
+  *pub = NULL;
+  *pub_len = 0;
   while (left != 0) {
     if (gcert_der_next(&cursor, &left, &field) != GCERT_OK) {
       return GCERT_ERR_CORRUPT;
     }
-    if (!attributes && out->pub == NULL &&
+    if (!attributes && *pub == NULL &&
         gcert_der_is(&field, GCERT_DER_CONTEXT, 1, 0)) {
       attributes = 1;
-    } else if (version == 1 && out->pub == NULL &&
+    } else if (version == 1 && *pub == NULL &&
         gcert_der_is(&field, GCERT_DER_CONTEXT, 0, 1) &&
-        field.value_len == m->pk_len + 1u && field.value[0] == 0) {
-      out->pub = field.value + 1;
-      out->pub_len = m->pk_len;
+        field.value_len >= 2 && field.value[0] == 0) {
+      /* Every key here has a public key of whole octets. */
+      *pub = field.value + 1;
+      *pub_len = field.value_len - 1u;
     } else {
       return GCERT_ERR_CORRUPT;
     }
   }
   return GCERT_OK;
+}
+
+/* An RSA publicKey is the DER of an RSAPublicKey, as in a certificate's
+ * SubjectPublicKeyInfo (RFC 8017 appendix A.1.1). It must be the modulus and
+ * public exponent of the private key. */
+static GCERT_Result check_rsa_public(const unsigned char * p, size_t n,
+    const GCERT_Pkcs8 * key) {
+  GCERT_Der seq;
+  GCERT_Der field;
+  const unsigned char * cursor;
+  size_t left;
+  const unsigned char * value;
+  size_t value_len;
+  size_t i;
+
+  if (gcert_der_tlv(p, n, &seq) != GCERT_OK || seq.total_len != n ||
+      !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  cursor = seq.value;
+  left = seq.value_len;
+  for (i = 0; i < 2; i++) {
+    if (gcert_der_next(&cursor, &left, &field) != GCERT_OK ||
+        gcert_der_unsigned(&field, &value, &value_len) != GCERT_OK ||
+        !gcert_der_eq(value, value_len, i == 0 ? key->n : key->e,
+            i == 0 ? key->n_len : key->e_len)) {
+      return GCERT_ERR_CORRUPT;
+    }
+  }
+  return left == 0 ? GCERT_OK : GCERT_ERR_CORRUPT;
+}
+
+/* An EC publicKey is the point's octets, the same as the one an ECPrivateKey
+ * may carry. When a file has both they must be one point, in whichever form
+ * each is written, and the uncompressed one is kept: loading the key then
+ * checks both coordinates against the scalar. */
+static GCERT_Result check_ec_public(const unsigned char * p, size_t n, GCERT_Pkcs8 * out) {
+  size_t width = out->scalar_len;
+  const unsigned char * whole;
+  const unsigned char * shorter;
+  GCERT_Result result = ec_point_form(p, n, width);
+
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (out->pub == NULL) {
+    out->pub = p;
+    out->pub_len = n;
+    return GCERT_OK;
+  }
+  if (n == out->pub_len) {
+    return gcert_der_eq(p, n, out->pub, out->pub_len) ? GCERT_OK : GCERT_ERR_CORRUPT;
+  }
+  whole = n > out->pub_len ? p : out->pub;
+  shorter = n > out->pub_len ? out->pub : p;
+  if (shorter[0] != (2u | (whole[2u * width] & 1u)) ||
+      !gcert_der_eq(shorter + 1, width, whole + 1, width)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  out->pub = whole;
+  out->pub_len = 2u * width + 1u;
+  return GCERT_OK;
+}
+
+/* The publicKey of a version 2 structure, against the private key that has
+ * just been read. What takes arithmetic (an EC point, an Ed25519, ML-DSA or
+ * SLH-DSA public key) is left to loading the key, which has the public key to
+ * compare with; its form is judged here. */
+static GCERT_Result check_public(const unsigned char * p, size_t n, const GCERT_PqSig * pq,
+    GCERT_Pkcs8 * out) {
+  GCERT_Result result = GCERT_OK;
+
+  if (p == NULL) {
+    return GCERT_OK;
+  }
+  if (out->kind == GCERT_PKCS8_RSA) {
+    result = check_rsa_public(p, n, out);
+  } else if (pq != NULL) {
+    result = n == pq->pk_len ? GCERT_OK : GCERT_ERR_CORRUPT;
+  } else if (out->kind == GCERT_PKCS8_ED25519) {
+    result = n == 32 ? GCERT_OK : GCERT_ERR_CORRUPT; /* RFC 8410 section 4 */
+  } else {
+    return check_ec_public(p, n, out);
+  }
+  if (result == GCERT_OK) {
+    out->pub = p;
+    out->pub_len = n;
+  }
+  return result;
 }
 
 GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) {
@@ -531,27 +634,23 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
       }
       result = pq->mldsa != NULL ? parse_mldsa(field.value, field.value_len, pq, out)
           : parse_slhdsa(field.value, field.value_len, pq, out);
-      if (result == GCERT_OK) {
-        result = parse_pqsig_tail(cursor, left, version, pq, out);
-        left = 0;
-      }
     } else {
       clear_out(out);
       return GCERT_ERR_UNSUPPORTED;
     }
   }
-  if (result != GCERT_OK) {
-    clear_out(out);
-    return result;
-  }
-  while (left != 0) {
-    result = gcert_der_next(&cursor, &left, &field);
-    if (result != GCERT_OK) {
-      clear_out(out);
-      return result;
+  if (result == GCERT_OK) {
+    const unsigned char * pub;
+    size_t pub_len;
+    result = parse_tail(cursor, left, version, &pub, &pub_len);
+    if (result == GCERT_OK) {
+      result = check_public(pub, pub_len, pq, out);
     }
   }
-  return GCERT_OK;
+  if (result != GCERT_OK) {
+    clear_out(out);
+  }
+  return result;
 }
 
 GCERT_Result gcert_pkcs8_decrypt(const void * der, size_t len,

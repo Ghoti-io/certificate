@@ -428,6 +428,10 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
       k->scalar_len = 32;
       k->pub_len = 32;
       result = gcert_from_gsec(gsec_ed25519_public(k->scalar, k->pub));
+      if (result == GCERT_OK && v->pub != NULL &&
+          (v->pub_len != 32 || gsec_equal(v->pub, k->pub, 32) != GSEC_OK)) {
+        result = GCERT_ERR_CORRUPT;
+      }
       break;
     default: {
       const GCERT_PqSig * m = gcert_pqsig_by_pkcs8(v->kind);

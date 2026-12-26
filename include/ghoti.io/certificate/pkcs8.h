@@ -37,6 +37,16 @@
  * ::GCERT_ERR_CORRUPT, and a public key, uncompressed or compressed, is
  * @p pub, the point's octets. Ed25519 yields the 32-byte seed.
  *
+ * After the private key, RFC 5958 section 2 allows attributes and, in a
+ * version 2 structure, a publicKey, in that order; anything else, or a
+ * publicKey in a version 1 structure, is ::GCERT_ERR_CORRUPT. A publicKey must
+ * be the private key's: for RSA the DER of its RSAPublicKey, for an elliptic
+ * curve the point (agreeing with the one inside the ECPrivateKey, when there
+ * are both), for Ed25519, ML-DSA and SLH-DSA the public key's octets. An RSA
+ * one is compared here; the others need the private key's public half, so
+ * ::gcert_key_from_pkcs8 compares them and this function judges only their
+ * form.
+ *
  * ML-DSA is read as RFC 9881 section 6 writes it, in any of its three forms:
  * the 32-byte seed, the expanded private key, or both. Which of them a key
  * holds shows in the result: @p scalar is the seed and @p expanded the
@@ -162,7 +172,7 @@ typedef struct GCERT_Pkcs8 {
   size_t scalar_len;              ///< Length of @p scalar.
   const unsigned char * expanded; ///< ML-DSA expanded private key.
   size_t expanded_len;            ///< Length of @p expanded.
-  const unsigned char * pub;      ///< ML-DSA or SLH-DSA public key, or an elliptic-curve key's point octets, when the file carries it.
+  const unsigned char * pub;      ///< The public key the file carries: an RSAPublicKey's DER, an elliptic-curve point's octets, or an Ed25519, ML-DSA or SLH-DSA public key.
   size_t pub_len;                 ///< Length of @p pub.
   /* The five CRT values of an RSA key (RFC 8017 appendix A.1.2): all set, or
    * all NULL when the file lacks any of them or gives one as zero. */
