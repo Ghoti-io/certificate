@@ -174,6 +174,81 @@ static GCERT_Result parse_rsa(const unsigned char * p, size_t n, GCERT_Pkcs8 * o
   return GCERT_OK;
 }
 
+/* The curve a namedCurve identifier names, as a kind and the width of its
+ * scalar and of each coordinate; 0 for anything else. */
+static uint32_t ec_curve(const GCERT_Der * oid, size_t * width) {
+  static const struct {
+    const unsigned char * oid;
+    size_t len;
+    size_t width;
+    uint32_t kind;
+  } curves[] = {
+    {OID_P256, sizeof OID_P256, 32, GCERT_PKCS8_P256},
+    {OID_P384, sizeof OID_P384, 48, GCERT_PKCS8_P384},
+    {OID_P521, sizeof OID_P521, 66, GCERT_PKCS8_P521},
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof curves / sizeof curves[0]; i++) {
+    if (gcert_der_oid_is(oid, curves[i].oid, curves[i].len)) {
+      *width = curves[i].width;
+      return curves[i].kind;
+    }
+  }
+  return 0;
+}
+
+GCERT_Result gcert_pkcs8_ec_tail(const unsigned char * cursor, size_t left,
+    uint32_t kind, int curve_given, GCERT_Pkcs8 * out) {
+  GCERT_Der field;
+  GCERT_Der inner;
+  size_t width = kind == GCERT_PKCS8_P256 ? 32u
+      : (kind == GCERT_PKCS8_P384 ? 48u : (kind == GCERT_PKCS8_P521 ? 66u : 0u));
+  int next = 0; /* the first of parameters [0] and publicKey [1] still allowed */
+
+  while (left != 0) {
+    if (gcert_der_next(&cursor, &left, &field) != GCERT_OK ||
+        field.tag_class != GCERT_DER_CONTEXT || field.constructed != 1 ||
+        field.number > 1 || (int)field.number < next ||
+        gcert_der_tlv(field.value, field.value_len, &inner) != GCERT_OK ||
+        inner.total_len != field.value_len) {
+      return GCERT_ERR_CORRUPT;
+    }
+    next = (int)field.number + 1;
+    if (field.number == 0) {
+      size_t named_width;
+      uint32_t named = ec_curve(&inner, &named_width);
+      if (named == 0 && !curve_given) {
+        return GCERT_ERR_UNSUPPORTED; /* a curve this library does not read */
+      }
+      if (named == 0 || named != kind) {
+        return GCERT_ERR_CORRUPT; /* not the curve the rest of the key is on */
+      }
+    } else {
+      const unsigned char * point;
+      size_t len;
+      if (!gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 0, 3) || inner.value_len < 2 ||
+          inner.value[0] != 0) {
+        return GCERT_ERR_CORRUPT;
+      }
+      point = inner.value + 1;
+      len = inner.value_len - 1u;
+      if (width != 0) {
+        if (len == 2u * width + 1u && (point[0] == 6 || point[0] == 7)) {
+          return GCERT_ERR_UNSUPPORTED; /* the hybrid form, RFC 5480 section 2.2 */
+        }
+        if (!(len == 2u * width + 1u && point[0] == 4) &&
+            !(len == width + 1u && (point[0] == 2 || point[0] == 3))) {
+          return GCERT_ERR_CORRUPT;
+        }
+      }
+      out->pub = point;
+      out->pub_len = len;
+    }
+  }
+  return GCERT_OK;
+}
+
 static GCERT_Result parse_ec(const unsigned char * p, size_t n, size_t want,
     uint32_t kind, GCERT_Pkcs8 * out) {
   GCERT_Der seq;
@@ -212,11 +287,12 @@ static GCERT_Result parse_ec(const unsigned char * p, size_t n, size_t want,
   }
   out->scalar = field.value;
   out->scalar_len = field.value_len;
-  while (left != 0) {
-    result = gcert_der_next(&cursor, &left, &field);
-    if (result != GCERT_OK) {
-      return result;
-    }
+  /* RFC 5915 section 3: what follows is the curve again and the public key.
+   * A curve here that is not the AlgorithmIdentifier's is two keys' worth of
+   * claims about one scalar. */
+  result = gcert_pkcs8_ec_tail(cursor, left, kind, 1, out);
+  if (result != GCERT_OK) {
+    return result;
   }
   out->kind = kind;
   return GCERT_OK;
@@ -394,7 +470,7 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
       result = parse_rsa(field.value, field.value_len, out);
     } else if (gcert_der_oid_is(&oid, OID_EC, sizeof OID_EC)) {
       uint32_t kind;
-      size_t want;
+      size_t want = 0;
       if (alg_left == 0) {
         clear_out(out);
         return GCERT_ERR_CORRUPT;
@@ -404,16 +480,8 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
         clear_out(out);
         return GCERT_ERR_CORRUPT;
       }
-      if (gcert_der_oid_is(&param, OID_P256, sizeof OID_P256)) {
-        kind = GCERT_PKCS8_P256;
-        want = 32;
-      } else if (gcert_der_oid_is(&param, OID_P384, sizeof OID_P384)) {
-        kind = GCERT_PKCS8_P384;
-        want = 48;
-      } else if (gcert_der_oid_is(&param, OID_P521, sizeof OID_P521)) {
-        kind = GCERT_PKCS8_P521;
-        want = 66;
-      } else {
+      kind = ec_curve(&param, &want);
+      if (kind == 0) {
         clear_out(out);
         return GCERT_ERR_UNSUPPORTED;
       }

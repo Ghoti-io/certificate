@@ -1242,6 +1242,18 @@ PKCS#12 keys, issuing and TLS signing. The primitives are `security`'s.
   scalar is 0 or 1, so an encoder that drops leading zeros writes 65 bytes
   about half the time; such a file is `GCERT_ERR_CORRUPT`, or
   `GCERT_ERR_UNSUPPORTED` for a SEC1 file that names no curve.
+- **What follows the scalar.** An ECPrivateKey may give its curve again
+  (`parameters`) and its public key, in that order, and nothing else. A curve
+  other than the one the key is on (the AlgorithmIdentifier's in PKCS#8, the
+  scalar's width in SEC1) is `GCERT_ERR_CORRUPT`; a SEC1 file naming a curve
+  this library does not read is `GCERT_ERR_UNSUPPORTED`. A public key,
+  uncompressed or compressed, must be the scalar's, or loading the key is
+  `GCERT_ERR_CORRUPT`; the hybrid form is `GCERT_ERR_UNSUPPORTED`.
+- **No curve or hash is opt-in.** A path, list or response signed with P-521,
+  or with any of the three hashes, is accepted as one on P-256 is. A caller
+  that wants to hold its peers to fewer checks what signed the certificate
+  (`GCERT_X509::sig_key`, `sig_hash` and `key`) itself, as a TLS stack does
+  from its signature lists.
 - **Sizes.** A parsed ECDSA signature is r then s at 66 bytes each, whichever
   curve made it (`ecdsa_raw`). A DER signature on P-521 is at most 139 bytes,
   past the short form of a length; `gcert_key_signature_max` gives the bound.

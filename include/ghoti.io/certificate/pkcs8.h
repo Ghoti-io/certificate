@@ -31,7 +31,11 @@
  * RSA yields the modulus, the public exponent, and the private exponent.
  * P-256, P-384 and P-521 yield the scalar, at
  * the curve's full width of 32, 48 or 66 bytes (RFC 5915 section 3); a
- * shorter one, leading zeros left out, is refused. Ed25519 yields the 32-byte seed.
+ * shorter one, leading zeros left out, is refused. After the scalar an
+ * ECPrivateKey may give its curve and its public key, in that order, and
+ * nothing else: a curve other than the AlgorithmIdentifier's is
+ * ::GCERT_ERR_CORRUPT, and a public key, uncompressed or compressed, is
+ * @p pub, the point's octets. Ed25519 yields the 32-byte seed.
  *
  * ML-DSA is read as RFC 9881 section 6 writes it, in any of its three forms:
  * the 32-byte seed, the expanded private key, or both. Which of them a key
@@ -158,7 +162,7 @@ typedef struct GCERT_Pkcs8 {
   size_t scalar_len;              ///< Length of @p scalar.
   const unsigned char * expanded; ///< ML-DSA expanded private key.
   size_t expanded_len;            ///< Length of @p expanded.
-  const unsigned char * pub;      ///< ML-DSA or SLH-DSA public key, when the file carries it.
+  const unsigned char * pub;      ///< ML-DSA or SLH-DSA public key, or an elliptic-curve key's point octets, when the file carries it.
   size_t pub_len;                 ///< Length of @p pub.
   /* The five CRT values of an RSA key (RFC 8017 appendix A.1.2): all set, or
    * all NULL when the file lacks any of them or gives one as zero. */

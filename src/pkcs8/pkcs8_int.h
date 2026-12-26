@@ -43,4 +43,24 @@
  */
 void gcert_pkcs8_rsa_crt(const unsigned char * cursor, size_t left, GCERT_Pkcs8 * out);
 
+/**
+ * Read what follows the privateKey of an ECPrivateKey (RFC 5915 section 3):
+ * parameters [0] and publicKey [1], each optional, in that order, and nothing
+ * else. Parameters must name the curve of @p kind. The public key is put in
+ * @p out as the point's octets (uncompressed or compressed); whether it is the
+ * scalar's is for loading the key to decide.
+ *
+ * @param cursor The bytes after privateKey.
+ * @param left Their length.
+ * @param kind ::GCERT_PKCS8_P256, ::GCERT_PKCS8_P384 or ::GCERT_PKCS8_P521,
+ *   or 0 when nothing has said which curve.
+ * @param curve_given Non-zero when something outside this structure named the
+ *   curve, so that any other one here is a contradiction
+ *   (::GCERT_ERR_CORRUPT) rather than a curve this library does not read
+ *   (::GCERT_ERR_UNSUPPORTED).
+ * @param out The view to fill.
+ */
+GCERT_Result gcert_pkcs8_ec_tail(const unsigned char * cursor, size_t left,
+    uint32_t kind, int curve_given, GCERT_Pkcs8 * out);
+
 #endif

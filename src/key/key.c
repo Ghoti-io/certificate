@@ -284,6 +284,16 @@ static void wipe_key(GCERT_Key * k) {
   (void)gsec_wipe(k, sizeof *k);
 }
 
+/* Whether the SEC1 point octets are the point x then y at @p pub. */
+static int ec_point_is(const unsigned char * point, size_t len, const unsigned char * pub,
+    size_t width) {
+  if (len == 2u * width + 1u && point[0] == 4) {
+    return gsec_equal(point + 1, pub, 2u * width) == GSEC_OK;
+  }
+  return len == width + 1u && point[0] == (2u | (pub[2u * width - 1u] & 1u)) &&
+      gsec_equal(point + 1, pub, width) == GSEC_OK;
+}
+
 GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
     const GCERT_Pkcs8 * view, GCERT_Key ** out);
 
@@ -401,6 +411,11 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
       k->scalar_len = c->width;
       k->pub_len = 2u * c->width;
       result = gcert_from_gsec(c->public_key(k->scalar, k->pub));
+      /* A file that carries a public key must carry this scalar's. */
+      if (result == GCERT_OK && v->pub != NULL &&
+          !ec_point_is(v->pub, v->pub_len, k->pub, c->width)) {
+        result = GCERT_ERR_CORRUPT;
+      }
       break;
     }
     case GCERT_PKCS8_ED25519:
@@ -498,10 +513,6 @@ static GCERT_Result from_pkcs1(const GCERT_Allocator * allocator, const unsigned
 }
 
 /* SEC1 ECPrivateKey: SEQUENCE { 1, OCTET STRING scalar, [0] curve OID, [1] public }. */
-static const unsigned char OID_P256[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
-static const unsigned char OID_P384[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
-static const unsigned char OID_P521[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
-
 static GCERT_Result from_sec1(const GCERT_Allocator * allocator, const unsigned char * der,
     size_t len, GCERT_Key ** out) {
   GCERT_Der seq;
@@ -536,34 +547,9 @@ static GCERT_Result from_sec1(const GCERT_Allocator * allocator, const unsigned 
   v.kind = f.value_len == 32 ? GCERT_PKCS8_P256
       : (f.value_len == 48 ? GCERT_PKCS8_P384
       : (f.value_len == 66 ? GCERT_PKCS8_P521 : 0u));
-  while (left != 0) {
-    GCERT_Der opt;
-    result = gcert_der_next(&p, &left, &opt);
-    if (result != GCERT_OK) {
-      return GCERT_ERR_CORRUPT;
-    }
-    if (opt.tag_class == GCERT_DER_CONTEXT && opt.number == 0 && opt.constructed == 1) {
-      GCERT_Der oid;
-      result = gcert_der_tlv(opt.value, opt.value_len, &oid);
-      if (result != GCERT_OK || oid.total_len != opt.value_len) {
-        return GCERT_ERR_CORRUPT;
-      }
-      if (gcert_der_oid_is(&oid, OID_P256, sizeof OID_P256)) {
-        if (v.kind != GCERT_PKCS8_P256) {
-          return GCERT_ERR_CORRUPT;
-        }
-      } else if (gcert_der_oid_is(&oid, OID_P384, sizeof OID_P384)) {
-        if (v.kind != GCERT_PKCS8_P384) {
-          return GCERT_ERR_CORRUPT;
-        }
-      } else if (gcert_der_oid_is(&oid, OID_P521, sizeof OID_P521)) {
-        if (v.kind != GCERT_PKCS8_P521) {
-          return GCERT_ERR_CORRUPT;
-        }
-      } else {
-        return GCERT_ERR_UNSUPPORTED;
-      }
-    }
+  result = gcert_pkcs8_ec_tail(p, left, v.kind, 0, &v);
+  if (result != GCERT_OK) {
+    return result;
   }
   if (v.kind == 0) {
     return GCERT_ERR_UNSUPPORTED;
