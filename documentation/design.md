@@ -132,6 +132,38 @@ A revoked answer so signed counts, since believing it can only refuse; the
 issuer's own answers and a configured local responder's are not affected. A
 stale one is a bad staple like any stale staple.
 
+**Refusing P-256 CA keys** is off by default and set in two places, because
+the chain check and the revocation check are two calls:
+`GCERT_PolicyInputs::refuse_p256_ca_keys` for a path and
+`GCERT_RevocationPolicy::refuse_p256_ca_keys` for evidence.
+
+*What a CA key is.* A key at the moment it speaks as a CA: the trust anchor's;
+every intermediate's, self-issued and cross-certified ones included; a CRL
+issuer's that is not the certificate's issuer, with every key on its path; and
+the issuer's behind a CRL or an OCSP answer, the answer of a responder it
+certified included. Not the leaf's, whatever its basicConstraints says, and not
+the key of an OCSP responder itself, delegated or configured locally: neither
+issues certificates. RFC 5280 and RFC 6960 have no such rule. It exists because
+Chrome has announced that from 2027-03-15 it stops trusting P-256 roots and
+intermediates in chains to the roots it ships, while leaving leaf keys and
+private PKIs alone; the announcement does not say anything of CRL or OCSP
+signatures or of cross-certificates, so those follow from the definition here.
+The library cannot tell a public root from a private one, so the setting covers
+every anchor it is given.
+
+*In a path* it is a refusal like a weak RSA modulus,
+`GCERT_ERR_UNSUPPORTED`. The chain build passes over such a candidate issuer
+before spending a signature verification on it (`GCERT_CHAIN_REJECTED` when
+nothing else remains), so a second path through another curve is found and a
+pool of refused certificates costs no attempts.
+
+*In revocation it only takes good answers away.* A refused key's good answer is
+`GCERT_REVOCATION_KEY_REFUSED` (a CRL issuer off the path reports
+`GCERT_REVOCATION_SIGNER`, as any signer that does not stand); a revocation it
+signed counts as before. Discarding the revocation would let the setting
+accept a certificate that is refused without it. So a CRL signer is looked for
+through refused keys too, and counts only for what it revokes.
+
 **The verdict**, from the most severe:
 
 - `GCERT_PATH_REVOKED` when any certificate is shown revoked;

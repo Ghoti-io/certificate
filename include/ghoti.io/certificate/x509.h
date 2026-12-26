@@ -514,6 +514,9 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  *   ::GCERT_ERR_UNSUPPORTED. The three ML-DSA parameter sets are all
  *   accepted: the weakest, ML-DSA-44, is in FIPS 204's security category 2.
  *   All of SLH-DSA's are too, the 128-bit ones being category 1.
+ * - **A P-256 CA key**, only when the caller asks:
+ *   ::GCERT_PolicyInputs::refuse_p256_ca_keys, through
+ *   ::gcert_x509_path_policy.
  * - **A keyUsage that RFC 9881 section 5 forbids for an ML-DSA key, or
  *   RFC 9909 section 6 for an SLH-DSA key**, on any certificate of the path,
  *   the anchor included, is ::GCERT_ERR_MISMATCH. The two rules are one:
@@ -551,7 +554,8 @@ GCERT_API GCERT_Result gcert_x509_path(const void * leaf, size_t leaf_len,
 #define GCERT_X509_POLICY_SET_MAX 64u
 
 /**
- * @brief RFC 5280 section 6.1.1's policy inputs to path validation.
+ * @brief RFC 5280 section 6.1.1's policy inputs to path validation, and the
+ * caller's other constraints on a path.
  *
  * A NULL pointer to this structure, or one that is all zero, means the
  * defaults: the user-initial-policy-set is any-policy and nothing is
@@ -572,6 +576,27 @@ typedef struct GCERT_PolicyInputs {
   int initial_explicit_policy;    ///< Nonzero: the path must be valid for at least one policy in the set.
   int initial_policy_mapping_inhibit; ///< Nonzero: policy mapping is not permitted anywhere in the path.
   int initial_any_policy_inhibit; ///< Nonzero: anyPolicy in a certificate is not taken as matching every policy.
+  /**
+   * Nonzero: **no CA key on the path may be an ECDSA P-256 (secp256r1) key**.
+   * A CA key is the public key of every certificate that stands as an issuer:
+   * the trust anchor and every intermediate, a self-issued or cross-certified
+   * one among them. The leaf's own key is not one and is not asked about,
+   * even when the leaf says it is a CA; neither is the curve or hash of any
+   * signature, except as the key that made it is a CA key. A path with such a
+   * key is ::GCERT_ERR_UNSUPPORTED, as one with an RSA key below
+   * ::GCERT_X509_RSA_MIN_BITS is.
+   *
+   * 0, the default: P-256 CA keys are accepted. Chrome has announced that
+   * from 2027-03-15 it stops trusting P-256 CA keys in chains to the roots it
+   * ships, and leaves private PKIs alone. This setting does not tell a public
+   * anchor from a private one: an application that wants the two treated
+   * apart validates against two trust stores with two inputs.
+   *
+   * It says nothing about revocation evidence; that is
+   * ::GCERT_RevocationPolicy::refuse_p256_ca_keys, and a caller that sets one
+   * sets both.
+   */
+  int refuse_p256_ca_keys;
 } GCERT_PolicyInputs;
 
 /**

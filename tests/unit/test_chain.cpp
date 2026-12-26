@@ -639,7 +639,7 @@ GCERT_Result counted(const Store & st, const Bytes & leaf, Pool & pool, Asked * 
   pool.seal();
   return gcert_chain_build_sig(st.s, leaf.data(), leaf.size(),
       pool.certs.empty() ? nullptr : pool.ptrs.data(),
-      pool.certs.empty() ? nullptr : pool.lens.data(), pool.certs.size(), pki::kNow, 0,
+      pool.certs.empty() ? nullptr : pool.lens.data(), pool.certs.size(), pki::kNow, 0, nullptr,
       limits, Asked::sig, asked, out);
 }
 

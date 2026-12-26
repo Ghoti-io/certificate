@@ -29,15 +29,33 @@ typedef std::vector<unsigned char> Bytes;
 const int64_t kNow = 1700000000;          /* 2023-11-14 */
 const int64_t kDay = 86400;
 
+/** An Ed25519 key, or with @p kind an ECDSA key on P-256 or P-384. */
 struct Key {
-  unsigned char seed[32];
-  unsigned char pub[32];
+  unsigned char seed[48];
+  unsigned char pub[96];
+  uint32_t kind = GCERT_X509_ED25519;
+  size_t seed_len() const { return kind == GCERT_X509_P384 ? 48u : 32u; }
+  size_t pub_len() const {
+    return kind == GCERT_X509_P384 ? 96u : kind == GCERT_X509_P256 ? 64u : 32u;
+  }
 };
 
 inline Key key(unsigned char tag) {
   Key k;
   std::memset(k.seed, tag, sizeof k.seed);
   EXPECT_EQ(gsec_ed25519_public(k.seed, k.pub), GSEC_OK);
+  return k;
+}
+
+/** An ECDSA key: @p kind is ::GCERT_X509_P256 or ::GCERT_X509_P384, and the
+ *  scalar is @p tag repeated, which is below either order for a tag under
+ *  0xff. */
+inline Key ec_key(uint32_t kind, unsigned char tag) {
+  Key k;
+  k.kind = kind;
+  std::memset(k.seed, tag, sizeof k.seed);
+  EXPECT_EQ(kind == GCERT_X509_P256 ? gsec_ecdsa_p256_public(k.seed, k.pub)
+                                    : gsec_ecdsa_p384_public(k.seed, k.pub), GSEC_OK);
   return k;
 }
 
@@ -63,6 +81,66 @@ inline Bytes tlv(unsigned char tag, const Bytes & body) {
   len(out, body.size());
   out.insert(out.end(), body.begin(), body.end());
   return out;
+}
+
+/** The AlgorithmIdentifier of a signature @p k makes: Ed25519, or ECDSA with
+ *  the hash that matches the curve. */
+inline Bytes sig_alg(const Key & k) {
+  if (k.kind == GCERT_X509_ED25519) {
+    return tlv(0x30, tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
+  }
+  return tlv(0x30, tlv(0x06, Bytes{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03,
+      static_cast<unsigned char>(k.kind == GCERT_X509_P256 ? 0x02 : 0x03)}));
+}
+
+/** @p k's signature over @p tbs, as the BIT STRING that carries it. */
+inline Bytes sig_bits(const Key & k, const Bytes & tbs) {
+  Bytes bits{0x00};
+  unsigned char sig[96];
+  if (k.kind == GCERT_X509_ED25519) {
+    EXPECT_EQ(gsec_ed25519_sign(k.seed, tbs.data(), tbs.size(), sig), GSEC_OK);
+    bits.insert(bits.end(), sig, sig + 64);
+  } else {
+    const size_t half = k.seed_len();
+    EXPECT_EQ(half == 32 ? gsec_ecdsa_p256_sign(k.seed, tbs.data(), tbs.size(), sig)
+                         : gsec_ecdsa_p384_sign(k.seed, tbs.data(), tbs.size(), sig), GSEC_OK);
+    Bytes body;
+    for (const unsigned char * part : {sig, sig + half}) {
+      size_t skip = 0;
+      while (skip + 1 < half && part[skip] == 0) {
+        skip++;
+      }
+      Bytes v(part + skip, part + half);
+      if ((v[0] & 0x80) != 0) {
+        v.insert(v.begin(), 0x00);
+      }
+      Bytes one = tlv(0x02, v);
+      body.insert(body.end(), one.begin(), one.end());
+    }
+    Bytes seq = tlv(0x30, body);
+    bits.insert(bits.end(), seq.begin(), seq.end());
+  }
+  return tlv(0x03, bits);
+}
+
+/** @p k's SubjectPublicKeyInfo. */
+inline Bytes spki(const Key & k) {
+  Bytes alg = tlv(0x30, tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
+  Bytes pub{0x00};
+  if (k.kind != GCERT_X509_ED25519) {
+    const Bytes curve = k.kind == GCERT_X509_P256
+        ? Bytes{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07}
+        : Bytes{0x2b, 0x81, 0x04, 0x00, 0x22};
+    Bytes body = tlv(0x06, Bytes{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01});
+    Bytes c = tlv(0x06, curve);
+    body.insert(body.end(), c.begin(), c.end());
+    alg = tlv(0x30, body);
+    pub.push_back(0x04);
+  }
+  pub.insert(pub.end(), k.pub, k.pub + k.pub_len());
+  Bytes bits = tlv(0x03, pub);
+  alg.insert(alg.end(), bits.begin(), bits.end());
+  return tlv(0x30, alg);
 }
 
 /** Name ::= one RDN holding commonName. */
@@ -109,9 +187,9 @@ inline Bytes issue(const Spec & s) {
   tbs.not_after = s.not_after;
   tbs.serial = serial;
   tbs.serial_len = 2;
-  tbs.subject_key = GCERT_X509_ED25519;
+  tbs.subject_key = s.subject_key.kind;
   tbs.point = s.subject_key.pub;
-  tbs.point_len = 32;
+  tbs.point_len = s.subject_key.pub_len();
   tbs.ca = s.ca;
   tbs.path_len_set = s.path_len >= 0;
   tbs.path_len = s.path_len >= 0 ? static_cast<uint32_t>(s.path_len) : 0;
@@ -131,9 +209,9 @@ inline Bytes issue(const Spec & s) {
   tbs.extensions_len = s.extensions.size();
   GCERT_X509_Signer signer;
   std::memset(&signer, 0, sizeof signer);
-  signer.key = GCERT_X509_ED25519;
+  signer.key = s.signer.kind;
   signer.d = s.signer.seed;
-  signer.d_len = 32;
+  signer.d_len = s.signer.seed_len();
   Bytes out(2048);
   size_t n = 0;
   EXPECT_EQ(gcert_x509_issue(&tbs, &signer, out.data(), out.size(), &n), GCERT_OK);
@@ -396,15 +474,13 @@ inline Bytes gen_time(int64_t t) {
 }
 
 /** A certificate with exactly these names and extensions, signed by
- *  @p signer with Ed25519. */
+ *  @p signer. */
 inline Bytes raw_cert(const Bytes & subject, const Bytes & issuer, const Key & subject_key,
     const Key & signer, const std::vector<Bytes> & extensions, unsigned serial = 7,
     int64_t not_before = kNow - 30 * kDay, int64_t not_after = kNow + 30 * kDay) {
   /* One serial byte, 1 to 127: a DER INTEGER with no padding to get wrong. */
-  const Bytes alg = tlv(0x30, tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
-  Bytes pub{0x00};
-  pub.insert(pub.end(), subject_key.pub, subject_key.pub + 32);
-  Bytes spki = tlv(0x30, cat({alg, tlv(0x03, pub)}));
+  const Bytes alg = sig_alg(signer);
+  const Bytes subject_spki = spki(subject_key);
   Bytes exts;
   for (const Bytes & e : extensions) {
     exts.insert(exts.end(), e.begin(), e.end());
@@ -414,17 +490,13 @@ inline Bytes raw_cert(const Bytes & subject, const Bytes & issuer, const Key & s
       tlv(0x02, Bytes{static_cast<unsigned char>(serial & 0x7f)}),
       alg, issuer,
       tlv(0x30, cat({utc_time(not_before), utc_time(not_after)})),
-      subject, spki});
+      subject, subject_spki});
   if (!exts.empty()) {
     Bytes e = tlv(0xa3, tlv(0x30, exts));
     tbs_body.insert(tbs_body.end(), e.begin(), e.end());
   }
   Bytes tbs = tlv(0x30, tbs_body);
-  unsigned char sig[64];
-  EXPECT_EQ(gsec_ed25519_sign(signer.seed, tbs.data(), tbs.size(), sig), GSEC_OK);
-  Bytes bits{0x00};
-  bits.insert(bits.end(), sig, sig + 64);
-  return tlv(0x30, cat({tbs, alg, tlv(0x03, bits)}));
+  return tlv(0x30, cat({tbs, alg, sig_bits(signer, tbs)}));
 }
 
 } /* namespace pki */

@@ -550,18 +550,20 @@ static int cmp_bytes(const unsigned char * a, size_t a_len, const unsigned char 
 static int report_rank(GCERT_RevocationReason r) {
   switch (r) {
     case GCERT_REVOCATION_RESPONDER_UNCHECKED:
-      return 16;
+      return 17;
     case GCERT_REVOCATION_SIGNER_UNCHECKED:
-      return 15;
+      return 16;
     case GCERT_REVOCATION_RESPONDER:
-      return 14;
+      return 15;
     case GCERT_REVOCATION_OWN_KEY:
-      return 13;
+      return 14;
     case GCERT_REVOCATION_SIGNER:
-      return 12;
+      return 13;
     case GCERT_REVOCATION_CONFLICT:
-      return 11;
+      return 12;
     case GCERT_REVOCATION_NONCE:
+      return 11;
+    case GCERT_REVOCATION_KEY_REFUSED:
       return 10;
     case GCERT_REVOCATION_BAD_SIGNATURE:
       return 9;

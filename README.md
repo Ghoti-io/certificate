@@ -225,6 +225,10 @@ There is a small program for each format in [`examples/`](examples).
 - **Chain checks refuse some certificates on purpose:** MD5 and SHA-1
   signatures, RSA keys under 2048 bits, and roots that have expired.
   `gcert_x509_signed_by()` checks a single signature and does not refuse those.
+- **P-256 CA keys are accepted unless you say otherwise.** To refuse them, as
+  Chrome will for the public roots from 2027-03-15, set `refuse_p256_ca_keys`
+  in `GCERT_PolicyInputs` for chains and in `GCERT_RevocationPolicy` for CRL
+  and OCSP answers.
 - **Host names must be ASCII,** so convert an international name to its `xn--`
   form first. A wildcard matches exactly one label. There is no list of public
   suffixes, so a certificate for `*.co.uk` matches `a.co.uk`.

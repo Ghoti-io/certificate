@@ -55,6 +55,13 @@
  * not parse is ignored, which is what a client wants of a peer's stray
  * bytes; the leaf must parse.
  *
+ * Under ::GCERT_PolicyInputs::refuse_p256_ca_keys a candidate issuer with a
+ * P-256 key, an anchor or a pool certificate, is passed over before its
+ * signature is verified, as one out of its validity period is, so that it
+ * costs no attempt and the search goes on to another: a cross-certified CA is
+ * found by whichever of its paths has no such key. It is noted as
+ * ::GCERT_CHAIN_REJECTED whether or not it would have proved to be the signer.
+ *
  * Every candidate is validated with the certificate policy processing of
  * ::gcert_x509_path_policy, with the default inputs from
  * ::gcert_chain_build and the caller's from ::gcert_chain_build_policy.
@@ -88,7 +95,7 @@ typedef enum GCERT_ChainFailure {
   GCERT_CHAIN_BAD_SIGNATURE,    ///< Candidate issuers existed and none of their keys signed it.
   GCERT_CHAIN_EXPIRED,          ///< A certificate that would have fit was past its notAfter.
   GCERT_CHAIN_NOT_YET_VALID,    ///< A certificate that would have fit was before its notBefore.
-  GCERT_CHAIN_REJECTED          ///< A path to an anchor was refused by ::gcert_x509_path's policy.
+  GCERT_CHAIN_REJECTED          ///< A path to an anchor was refused by ::gcert_x509_path's policy, or a candidate issuer was passed over for ::GCERT_PolicyInputs::refuse_p256_ca_keys.
 } GCERT_ChainFailure;
 
 /**

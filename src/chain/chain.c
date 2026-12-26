@@ -203,6 +203,12 @@ static int in_path(const Search * s, size_t depth, size_t index) {
   return 0;
 }
 
+/* A candidate issuer no accepted path can hold: passed over before its
+ * signature is spent on. */
+static int key_refused(const Search * s, const GCERT_X509 * ca) {
+  return gcert_ca_key_refused(ca, s->policy != NULL && s->policy->refuse_p256_ca_keys);
+}
+
 /* The path is complete up to an anchor: ask gcert_x509_path, and on a
  * refusal say why as well as the times let us. */
 static int try_anchor(Search * s, size_t depth, size_t anchor_index) {
@@ -297,6 +303,10 @@ static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t d
     const GCERT_X509 * a = &s->store->v[found->cand[i]]->x;
     GCERT_ChainFailure w = window(a, s->t);
     considered = 1;
+    if (key_refused(s, a)) {
+      note(s, GCERT_CHAIN_REJECTED);
+      continue;
+    }
     if (w != GCERT_CHAIN_NONE) {
       note(s, w);
       continue;
@@ -330,6 +340,10 @@ static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t d
         continue;
       }
       considered = 1;
+      if (key_refused(s, &c->x)) {
+        note(s, GCERT_CHAIN_REJECTED);
+        continue;
+      }
       w = window(&c->x, s->t);
       if (w != GCERT_CHAIN_NONE) {
         note(s, w);
@@ -385,9 +399,9 @@ GCERT_Result gcert_chain_build_policy(const GCERT_TrustStore * store, const void
 
 GCERT_Result gcert_chain_build_sig(const GCERT_TrustStore * store, const void * leaf,
     size_t leaf_len, const void * const * pool, const size_t * pool_lens, size_t pool_count,
-    int64_t unix_time, unsigned purpose, const GCERT_Limits * limits, GCERT_ChainSigFn sig,
-    void * sig_ctx, GCERT_Chain * out) {
-  return build(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose, NULL,
+    int64_t unix_time, unsigned purpose, const GCERT_PolicyInputs * policy,
+    const GCERT_Limits * limits, GCERT_ChainSigFn sig, void * sig_ctx, GCERT_Chain * out) {
+  return build(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose, policy,
       limits, out, NULL, sig, sig_ctx);
 }
 

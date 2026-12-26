@@ -217,12 +217,7 @@ inline Bytes build(const Response & r) {
     data.insert(data.end(), e.begin(), e.end());
   }
   Bytes tbs = tlv(0x30, data);
-  unsigned char sig[64];
-  EXPECT_EQ(gsec_ed25519_sign(r.signer.seed, tbs.data(), tbs.size(), sig), GSEC_OK);
-  Bytes bits{0x00};
-  bits.insert(bits.end(), sig, sig + 64);
-  const Bytes alg = tlv(0x30, tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
-  Bytes basic_body = cat({tbs, alg, tlv(0x03, bits)});
+  Bytes basic_body = cat({tbs, pki::sig_alg(r.signer), pki::sig_bits(r.signer, tbs)});
   if (r.certs_field || !r.certs.empty()) {
     Bytes list;
     for (const Bytes & c : r.certs) {

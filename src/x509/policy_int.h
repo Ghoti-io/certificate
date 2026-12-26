@@ -54,6 +54,14 @@ GCERT_Result gcert_policy_parse_constraints(const unsigned char * p, size_t n,
 GCERT_Result gcert_policy_parse_inhibit_any(const unsigned char * p, size_t n,
     GCERT_X509 * out);
 
+/* 1 when @p ca, standing as an issuer, has a key the caller refuses a CA:
+ * ::GCERT_PolicyInputs::refuse_p256_ca_keys and
+ * ::GCERT_RevocationPolicy::refuse_p256_ca_keys, handed in as @p refuse_p256.
+ * The one place that says which keys those are. */
+static inline int gcert_ca_key_refused(const GCERT_X509 * ca, int refuse_p256) {
+  return refuse_p256 != 0 && ca->key == GCERT_X509_P256;
+}
+
 /* GCERT_OK when @p in is NULL or every initial policy is a well-formed OID;
  * otherwise GCERT_ERR_INVALID. */
 GCERT_Result gcert_policy_inputs_ok(const GCERT_PolicyInputs * in);

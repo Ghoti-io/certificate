@@ -132,6 +132,38 @@ typedef struct GCERT_RevocationPolicy {
    * judges by complete lists alone.
    */
   int use_deltas;
+  /**
+   * Nonzero: **an ECDSA P-256 (secp256r1) CA key calls no certificate good**.
+   * 0, the default: it may. The CA keys, as for
+   * ::GCERT_PolicyInputs::refuse_p256_ca_keys, are those that act with a CA's
+   * authority:
+   *
+   * - **the certificate's issuer**, whether it signs a CRL, signs an OCSP
+   *   response itself, or has certified the delegated responder that signs
+   *   one;
+   * - **a CRL issuer that is not the certificate's issuer** (an indirect CRL,
+   *   or a CA's separate key for signing lists), and every certificate on its
+   *   path to the anchor, the anchor included.
+   *
+   * The key of a delegated OCSP responder is not a CA key, since its
+   * certificate is an end entity's, and neither is that of a responder the
+   * caller trusts locally (::GCERT_OcspLocalResponder), which answers on the
+   * caller's authority. The key of the certificate asked about is not looked
+   * at.
+   *
+   * **It takes good answers away and never a revocation.** A revoked answer,
+   * and a list's entry, that such a key signed counts as it does without this
+   * setting: believing it can only refuse, and dropping it would let turning
+   * the setting on accept a certificate that was refused without it. What
+   * such a key alone says good is ::GCERT_REVOCATION_KEY_REFUSED, or for a
+   * CRL issuer other than the certificate's issuer
+   * ::GCERT_REVOCATION_SIGNER.
+   *
+   * It does not refuse a certification path: that is
+   * ::GCERT_PolicyInputs::refuse_p256_ca_keys, at validation. A caller that
+   * sets one sets both.
+   */
+  int refuse_p256_ca_keys;
 } GCERT_RevocationPolicy;
 
 /** @brief What a piece of evidence says about the certificate. */
@@ -205,7 +237,14 @@ typedef enum GCERT_RevocationReason {
    * affected. In the path check a staple that does this is
    * ::GCERT_STAPLE_NONE, not a bad one.
    */
-  GCERT_REVOCATION_OWN_KEY
+  GCERT_REVOCATION_OWN_KEY,
+  /**
+   * The evidence says good on the authority of a CA key that
+   * GCERT_RevocationPolicy::refuse_p256_ca_keys refuses: an OCSP response of
+   * the certificate's issuer or of its delegated responder, or a CRL the
+   * certificate's issuer signed. A revocation by the same key counts.
+   */
+  GCERT_REVOCATION_KEY_REFUSED
 } GCERT_RevocationReason;
 
 /** @brief Which key signed an OCSP response that was used. */

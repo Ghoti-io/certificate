@@ -170,6 +170,8 @@ static const char * why(GCERT_RevocationReason r) {
       return "limit";
     case GCERT_REVOCATION_OWN_KEY:
       return "own-key";
+    case GCERT_REVOCATION_KEY_REFUSED:
+      return "key-refused";
   }
   return "?";
 }

@@ -307,7 +307,7 @@ struct Crl {
 };
 
 inline Bytes build(const Crl & c) {
-  const Bytes alg = tlv(0x30, tlv(0x06, Bytes{0x2b, 0x65, 0x70}));
+  const Bytes alg = pki::sig_alg(c.signer);
   Bytes body = cat({c.v1 ? Bytes{} : Bytes{0x02, 0x01, 0x01}, alg, c.issuer,
       pki::utc_time(c.this_update)});
   if (c.next_update != 0) {
@@ -332,11 +332,7 @@ inline Bytes build(const Crl & c) {
     body.insert(body.end(), w.begin(), w.end());
   }
   Bytes tbs = tlv(0x30, body);
-  unsigned char sig[64];
-  EXPECT_EQ(gsec_ed25519_sign(c.signer.seed, tbs.data(), tbs.size(), sig), GSEC_OK);
-  Bytes bits{0x00};
-  bits.insert(bits.end(), sig, sig + 64);
-  return tlv(0x30, cat({tbs, alg, tlv(0x03, bits)}));
+  return tlv(0x30, cat({tbs, alg, pki::sig_bits(c.signer, tbs)}));
 }
 
 } /* namespace crlb */

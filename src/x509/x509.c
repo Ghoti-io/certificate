@@ -1186,6 +1186,9 @@ GCERT_Result gcert_x509_path_sig(const void * leaf, size_t leaf_len, const void 
   if (result != GCERT_OK) {
     return result;
   }
+  if (gcert_ca_key_refused(&trust, policy != NULL && policy->refuse_p256_ca_keys)) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
   result = gcert_x509_usage_fits_key(&trust);
   if (result != GCERT_OK) {
     return result;
@@ -1216,6 +1219,9 @@ GCERT_Result gcert_x509_path_sig(const void * leaf, size_t leaf_len, const void 
         prior_n, 1, !si, sig, sig_ctx);
     if (result != GCERT_OK) {
       return result;
+    }
+    if (gcert_ca_key_refused(&chain[i], policy != NULL && policy->refuse_p256_ca_keys)) {
+      return GCERT_ERR_UNSUPPORTED;
     }
     if (!si && room > 0) {
       room--;
