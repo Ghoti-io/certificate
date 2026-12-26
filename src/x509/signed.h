@@ -39,7 +39,7 @@ GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash
 
 GCERT_Result x509_sig_bits(uint32_t key, const unsigned char * bits,
     size_t bits_len, const unsigned char ** sig, size_t * sig_len,
-    unsigned char raw[96]);
+    unsigned char raw[132]);
 
 /* Verify @p sig over @p msg under the public key of set @p s, with the empty
  * context. ::GCERT_OK, ::GCERT_ERR_MISMATCH, or ::GCERT_ERR_OOM. */

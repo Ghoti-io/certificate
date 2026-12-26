@@ -115,7 +115,7 @@ typedef struct GCERT_Crl {
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
   const unsigned char * sig;      ///< The signature bits (for ECDSA, see @p ecdsa_raw).
   size_t sig_len;                 ///< Length of @p sig.
-  unsigned char ecdsa_raw[96];    ///< An ECDSA signature as r then s, each zero-padded to the curve's width.
+  unsigned char ecdsa_raw[132];   ///< An ECDSA signature as r then s, each zero-padded to 66 bytes (P-521's width): the signature does not say which curve made it.
   const unsigned char * revoked;  ///< The revokedCertificates entries (the SEQUENCE's contents), or NULL when there are none.
   size_t revoked_len;             ///< Length of @p revoked.
   const unsigned char * aki;      ///< authorityKeyIdentifier's keyIdentifier, or NULL.

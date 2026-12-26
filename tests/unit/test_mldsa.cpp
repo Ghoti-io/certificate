@@ -483,7 +483,7 @@ TEST(MlDsaKey, SchemesFitOneSetAndNeverTls12) {
       EXPECT_EQ(gcert_key_scheme_fits_tls12(other.scheme, s.kind), 0);
     }
     for (uint32_t kind : {GCERT_X509_RSA, GCERT_X509_P256, GCERT_X509_P384,
-        GCERT_X509_ED25519}) {
+        GCERT_X509_ED25519, GCERT_X509_P521}) {
       EXPECT_EQ(gcert_key_scheme_fits(s.scheme, kind), 0);
     }
     Bytes sig(GCERT_SIG_MAX, 0xa5);

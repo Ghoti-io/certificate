@@ -34,6 +34,7 @@
 
 #include <ghoti.io/security/ecdsa_p256.h>
 #include <ghoti.io/security/ecdsa_p384.h>
+#include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/secret.h>
@@ -221,6 +222,9 @@ static const unsigned char ALG_ECDSA_SHA256[] = {
 static const unsigned char ALG_ECDSA_SHA384[] = {
   0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03
 };
+static const unsigned char ALG_ECDSA_SHA512[] = {
+  0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04
+};
 static const unsigned char ALG_ED25519[] = {
   0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70
 };
@@ -245,6 +249,9 @@ static const unsigned char OID_P256[] = {
 static const unsigned char OID_P384[] = {
   0x2b, 0x81, 0x04, 0x00, 0x22
 };
+static const unsigned char OID_P521[] = {
+  0x2b, 0x81, 0x04, 0x00, 0x23
+};
 static const unsigned char OID_RSA[] = {
   0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01
 };
@@ -265,6 +272,11 @@ static int alg_for(const GCERT_X509_Signer * signer, const unsigned char ** alg,
   if (signer->key == GCERT_X509_P384) {
     *alg = ALG_ECDSA_SHA384;
     *alg_len = sizeof ALG_ECDSA_SHA384;
+    return 1;
+  }
+  if (signer->key == GCERT_X509_P521) {
+    *alg = ALG_ECDSA_SHA512;
+    *alg_len = sizeof ALG_ECDSA_SHA512;
     return 1;
   }
   if (signer->key == GCERT_X509_ED25519) {
@@ -296,15 +308,29 @@ static int alg_for(const GCERT_X509_Signer * signer, const unsigned char ** alg,
   return 1;
 }
 
+static int is_ec(uint32_t key) {
+  return key == GCERT_X509_P256 || key == GCERT_X509_P384 ||
+      key == GCERT_X509_P521;
+}
+
 static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
   const GCERT_PqSig * pq = gcert_pqsig_by_kind(tbs->subject_key);
   size_t spki = open_tlv(o);
   size_t mark;
 
-  if (tbs->subject_key == GCERT_X509_P256 || tbs->subject_key == GCERT_X509_P384) {
-    size_t want = tbs->subject_key == GCERT_X509_P256 ? 32u : 48u;
-    const unsigned char * curve = want == 32u ? OID_P256 : OID_P384;
-    size_t curve_len = want == 32u ? sizeof OID_P256 : sizeof OID_P384;
+  if (is_ec(tbs->subject_key)) {
+    size_t want = 32u;
+    const unsigned char * curve = OID_P256;
+    size_t curve_len = sizeof OID_P256;
+    if (tbs->subject_key == GCERT_X509_P384) {
+      want = 48u;
+      curve = OID_P384;
+      curve_len = sizeof OID_P384;
+    } else if (tbs->subject_key == GCERT_X509_P521) {
+      want = 66u;
+      curve = OID_P521;
+      curve_len = sizeof OID_P521;
+    }
     if (tbs->point == NULL || tbs->point_len != want * 2u) {
       o->bad = 1;
       return;
@@ -533,6 +559,13 @@ static GCERT_Result sign_tbs(Work * work, const GCERT_X509_Signer * signer,
     *sig_len = 96;
     return gcert_from_gsec(gsec_ecdsa_p384_sign(signer->d, msg, msg_len, sig));
   }
+  if (signer->key == GCERT_X509_P521) {
+    if (signer->d_len != GSEC_ECDSA_P521_LEN) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = GSEC_ECDSA_P521_SIG_LEN;
+    return gcert_from_gsec(gsec_ecdsa_p521_sign(signer->d, msg, msg_len, sig));
+  }
   if (signer->key == GCERT_X509_ED25519) {
     if (signer->d_len != 32u) {
       return GCERT_ERR_INVALID;
@@ -611,7 +644,7 @@ static GCERT_Result compose(Work * work, const GCERT_X509_Tbs * tbs,
   add(&o, alg, alg_len);
   mark = open_tlv(&o);
   add_byte(&o, 0x00);
-  if (signer->key == GCERT_X509_P256 || signer->key == GCERT_X509_P384) {
+  if (is_ec(signer->key)) {
     size_t seq = open_tlv(&o);
     add_uint(&o, work->sig, sig_len / 2u);
     add_uint(&o, work->sig + sig_len / 2u, sig_len / 2u);

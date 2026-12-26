@@ -39,6 +39,7 @@ TEST(Pkcs8, MatchesTheCertificate) {
   } rows[] = {
     {"p256-leaf.pkcs8", "p256-leaf.der", GCERT_PKCS8_P256, 32},
     {"p384-leaf.pkcs8", "p384-leaf.der", GCERT_PKCS8_P384, 48},
+    {"p521-leaf.pkcs8", "p521-leaf.der", GCERT_PKCS8_P521, 66},
     {"ed-leaf.pkcs8", "ed-leaf.der", GCERT_PKCS8_ED25519, 32},
     {"rsa-leaf.pkcs8", "rsa-leaf.der", GCERT_PKCS8_RSA, 0},
   };
@@ -58,12 +59,14 @@ TEST(Pkcs8, MatchesTheCertificate) {
       EXPECT_EQ(std::memcmp(parsed.e, view.e, parsed.e_len), 0);
       EXPECT_GT(parsed.d_len, 0u);
     } else {
-      unsigned char pub[96];
+      unsigned char pub[132];
       EXPECT_EQ(parsed.scalar_len, row.scalar) << row.key;
       if (row.kind == GCERT_PKCS8_P256) {
         ASSERT_EQ(gsec_ecdsa_p256_public(parsed.scalar, pub), GSEC_OK);
       } else if (row.kind == GCERT_PKCS8_P384) {
         ASSERT_EQ(gsec_ecdsa_p384_public(parsed.scalar, pub), GSEC_OK);
+      } else if (row.kind == GCERT_PKCS8_P521) {
+        ASSERT_EQ(gsec_ecdsa_p521_public(parsed.scalar, pub), GSEC_OK);
       } else {
         ASSERT_EQ(gsec_ed25519_public(parsed.scalar, pub), GSEC_OK);
       }

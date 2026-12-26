@@ -109,6 +109,11 @@ MONTHS = {
 }
 
 
+# The key in the PKCS#8, PKCS#12, CRL and OCSP comparisons, and the digest that
+# signs with it.
+CONTAINER_CURVES = (("prime256v1", "p256", "sha256"), ("secp521r1", "p521", "sha512"))
+
+
 def openssl_unix(text):
     parts = text.split()
     if len(parts) != 5 or parts[4] != "GMT" or parts[0] not in MONTHS:
@@ -156,6 +161,8 @@ def diff_certs():
             "-sha256"]),
         ("p384", ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:secp384r1",
             "-sha384"]),
+        ("p521", ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:secp521r1",
+            "-sha512"]),
         ("ed25519", ["-newkey", "ed25519"]),
         ("mldsa44", ["-newkey", "ML-DSA-44"]),
         ("mldsa65", ["-newkey", "ML-DSA-65"]),
@@ -249,6 +256,13 @@ def diff_certs():
 
 
 def diff_pkcs8_encrypted():
+    for curve, kind, digest in CONTAINER_CURVES:
+        if diff_pkcs8_encrypted_on(curve, kind, digest) != 0:
+            return 1
+    return 0
+
+
+def diff_pkcs8_encrypted_on(curve, kind, digest):
     """OpenSSL encrypts a key. This library decrypts it and names the kind."""
     binary = os.environ["GCERT_PKCS8_BIN"]
     scratch = tempfile.mkdtemp(prefix="gcert-p8-")
@@ -256,7 +270,7 @@ def diff_pkcs8_encrypted():
         key = os.path.join(scratch, "key.pem")
         made = subprocess.run(oracle_env.command("openssl", [
             "openssl", "genpkey", "-algorithm", "EC",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-out", key,
+            "-pkeyopt", "ec_paramgen_curve:" + curve, "-out", key,
         ], scratch=scratch), capture_output=True)
         if made.returncode != 0:
             sys.stderr.write(made.stderr.decode("utf-8", "replace"))
@@ -277,16 +291,23 @@ def diff_pkcs8_encrypted():
                 return 1
             named = subprocess.run(
                 [binary, "decrypt", "secret", out], capture_output=True, text=True)
-            if named.returncode != 0 or named.stdout.strip() != "p256":
+            if named.returncode != 0 or named.stdout.strip() != kind:
                 sys.stderr.write("pkcs8 %s is %r\n" % (name, named.stdout.strip()))
                 return 1
-            print("pkcs8 %s p256" % name)
+            print("pkcs8 %s %s" % (name, kind))
     finally:
         shutil.rmtree(scratch)
     return 0
 
 
 def diff_pkcs12():
+    for curve, kind, digest in CONTAINER_CURVES:
+        if diff_pkcs12_on(curve, kind, digest) != 0:
+            return 1
+    return 0
+
+
+def diff_pkcs12_on(curve, kind, digest):
     saw("pkcs12")
     binary = os.environ["GCERT_PKCS12_BIN"]
     scratch = tempfile.mkdtemp(prefix="gcert-p12-")
@@ -297,8 +318,8 @@ def diff_pkcs12():
         archive = os.path.join(scratch, "out.p12")
         made = subprocess.run(oracle_env.command("openssl", [
             "openssl", "req", "-x509", "-newkey", "ec",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", key,
-            "-out", cert, "-nodes", "-days", "2", "-subj", "/CN=oracle",
+            "-pkeyopt", "ec_paramgen_curve:" + curve, "-keyout", key,
+            "-" + digest, "-out", cert, "-nodes", "-days", "2", "-subj", "/CN=oracle",
         ], scratch=scratch), capture_output=True)
         if made.returncode != 0:
             sys.stderr.write(made.stderr.decode("utf-8", "replace"))
@@ -322,17 +343,24 @@ def diff_pkcs12():
         opened = subprocess.run(
             [binary, "secret", archive], capture_output=True, text=True)
         lines = opened.stdout.splitlines()
-        if opened.returncode != 0 or len(lines) != 2 or lines[0] != "p256 1" \
+        if opened.returncode != 0 or len(lines) != 2 or lines[0] != kind + " 1" \
                 or not compare.hex_equal(lines[1], cert_hex):
             sys.stderr.write("pkcs12 is %r\n" % opened.stdout.strip())
             return 1
-        print("pkcs12 p256 1")
+        print("pkcs12 %s 1" % kind)
     finally:
         shutil.rmtree(scratch)
     return 0
 
 
 def diff_crl():
+    for curve, kind, digest in CONTAINER_CURVES:
+        if diff_crl_on(curve, kind, digest) != 0:
+            return 1
+    return 0
+
+
+def diff_crl_on(curve, kind, digest):
     saw("crl")
     binary = os.environ["GCERT_CRL_BIN"]
     scratch = tempfile.mkdtemp(prefix="gcert-crl-")
@@ -345,8 +373,8 @@ def diff_crl():
         config = os.path.join(scratch, "ca.cnf")
         made = subprocess.run(oracle_env.command("openssl", [
             "openssl", "req", "-x509", "-newkey", "ec",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", key,
-            "-out", cert, "-nodes", "-days", "2", "-subj", "/CN=ca",
+            "-pkeyopt", "ec_paramgen_curve:" + curve, "-keyout", key,
+            "-" + digest, "-out", cert, "-nodes", "-days", "2", "-subj", "/CN=ca",
         ], scratch=scratch), capture_output=True)
         if made.returncode != 0:
             sys.stderr.write(made.stderr.decode("utf-8", "replace"))
@@ -355,9 +383,9 @@ def diff_crl():
             handle.write(
                 "[ca]\ndefault_ca = CA_default\n"
                 "[CA_default]\ndatabase = %s\ncrlnumber = %s\n"
-                "default_md = sha256\ndefault_crl_days = 1\n" % (
+                "default_md = %s\ndefault_crl_days = 1\n" % (
                     os.path.join(scratch, "index.txt"),
-                    os.path.join(scratch, "crlnumber")))
+                    os.path.join(scratch, "crlnumber"), digest))
         with open(os.path.join(scratch, "index.txt"), "w", encoding="utf-8") as handle:
             handle.write("R\t270101120000Z\t260101120000Z\t01\tunknown\t/CN=leaf\n")
         with open(os.path.join(scratch, "crlnumber"), "w", encoding="utf-8") as handle:
@@ -392,13 +420,20 @@ def diff_crl():
             sys.stderr.write("crl is %r, openssl says %s\n" % (
                 opened.stdout.strip(), stamp))
             return 1
-        print("crl signed %s" % stamp)
+        print("crl %s signed %s" % (kind, stamp))
     finally:
         shutil.rmtree(scratch)
     return 0
 
 
 def diff_ocsp():
+    for curve, kind, digest in CONTAINER_CURVES:
+        if diff_ocsp_on(curve, kind, digest) != 0:
+            return 1
+    return 0
+
+
+def diff_ocsp_on(curve, kind, digest):
     saw("ocsp")
     binary = os.environ["GCERT_OCSP_BIN"]
     scratch = tempfile.mkdtemp(prefix="gcert-ocsp-")
@@ -413,15 +448,15 @@ def diff_ocsp():
         response = os.path.join(scratch, "resp.der")
         made = subprocess.run(oracle_env.command("openssl", [
             "openssl", "req", "-x509", "-newkey", "ec",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", key,
-            "-out", cert, "-nodes", "-days", "2", "-subj", "/CN=ca",
+            "-pkeyopt", "ec_paramgen_curve:" + curve, "-keyout", key,
+            "-" + digest, "-out", cert, "-nodes", "-days", "2", "-subj", "/CN=ca",
         ], scratch=scratch), capture_output=True)
         if made.returncode != 0:
             sys.stderr.write(made.stderr.decode("utf-8", "replace"))
             return 1
         asked = subprocess.run(oracle_env.command("openssl", [
             "openssl", "req", "-newkey", "ec",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", leaf_key,
+            "-pkeyopt", "ec_paramgen_curve:" + curve, "-keyout", leaf_key,
             "-out", leaf_csr, "-nodes", "-subj", "/CN=leaf",
         ], scratch=scratch), capture_output=True)
         if asked.returncode != 0:
@@ -445,7 +480,7 @@ def diff_ocsp():
             handle.write("R\t270101120000Z\t260101120000Z\t01\tunknown\t/CN=leaf\n")
         answered = subprocess.run(oracle_env.command("openssl", [
             "openssl", "ocsp", "-index", os.path.join(scratch, "index.txt"),
-            "-CA", cert, "-rsigner", cert, "-rkey", key,
+            "-CA", cert, "-rsigner", cert, "-rkey", key, "-rmd", digest,
             "-reqin", request, "-respout", response, "-no_nonce",
         ], scratch=scratch), capture_output=True)
         if answered.returncode != 0:
@@ -474,7 +509,7 @@ def diff_ocsp():
             sys.stderr.write("ocsp is %r, openssl says %s\n" % (
                 opened.stdout.strip(), when))
             return 1
-        print("ocsp revoked %s" % when)
+        print("ocsp %s revoked %s" % (kind, when))
     finally:
         shutil.rmtree(scratch)
     return 0
@@ -1613,6 +1648,10 @@ def diff_signature():
              [("ecdsa-p384-sha384", "sha384", []),
               ("tls12-ecdsa-sha256", "sha256", []), ("tls12-ecdsa-sha384", "sha384", []),
               ("tls12-ecdsa-sha512", "sha512", [])]),
+            ("p521", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521"], "sha512",
+             [("ecdsa-p521-sha512", "sha512", []),
+              ("tls12-ecdsa-sha256", "sha256", []), ("tls12-ecdsa-sha384", "sha384", []),
+              ("tls12-ecdsa-sha512", "sha512", [])]),
             ("ed25519", ["-algorithm", "ED25519"], "sha256", [("ed25519", None, [])]),
             ("mldsa44", ["-algorithm", "ML-DSA-44"], None, [("mldsa44", None, [])]),
             ("mldsa65", ["-algorithm", "ML-DSA-65"], None, [("mldsa65", None, [])]),
@@ -1706,6 +1745,7 @@ def diff_issue():
             ("rsa", ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]),
             ("p256", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]),
             ("p384", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"]),
+            ("p521", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521"]),
             ("ed25519", ["-algorithm", "ED25519"]),
         ]
         # Each of RFC 9881's private key forms: the seed, the expanded key, both.

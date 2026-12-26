@@ -173,6 +173,9 @@ extern "C" {
 /** HashSLH-DSA, SLH-DSA-SHAKE-256f with SHAKE256. */
 #define GCERT_X509_HASH_SLHDSA_SHAKE_256F 32u
 
+/** P-521 public key, x then y, 132 bytes (RFC 5480, secp521r1). */
+#define GCERT_X509_P521 33u
+
 /** extendedKeyUsage: anyExtendedKeyUsage. */
 #define GCERT_X509_EKU_ANY 0x01u
 
@@ -287,7 +290,7 @@ typedef struct GCERT_X509 {
   size_t subject_len;             ///< Length of @p subject.
   int64_t not_before;             ///< notBefore, as seconds since 1970-01-01 UTC.
   int64_t not_after;              ///< notAfter, in the same units.
-  uint32_t key;                   ///< Subject key kind: ::GCERT_X509_RSA, ::GCERT_X509_P256, ::GCERT_X509_P384, ::GCERT_X509_ED25519, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
+  uint32_t key;                   ///< Subject key kind: ::GCERT_X509_RSA, ::GCERT_X509_P256, ::GCERT_X509_P384, ::GCERT_X509_P521, ::GCERT_X509_ED25519, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
   const unsigned char * n;        ///< RSA modulus, when @p key is RSA.
   size_t n_len;                   ///< Length of @p n.
   const unsigned char * e;        ///< RSA public exponent, when @p key is RSA.
@@ -298,7 +301,7 @@ typedef struct GCERT_X509 {
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
   const unsigned char * sig;      ///< The signature bits (for ECDSA, see @p ecdsa_raw).
   size_t sig_len;                 ///< Length of @p sig.
-  unsigned char ecdsa_raw[96];    ///< An ECDSA signature as r then s, each zero-padded to the curve's width.
+  unsigned char ecdsa_raw[132];   ///< An ECDSA signature as r then s, each zero-padded to 66 bytes (P-521's width): the signature does not say which curve made it.
   int ca;                         ///< 1 when basicConstraints sets cA.
   int basic_constraints;          ///< 1 when the certificate has a basicConstraints extension.
   int path_len_set;               ///< 1 when basicConstraints carries pathLenConstraint.
@@ -1039,8 +1042,8 @@ typedef struct GCERT_X509_Tbs {
 /**
  * @brief The issuer's private key.
  *
- * @p hash selects the RSA digest. P-256 signs with SHA-256 and P-384 with
- * SHA-384. Ed25519, ML-DSA and SLH-DSA ignore @p hash: each SLH-DSA kind
+ * @p hash selects the RSA digest. P-256 signs with SHA-256, P-384 with
+ * SHA-384 and P-521 with SHA-512. Ed25519, ML-DSA and SLH-DSA ignore @p hash: each SLH-DSA kind
  * fixes its own. @p d is the private exponent, the scalar, the Ed25519 seed,
  * for ML-DSA either the 32-byte seed or the expanded private key of FIPS 204
  * (2560, 4032 or 4896 bytes), or for SLH-DSA the 4n-byte private key of

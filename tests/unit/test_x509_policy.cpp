@@ -297,7 +297,7 @@ TEST(X509Policy, KindMismatchIsRefusedBeforeTheVerifierReadsTheSignature) {
     size_t point_len;
   };
   const Kind issuers[] = {{GCERT_X509_P256, 64}, {GCERT_X509_P384, 96},
-      {GCERT_X509_ED25519, 32}};
+      {GCERT_X509_ED25519, 32}, {GCERT_X509_P521, 132}};
   for (const Kind & k : issuers) {
     std::vector<unsigned char> tbs(8, 0x30);
     std::vector<unsigned char> sig(3, 0x01);        /* sized to the heap exactly */

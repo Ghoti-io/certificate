@@ -31,6 +31,7 @@
 #include <ghoti.io/certificate/pkcs8.h>
 #include <ghoti.io/security/ecdsa_p256.h>
 #include <ghoti.io/security/ecdsa_p384.h>
+#include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
 #include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/random.h>
@@ -68,7 +69,7 @@ struct GCERT_Key {
   unsigned char d[RSA_MAX];   /* kept only for an RSA key without CRT values */
   size_t d_len;
   GSEC_RsaPrivateKey * rsa;   /* the CRT key object, or NULL; never changed */
-  unsigned char scalar[48];   /* EC scalar, or the Ed25519 seed */
+  unsigned char scalar[66];   /* EC scalar, or the Ed25519 seed */
   size_t scalar_len;
   unsigned char pub[GSEC_MLDSA87_PK_LEN];  /* x then y, or the Ed25519, ML-DSA or SLH-DSA public key */
   size_t pub_len;
@@ -109,7 +110,7 @@ static const SchemeInfo SCHEMES[] = {
   {GCERT_SIG_RSA_PSS_SHA512, GCERT_X509_RSA, GSEC_RSA_SHA512, 0, 1, 64},
   {GCERT_SIG_ECDSA_P256_SHA256, GCERT_X509_P256, 0, GSEC_HMAC_SHA256, 0, 32},
   {GCERT_SIG_ECDSA_P384_SHA384, GCERT_X509_P384, 0, GSEC_HMAC_SHA384, 0, 48},
-  {GCERT_SIG_ECDSA_SHA512, 0, 0, GSEC_HMAC_SHA512, 0, 64},
+  {GCERT_SIG_ECDSA_P521_SHA512, GCERT_X509_P521, 0, GSEC_HMAC_SHA512, 0, 64},
   {GCERT_SIG_ED25519, GCERT_X509_ED25519, 0, 0, 0, 0},
   {GCERT_SIG_MLDSA44, GCERT_X509_MLDSA44, 0, 0, 0, 0},
   {GCERT_SIG_MLDSA65, GCERT_X509_MLDSA65, 0, 0, 0, 0},
@@ -138,6 +139,41 @@ static const SchemeInfo * scheme_info(GCERT_SigScheme scheme) {
   return NULL;
 }
 
+/* The elliptic curves. The primitives for each have their own names, so one
+ * table says which to call and how wide a half of a signature is. */
+typedef struct Curve {
+  uint32_t kind;
+  size_t width;
+  GSEC_Result (*public_key)(const void *, void *);
+  GSEC_Result (*sign)(const void *, const void *, size_t, void *);
+  GSEC_Result (*sign_digest)(const void *, uint32_t, const void *, size_t, void *);
+  GSEC_Result (*verify)(const void *, const void *, size_t, const void *);
+  GSEC_Result (*verify_digest)(const void *, const void *, size_t, const void *);
+} Curve;
+
+static const Curve CURVES[] = {
+  {GCERT_X509_P256, 32, gsec_ecdsa_p256_public, gsec_ecdsa_p256_sign,
+      gsec_ecdsa_p256_sign_digest, gsec_ecdsa_p256_verify, gsec_ecdsa_p256_verify_digest},
+  {GCERT_X509_P384, 48, gsec_ecdsa_p384_public, gsec_ecdsa_p384_sign,
+      gsec_ecdsa_p384_sign_digest, gsec_ecdsa_p384_verify, gsec_ecdsa_p384_verify_digest},
+  {GCERT_X509_P521, 66, gsec_ecdsa_p521_public, gsec_ecdsa_p521_sign,
+      gsec_ecdsa_p521_sign_digest, gsec_ecdsa_p521_verify, gsec_ecdsa_p521_verify_digest},
+};
+
+static const Curve * curve_of(uint32_t kind) {
+  size_t i;
+  for (i = 0; i < sizeof CURVES / sizeof CURVES[0]; i++) {
+    if (CURVES[i].kind == kind) {
+      return &CURVES[i];
+    }
+  }
+  return NULL;
+}
+
+static int is_ec(uint32_t kind) {
+  return curve_of(kind) != NULL;
+}
+
 /* Does row @p s sign with a key of @p kind, under TLS 1.2 when @p tls12. */
 static int fits(const SchemeInfo * s, uint32_t kind, int tls12) {
   if (s == NULL || kind == 0) {
@@ -149,7 +185,7 @@ static int fits(const SchemeInfo * s, uint32_t kind, int tls12) {
     return 0;
   }
   if (tls12 && s->ec_hash != 0) {
-    return kind == GCERT_X509_P256 || kind == GCERT_X509_P384;
+    return is_ec(kind);
   }
   return s->kind == kind;
 }
@@ -352,27 +388,21 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
       break;
     }
     case GCERT_PKCS8_P256:
-      if (v->scalar_len != 32) {
-        result = GCERT_ERR_CORRUPT;
-        break;
-      }
-      k->kind = GCERT_X509_P256;
-      memcpy(k->scalar, v->scalar, 32);
-      k->scalar_len = 32;
-      k->pub_len = 64;
-      result = gcert_from_gsec(gsec_ecdsa_p256_public(k->scalar, k->pub));
-      break;
     case GCERT_PKCS8_P384:
-      if (v->scalar_len != 48) {
+    case GCERT_PKCS8_P521: {
+      const Curve * c = curve_of(v->kind == GCERT_PKCS8_P256 ? GCERT_X509_P256
+          : (v->kind == GCERT_PKCS8_P384 ? GCERT_X509_P384 : GCERT_X509_P521));
+      if (v->scalar_len != c->width) {
         result = GCERT_ERR_CORRUPT;
         break;
       }
-      k->kind = GCERT_X509_P384;
-      memcpy(k->scalar, v->scalar, 48);
-      k->scalar_len = 48;
-      k->pub_len = 96;
-      result = gcert_from_gsec(gsec_ecdsa_p384_public(k->scalar, k->pub));
+      k->kind = c->kind;
+      memcpy(k->scalar, v->scalar, c->width);
+      k->scalar_len = c->width;
+      k->pub_len = 2u * c->width;
+      result = gcert_from_gsec(c->public_key(k->scalar, k->pub));
       break;
+    }
     case GCERT_PKCS8_ED25519:
       if (v->scalar_len != 32) {
         result = GCERT_ERR_CORRUPT;
@@ -470,6 +500,7 @@ static GCERT_Result from_pkcs1(const GCERT_Allocator * allocator, const unsigned
 /* SEC1 ECPrivateKey: SEQUENCE { 1, OCTET STRING scalar, [0] curve OID, [1] public }. */
 static const unsigned char OID_P256[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
 static const unsigned char OID_P384[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
+static const unsigned char OID_P521[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
 
 static GCERT_Result from_sec1(const GCERT_Allocator * allocator, const unsigned char * der,
     size_t len, GCERT_Key ** out) {
@@ -500,7 +531,11 @@ static GCERT_Result from_sec1(const GCERT_Allocator * allocator, const unsigned 
   memset(&v, 0, sizeof v);
   v.scalar = f.value;
   v.scalar_len = f.value_len;
-  v.kind = f.value_len == 32 ? GCERT_PKCS8_P256 : (f.value_len == 48 ? GCERT_PKCS8_P384 : 0u);
+  /* The parameters are optional, so the scalar's length names the curve, and
+   * parameters that are there must agree with it. */
+  v.kind = f.value_len == 32 ? GCERT_PKCS8_P256
+      : (f.value_len == 48 ? GCERT_PKCS8_P384
+      : (f.value_len == 66 ? GCERT_PKCS8_P521 : 0u));
   while (left != 0) {
     GCERT_Der opt;
     result = gcert_der_next(&p, &left, &opt);
@@ -519,6 +554,10 @@ static GCERT_Result from_sec1(const GCERT_Allocator * allocator, const unsigned 
         }
       } else if (gcert_der_oid_is(&oid, OID_P384, sizeof OID_P384)) {
         if (v.kind != GCERT_PKCS8_P384) {
+          return GCERT_ERR_CORRUPT;
+        }
+      } else if (gcert_der_oid_is(&oid, OID_P521, sizeof OID_P521)) {
+        if (v.kind != GCERT_PKCS8_P521) {
           return GCERT_ERR_CORRUPT;
         }
       } else {
@@ -675,14 +714,24 @@ static size_t put_integer(unsigned char * out, const unsigned char * v, size_t n
   return o + (n - i);
 }
 
-static size_t der_ecdsa(unsigned char * out, const unsigned char raw[96], size_t width) {
-  unsigned char body[110];
+/* Two INTEGERs of P-521, each at most 68 bytes with its header, then the
+ * SEQUENCE header, which is past 127 bytes of contents and so takes the long
+ * form. */
+#define ECDSA_DER_MAX 139u
+
+static size_t der_ecdsa(unsigned char out[ECDSA_DER_MAX], const unsigned char * raw,
+    size_t width) {
+  unsigned char body[ECDSA_DER_MAX - 3u];
   size_t n = put_integer(body, raw, width);
+  size_t head = 0;
   n += put_integer(body + n, raw + width, width);
-  out[0] = 0x30;
-  out[1] = (unsigned char)n;
-  memcpy(out + 2, body, n);
-  return n + 2u;
+  out[head++] = 0x30;
+  if (n > 127u) {
+    out[head++] = 0x81;
+  }
+  out[head++] = (unsigned char)n;
+  memcpy(out + head, body, n);
+  return n + head;
 }
 
 /* ---- signing ----------------------------------------------------------- */
@@ -692,7 +741,7 @@ static size_t der_ecdsa(unsigned char * out, const unsigned char raw[96], size_t
 static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls12,
     const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len) {
   const SchemeInfo * s = scheme_info(scheme);
-  unsigned char raw[96];
+  unsigned char raw[132];
   GCERT_Result result;
   size_t n;
 
@@ -721,29 +770,25 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
       }
       break;
     case GCERT_X509_P256:
-    case GCERT_X509_P384: {
-      size_t width = k->kind == GCERT_X509_P256 ? 32u : 48u;
-      unsigned char der[110];
+    case GCERT_X509_P384:
+    case GCERT_X509_P521: {
+      const Curve * c = curve_of(k->kind);
+      unsigned char der[ECDSA_DER_MAX];
       if (tls12) {
         unsigned char digest[64];
         result = digest_of(s->ec_hash, msg, msg_len, digest);
         if (result == GCERT_OK) {
-          result = k->kind == GCERT_X509_P256
-              ? gcert_from_gsec(gsec_ecdsa_p256_sign_digest(k->scalar, s->ec_hash, digest,
-                  s->digest, raw))
-              : gcert_from_gsec(gsec_ecdsa_p384_sign_digest(k->scalar, s->ec_hash, digest,
-                  s->digest, raw));
+          result = gcert_from_gsec(c->sign_digest(k->scalar, s->ec_hash, digest, s->digest,
+              raw));
         }
         (void)gsec_wipe(digest, sizeof digest);
       } else {
-        result = k->kind == GCERT_X509_P256
-            ? gcert_from_gsec(gsec_ecdsa_p256_sign(k->scalar, msg, msg_len, raw))
-            : gcert_from_gsec(gsec_ecdsa_p384_sign(k->scalar, msg, msg_len, raw));
+        result = gcert_from_gsec(c->sign(k->scalar, msg, msg_len, raw));
       }
       if (result != GCERT_OK) {
         break;
       }
-      n = der_ecdsa(der, raw, width);
+      n = der_ecdsa(der, raw, c->width);
       if (n > cap) {
         result = GCERT_ERR_LIMIT;
         break;
@@ -821,6 +866,8 @@ size_t gcert_key_signature_max(const GCERT_Key * k) {
       return 72u; /* SEQUENCE of two INTEGERs of at most 33 bytes */
     case GCERT_X509_P384:
       return 104u; /* ... of at most 49 */
+    case GCERT_X509_P521:
+      return ECDSA_DER_MAX; /* ... of at most 66, the top byte being 0 or 1 */
     case GCERT_X509_RSA:
       return k->n_len;
     default:
@@ -859,10 +906,12 @@ static GCERT_Result verify_by(const GCERT_X509 * cert, GCERT_SigScheme scheme, i
       }
       return gcert_from_gsec(gsec_ed25519_verify(cert->point, msg, msg_len, sig));
     case GCERT_X509_P256:
-    case GCERT_X509_P384: {
+    case GCERT_X509_P384:
+    case GCERT_X509_P521: {
+      const Curve * c = curve_of(cert->key);
       const unsigned char * raw;
       size_t raw_len;
-      unsigned char buf[96];
+      unsigned char buf[132];
       GCERT_Result result = x509_sig_bits(cert->key, sig, sig_len, &raw, &raw_len, buf);
       if (result != GCERT_OK) {
         /* A signature that is not a well-formed ECDSA-Sig-Value is a signature
@@ -873,17 +922,11 @@ static GCERT_Result verify_by(const GCERT_X509 * cert, GCERT_SigScheme scheme, i
         unsigned char digest[64];
         result = digest_of(s->ec_hash, msg, msg_len, digest);
         if (result == GCERT_OK) {
-          result = cert->key == GCERT_X509_P256
-              ? gcert_from_gsec(gsec_ecdsa_p256_verify_digest(cert->point, digest, s->digest,
-                  raw))
-              : gcert_from_gsec(gsec_ecdsa_p384_verify_digest(cert->point, digest, s->digest,
-                  raw));
+          result = gcert_from_gsec(c->verify_digest(cert->point, digest, s->digest, raw));
         }
         return result;
       }
-      return cert->key == GCERT_X509_P256
-          ? gcert_from_gsec(gsec_ecdsa_p256_verify(cert->point, msg, msg_len, raw))
-          : gcert_from_gsec(gsec_ecdsa_p384_verify(cert->point, msg, msg_len, raw));
+      return gcert_from_gsec(c->verify(cert->point, msg, msg_len, raw));
     }
     case GCERT_X509_RSA:
       if (s->pss) {

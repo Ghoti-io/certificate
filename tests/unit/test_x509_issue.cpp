@@ -152,6 +152,20 @@ TEST(X509Issue, SelfSignedP384Validates) {
   expect_self_signed(GCERT_X509_P384, point, sizeof point, &signer);
 }
 
+TEST(X509Issue, SelfSignedP521Validates) {
+  unsigned char scalar[GSEC_ECDSA_P521_LEN];
+  unsigned char point[GSEC_ECDSA_P521_PUBLIC_LEN];
+  GCERT_X509_Signer signer;
+  std::memset(scalar, 0, sizeof scalar);
+  scalar[sizeof scalar - 1] = 1;
+  ASSERT_EQ(gsec_ecdsa_p521_public(scalar, point), GSEC_OK);
+  std::memset(&signer, 0, sizeof signer);
+  signer.key = GCERT_X509_P521;
+  signer.d = scalar;
+  signer.d_len = sizeof scalar;
+  expect_self_signed(GCERT_X509_P521, point, sizeof point, &signer);
+}
+
 TEST(X509Issue, SelfSignedEd25519Validates) {
   unsigned char seed[GSEC_ED25519_LEN];
   unsigned char point[GSEC_ED25519_LEN];

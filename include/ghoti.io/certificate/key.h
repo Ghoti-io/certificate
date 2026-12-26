@@ -41,10 +41,12 @@
  * TLS 1.2 reads the same code points differently for ECDSA, so it has its
  * own three functions (::gcert_key_scheme_fits_tls12, ::gcert_key_sign_tls12,
  * ::gcert_x509_verify_signature_tls12) over the same table. Under TLS 1.3 an
- * ECDSA code point names a curve and a hash: 0x0403 is P-256 with SHA-256.
+ * ECDSA code point names a curve and a hash: 0x0403 is P-256 with SHA-256,
+ * 0x0503 is P-384 with SHA-384 and 0x0603 is P-521 with SHA-512.
  * Under TLS 1.2 (RFC 5246 section 7.4.1.4.1, as updated by RFC 8446 section
  * 4.2.3 and RFC 8422 section 5.1.3) it names the hash only, and the key may be
- * on either curve: 0x0403 is SHA-256 with a P-256 or a P-384 key. The other
+ * on any of the three curves: 0x0403 is SHA-256 with a P-256, P-384 or P-521
+ * key. The other
  * schemes mean the same thing in both versions.
  *
  * An RSA key that carries its CRT values (prime1 to coefficient, RFC 8017
@@ -79,8 +81,8 @@ extern "C" {
  * @brief A signature algorithm, by its TLS SignatureScheme code point.
  *
  * The key each one names is the TLS 1.3 reading. Under TLS 1.2 an ECDSA code
- * point names only its hash, and the key is P-256 or P-384 (see the file
- * comment).
+ * point names only its hash, and the key is P-256, P-384 or P-521 (see the
+ * file comment).
  */
 typedef enum GCERT_SigScheme {
   GCERT_SIG_RSA_PKCS1_SHA256 = 0x0401,   ///< RSASSA-PKCS1-v1_5 with SHA-256; an RSA key.
@@ -88,10 +90,7 @@ typedef enum GCERT_SigScheme {
   GCERT_SIG_RSA_PKCS1_SHA384 = 0x0501,   ///< RSASSA-PKCS1-v1_5 with SHA-384; an RSA key.
   GCERT_SIG_ECDSA_P384_SHA384 = 0x0503,  ///< ECDSA with SHA-384; a P-384 key (TLS 1.2: either curve).
   GCERT_SIG_RSA_PKCS1_SHA512 = 0x0601,   ///< RSASSA-PKCS1-v1_5 with SHA-512; an RSA key.
-  /** ECDSA with SHA-512, TLS 1.2 only, on a P-256 or P-384 key. Its TLS 1.3
-   * meaning is a P-521 key, which this library does not hold, so the TLS 1.3
-   * functions refuse it. */
-  GCERT_SIG_ECDSA_SHA512 = 0x0603,
+  GCERT_SIG_ECDSA_P521_SHA512 = 0x0603,  ///< ECDSA with SHA-512; a P-521 key (TLS 1.2: any curve here).
   GCERT_SIG_RSA_PSS_SHA256 = 0x0804,     ///< RSASSA-PSS (salt = digest length) with SHA-256; an RSA key.
   GCERT_SIG_RSA_PSS_SHA384 = 0x0805,     ///< RSASSA-PSS with SHA-384; an RSA key.
   GCERT_SIG_RSA_PSS_SHA512 = 0x0806,     ///< RSASSA-PSS with SHA-512; an RSA key.
@@ -179,7 +178,7 @@ GCERT_API GCERT_Result gcert_key_from_pkcs8(const GCERT_Allocator * allocator,
  * Blocks that are not private keys (the certificate in a combined file) are
  * skipped. The labels read are PRIVATE KEY, ENCRYPTED PRIVATE KEY (opened
  * with @p password), RSA PRIVATE KEY (PKCS#1) and EC PRIVATE KEY (SEC1,
- * P-256 and P-384). The decoded bytes are wiped before returning.
+ * P-256, P-384 and P-521). The decoded bytes are wiped before returning.
  *
  * @param password For an encrypted key; NULL only when @p password_len is 0.
  *   An encrypted key with no password is ::GCERT_ERR_INVALID.
@@ -297,7 +296,7 @@ GCERT_API GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert,
  * @brief Does @p scheme sign with a key of kind @p kind, under TLS 1.2.
  *
  * As ::gcert_key_scheme_fits, except that an ECDSA scheme (0x0403, 0x0503,
- * 0x0603) fits a P-256 and a P-384 key alike. The schemes that fit anything
+ * 0x0603) fits a P-256, a P-384 and a P-521 key alike. The schemes that fit anything
  * are RSA PKCS#1 v1.5 and RSA-PSS (rsae) with SHA-256, SHA-384 and SHA-512;
  * ECDSA with the same three; and Ed25519. Every other code point fits
  * nothing:

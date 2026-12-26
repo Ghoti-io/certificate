@@ -47,6 +47,7 @@ const Case kCases[] = {
   {"p256", GCERT_X509_P256, {{GCERT_SIG_ECDSA_P256_SHA256, "p256.ecdsa-sha256.sig"}}},
   {"p384", GCERT_X509_P384, {{GCERT_SIG_ECDSA_P384_SHA384, "p384.ecdsa-sha384.sig"}}},
   {"ed25519", GCERT_X509_ED25519, {{GCERT_SIG_ED25519, "ed25519.ed25519.sig"}}},
+  {"p521", GCERT_X509_P521, {{GCERT_SIG_ECDSA_P521_SHA512, "p521.ecdsa-sha512.sig"}}},
 };
 
 struct Loaded {
@@ -191,7 +192,7 @@ TEST(Key, ThePublicHalfOfNoKeyIsRefused) {
 }
 
 TEST(Key, ALegacyFileIsTheSameKey) {
-  for (const char * name : {"rsa", "p256", "p384"}) {
+  for (const char * name : {"rsa", "p256", "p384", "p521"}) {
     const Case * c = nullptr;
     for (const Case & k : kCases) {
       if (std::strcmp(k.name, name) == 0) {
@@ -403,6 +404,9 @@ TEST(Key, ASchemeThatDoesNotFitTheKey) {
   EXPECT_EQ(gcert_key_signature_max(nullptr), 0u);
   EXPECT_EQ(gcert_key_signature_max(rsa.key), 256u);
   EXPECT_EQ(gcert_key_signature_max(ec.key), 72u);
+  Loaded p521;
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[4], "p521.pk8.pem", &p521));
+  EXPECT_EQ(gcert_key_signature_max(p521.key), 139u);
   EXPECT_EQ(gcert_key_scheme_fits(GCERT_SIG_RSA_PSS_SHA256, GCERT_X509_RSA), 1);
   EXPECT_EQ(gcert_key_scheme_fits(GCERT_SIG_RSA_PSS_SHA256, GCERT_X509_P256), 0);
   EXPECT_EQ(gcert_key_scheme_fits(static_cast<GCERT_SigScheme>(7), GCERT_X509_RSA), 0);
@@ -945,7 +949,7 @@ const uint16_t kRefused12[] = {
   0x0101, 0x0102, 0x0103, 0x0201, 0x0202, 0x0203, 0x0301, 0x0302, 0x0303,
   0x0402, 0x0502, 0x0602, 0x0808, 0x0809, 0x080a, 0x080b, 0x0000, 0x0fff};
 const uint32_t kKinds[] = {
-  GCERT_X509_RSA, GCERT_X509_P256, GCERT_X509_P384, GCERT_X509_ED25519};
+  GCERT_X509_RSA, GCERT_X509_P256, GCERT_X509_P384, GCERT_X509_ED25519, GCERT_X509_P521};
 
 GCERT_SigScheme sch(uint16_t code) {
   return static_cast<GCERT_SigScheme>(code);
@@ -959,15 +963,21 @@ bool fits13(uint16_t code, uint32_t kind) {
       return kind == GCERT_X509_RSA;
     case 0x0403: return kind == GCERT_X509_P256;
     case 0x0503: return kind == GCERT_X509_P384;
+    case 0x0603: return kind == GCERT_X509_P521;
     case 0x0807: return kind == GCERT_X509_ED25519;
     default: return false;
   }
 }
 
+bool is_ec(uint32_t kind) {
+  return kind == GCERT_X509_P256 || kind == GCERT_X509_P384 ||
+      kind == GCERT_X509_P521;
+}
+
 bool fits12(uint16_t code, uint32_t kind) {
   switch (code) {
     case 0x0403: case 0x0503: case 0x0603:
-      return kind == GCERT_X509_P256 || kind == GCERT_X509_P384;
+      return is_ec(kind);
     default:
       return fits13(code, kind);
   }
@@ -1002,8 +1012,8 @@ TEST(KeyTls12, TheFitsTableForBothReadings) {
   /* The rows that differ, spelled out. */
   EXPECT_EQ(gcert_key_scheme_fits(GCERT_SIG_ECDSA_P256_SHA256, GCERT_X509_P384), 0);
   EXPECT_EQ(gcert_key_scheme_fits_tls12(GCERT_SIG_ECDSA_P256_SHA256, GCERT_X509_P384), 1);
-  EXPECT_EQ(gcert_key_scheme_fits(GCERT_SIG_ECDSA_SHA512, GCERT_X509_P256), 0);
-  EXPECT_EQ(gcert_key_scheme_fits_tls12(GCERT_SIG_ECDSA_SHA512, GCERT_X509_P256), 1);
+  EXPECT_EQ(gcert_key_scheme_fits(GCERT_SIG_ECDSA_P521_SHA512, GCERT_X509_P256), 0);
+  EXPECT_EQ(gcert_key_scheme_fits_tls12(GCERT_SIG_ECDSA_P521_SHA512, GCERT_X509_P256), 1);
 }
 
 TEST(KeyTls12, OpenSslSignaturesVerifyIncludingAcrossCurves) {
@@ -1021,6 +1031,8 @@ TEST(KeyTls12, OpenSslSignaturesVerifyIncludingAcrossCurves) {
     {1, 0x0603, "p256.ecdsa-sha512.sig"},   /* the digest is cut to the group order */
     {2, 0x0403, "p384.ecdsa-sha256.sig"}, {2, 0x0503, "p384.ecdsa-sha384.sig"},
     {2, 0x0603, "p384.ecdsa-sha512.sig"}, {3, 0x0807, "ed25519.ed25519.sig"},
+    {4, 0x0403, "p521.ecdsa-sha256.sig"}, {4, 0x0503, "p521.ecdsa-sha384.sig"},
+    {4, 0x0603, "p521.ecdsa-sha512.sig"},
   };
   for (const auto & f : files) {
     Loaded l;
@@ -1048,11 +1060,11 @@ TEST(KeyTls12, TheTls13ReadingIsUnchanged) {
   EXPECT_EQ(gcert_x509_verify_signature(&p384.cert, GCERT_SIG_ECDSA_P256_SHA256, msg.data(),
       msg.size(), theirs.data(), theirs.size()), GCERT_ERR_UNSUPPORTED);
   Bytes sha512 = load("p384.ecdsa-sha512.sig");
-  EXPECT_EQ(gcert_x509_verify_signature(&p384.cert, GCERT_SIG_ECDSA_SHA512, msg.data(),
+  EXPECT_EQ(gcert_x509_verify_signature(&p384.cert, GCERT_SIG_ECDSA_P521_SHA512, msg.data(),
       msg.size(), sha512.data(), sha512.size()), GCERT_ERR_UNSUPPORTED);
   unsigned char sig[GCERT_SIG_MAX];
   size_t n = 99;
-  EXPECT_EQ(gcert_key_sign(p384.key, GCERT_SIG_ECDSA_SHA512, msg.data(), msg.size(), sig,
+  EXPECT_EQ(gcert_key_sign(p384.key, GCERT_SIG_ECDSA_P521_SHA512, msg.data(), msg.size(), sig,
       sizeof sig, &n), GCERT_ERR_UNSUPPORTED);
   EXPECT_EQ(n, 0u);
   EXPECT_EQ(gcert_key_sign(p384.key, GCERT_SIG_ECDSA_P256_SHA256, msg.data(), msg.size(), sig,
@@ -1082,9 +1094,17 @@ TEST(KeyTls12, EveryKeySignsWithEveryCodeThatFitsAndNoOther) {
       ASSERT_GT(n, 0u);
       Bytes ours(sig, sig + n);
       EXPECT_EQ(verify12(l, code, msg, ours), GCERT_OK) << c.name << " " << std::hex << code;
-      if (c.kind == GCERT_X509_P256 || c.kind == GCERT_X509_P384) {
+      if (is_ec(c.kind)) {
+        /* One SEQUENCE over the whole output; past 127 bytes of contents,
+         * which only P-521 reaches, the length takes a second byte. */
         EXPECT_EQ(ours[0], 0x30);
-        EXPECT_EQ(ours[1], n - 2u);
+        if (ours[1] == 0x81) {
+          EXPECT_EQ(c.kind, GCERT_X509_P521);
+          EXPECT_GT(ours[2], 127u);
+          EXPECT_EQ(ours[2], n - 3u);
+        } else {
+          EXPECT_EQ(ours[1], n - 2u);
+        }
       }
       /* Where the readings agree, the TLS 1.3 verify accepts it too. */
       if (fits13(code, c.kind)) {
@@ -1124,7 +1144,9 @@ TEST(KeyTls12, ASignatureOverAnotherHashDoesNotVerify) {
   EXPECT_EQ(verify12(p256, 0x0603, msg, p256_384), GCERT_ERR_MISMATCH);
   /* And our own, for every pair of distinct hashes on both curves. */
   const uint16_t ec[] = {0x0403, 0x0503, 0x0603};
-  for (Loaded * l : {&p256, &p384}) {
+  Loaded p521;
+  ASSERT_NO_FATAL_FAILURE(load_case(kCases[4], "p521.pk8.pem", &p521));
+  for (Loaded * l : {&p256, &p384, &p521}) {
     for (uint16_t made : ec) {
       unsigned char sig[GCERT_SIG_MAX];
       size_t n = 0;

@@ -99,7 +99,7 @@ TEST(X509, NameConstraintAndWildcard) {
       wild_ca.data(), wild_ca.size(), kInside, 0), GCERT_OK);
 }
 
-TEST(X509, RsaEd25519AndP384) {
+TEST(X509, RsaEd25519P384AndP521) {
   struct {
     const char * ca;
     const char * leaf;
@@ -109,6 +109,7 @@ TEST(X509, RsaEd25519AndP384) {
     {"rsa-ca.der", "rsa-leaf.der", GCERT_X509_RSA, 0},
     {"ed-ca.der", "ed-leaf.der", GCERT_X509_ED25519, 32},
     {"p384-ca.der", "p384-leaf.der", GCERT_X509_P384, 96},
+    {"p521-ca.der", "p521-leaf.der", GCERT_X509_P521, 132},
   };
   for (const auto & row : rows) {
     auto ca = load(row.ca);
@@ -120,8 +121,10 @@ TEST(X509, RsaEd25519AndP384) {
     if (row.point != 0) {
       EXPECT_EQ(parsed.point_len, row.point) << row.leaf;
     }
+    /* The instant comes from the leaf: tools/make-fixtures.sh dates a pair
+     * from the day it runs. */
     EXPECT_EQ(gcert_x509_path(leaf.data(), leaf.size(), nullptr, nullptr, 0,
-        ca.data(), ca.size(), kInside, 0), GCERT_OK) << row.leaf;
+        ca.data(), ca.size(), parsed.not_before + 60, 0), GCERT_OK) << row.leaf;
   }
 }
 
@@ -164,7 +167,7 @@ TEST(X509, SerialSpkiAndKeyBitsAreExposed) {
   EXPECT_EQ(std::memcmp(p.key_bits + 1, p.point, 64), 0);
 }
 
-TEST(X509, EitherCurveSignsWithAnyOfTheHashes) {
+TEST(X509, EveryCurveSignsWithAnyOfTheHashes) {
   struct {
     const char * name;
     uint32_t key;
@@ -174,9 +177,13 @@ TEST(X509, EitherCurveSignsWithAnyOfTheHashes) {
     {"ec-p256-sha512", GCERT_X509_P256, GSEC_RSA_SHA512},
     {"ec-p384-sha256", GCERT_X509_P384, GSEC_RSA_SHA256},
     {"ec-p384-sha512", GCERT_X509_P384, GSEC_RSA_SHA512},
+    {"ec-p521-sha256", GCERT_X509_P521, GSEC_RSA_SHA256},
+    {"ec-p521-sha384", GCERT_X509_P521, GSEC_RSA_SHA384},
+    {"ec-p521-sha512", GCERT_X509_P521, GSEC_RSA_SHA512},
   };
   auto own256 = load("ca.der");
   auto own384 = load("p384-ca.der");
+  auto own521 = load("p521-ca.der");
   for (const auto & row : rows) {
     SCOPED_TRACE(row.name);
     auto ca = load((std::string(row.name) + "-ca.der").c_str());
@@ -201,9 +208,9 @@ TEST(X509, EitherCurveSignsWithAnyOfTheHashes) {
     leaf[leaf.size() - 1] ^= 1u;
     ASSERT_EQ(gcert_x509_parse(leaf.data(), leaf.size(), &parsed), GCERT_OK);
     EXPECT_EQ(gcert_x509_signed_by(&parsed, &issuer), GCERT_ERR_MISMATCH);
-    /* Another issuer, on each curve. A 48-byte r or s is not below P-256's
-     * order, and that is a mismatch and not a short read. */
-    for (const auto & der : {own256, own384}) {
+    /* Another issuer, on each curve. A wider r or s is not below a narrower
+     * curve's order, and that is a mismatch and not a short read. */
+    for (const auto & der : {own256, own384, own521}) {
       ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &issuer), GCERT_OK);
       EXPECT_EQ(gcert_x509_signed_by(&parsed, &issuer), GCERT_ERR_MISMATCH);
     }

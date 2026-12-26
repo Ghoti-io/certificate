@@ -48,6 +48,7 @@ static const unsigned char OID_P256[] = {
 static const unsigned char OID_P384[] = {
   0x2b, 0x81, 0x04, 0x00, 0x22
 };
+static const unsigned char OID_P521[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
 static const unsigned char OID_ED25519[] = {
   0x2b, 0x65, 0x70
 };
@@ -409,6 +410,9 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
       } else if (gcert_der_oid_is(&param, OID_P384, sizeof OID_P384)) {
         kind = GCERT_PKCS8_P384;
         want = 48;
+      } else if (gcert_der_oid_is(&param, OID_P521, sizeof OID_P521)) {
+        kind = GCERT_PKCS8_P521;
+        want = 66;
       } else {
         clear_out(out);
         return GCERT_ERR_UNSUPPORTED;

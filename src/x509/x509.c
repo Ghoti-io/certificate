@@ -58,6 +58,7 @@ static const unsigned char OID_P256[] = {
 static const unsigned char OID_P384[] = {
   0x2b, 0x81, 0x04, 0x00, 0x22
 };
+static const unsigned char OID_P521[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
 static const unsigned char OID_ED25519[] = {0x2b, 0x65, 0x70};
 static const unsigned char OID_BC[] = {0x55, 0x1d, 0x13};
 static const unsigned char OID_KU[] = {0x55, 0x1d, 0x0f};
@@ -237,6 +238,9 @@ static GCERT_Result parse_spki(const GCERT_Der * spki, GCERT_X509 * out) {
       } else if (gcert_der_oid_is(&curve, OID_P384, sizeof OID_P384)) {
         kind = GCERT_X509_P384;
         want = 48;
+      } else if (gcert_der_oid_is(&curve, OID_P521, sizeof OID_P521)) {
+        kind = GCERT_X509_P521;
+        want = 66;
       } else {
         return GCERT_ERR_UNSUPPORTED;
       }

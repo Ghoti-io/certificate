@@ -3,7 +3,7 @@
 # a self-signed certificate for each, and OpenSSL's signature over a fixed message
 # for every scheme the key can use.
 #
-# For each name in rsa, p256, p384, ed25519:
+# For each name in rsa, p256, p384, p521, ed25519:
 #   <name>.pk8.pem      PKCS#8 PrivateKeyInfo ("PRIVATE KEY")
 #   <name>.legacy.pem   PKCS#1 or SEC1 ("RSA PRIVATE KEY", "EC PRIVATE KEY"); not for ed25519
 #   <name>.cert.der     a self-signed certificate for the key
@@ -28,9 +28,9 @@ printf 'the quick brown fox' > "$OUT/message"
 printf 'hunter2' > "$OUT/password"
 q() { "$@" >/dev/null 2>&1; }
 
-# The certificate's own digest follows the curve (SHA-384 for P-384), as TLS 1.3
-# pairs them. This library verifies a certificate's ECDSA signature with any of
-# SHA-256, SHA-384 and SHA-512 on either curve; the pairing here is a choice.
+# The certificate's own digest follows the curve (SHA-384 for P-384,
+# SHA-512 for P-521), as TLS 1.3 pairs them. This library verifies a certificate's ECDSA signature with any of
+# SHA-256, SHA-384 and SHA-512 on any curve; the pairing here is a choice.
 mk() { # name digest genpkey-args...
   local name=$1 digest=$2
   shift 2
@@ -43,11 +43,13 @@ mk() { # name digest genpkey-args...
 mk rsa sha256 -algorithm RSA -pkeyopt rsa_keygen_bits:2048
 mk p256 sha256 -algorithm EC -pkeyopt ec_paramgen_curve:P-256
 mk p384 sha384 -algorithm EC -pkeyopt ec_paramgen_curve:P-384
+mk p521 sha512 -algorithm EC -pkeyopt ec_paramgen_curve:P-521
 mk ed25519 sha256 -algorithm ED25519
 
 q openssl rsa -in rsa.key -traditional -out "$OUT/rsa.legacy.pem"
 q openssl ec -in p256.key -out "$OUT/p256.legacy.pem"
 q openssl ec -in p384.key -out "$OUT/p384.legacy.pem"
+q openssl ec -in p521.key -out "$OUT/p521.legacy.pem"
 q openssl pkcs8 -topk8 -v2 aes-256-cbc -passout pass:hunter2 -in rsa.key -out "$OUT/rsa.enc.pem"
 
 openssl x509 -inform DER -in "$OUT/rsa.cert.der" -out cert.pem
@@ -73,6 +75,9 @@ sig p384 ecdsa-sha256 sha256
 sig p384 ecdsa-sha512 sha512
 sig p256 ecdsa-sha384 sha384
 sig p256 ecdsa-sha512 sha512
+sig p521 ecdsa-sha512 sha512
+sig p521 ecdsa-sha256 sha256
+sig p521 ecdsa-sha384 sha384
 q openssl pkeyutl -sign -inkey ed25519.key -rawin -in "$OUT/message" -out "$OUT/ed25519.ed25519.sig"
 
 echo "wrote $(ls "$OUT" | wc -l) key fixtures to $OUT"

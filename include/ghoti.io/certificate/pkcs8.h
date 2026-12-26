@@ -29,7 +29,9 @@
  * different encoding: see pkcs12.h.
  *
  * RSA yields the modulus, the public exponent, and the private exponent.
- * P-256 and P-384 yield the scalar. Ed25519 yields the 32-byte seed.
+ * P-256, P-384 and P-521 yield the scalar, at
+ * the curve's full width of 32, 48 or 66 bytes (RFC 5915 section 3); a
+ * shorter one, leading zeros left out, is refused. Ed25519 yields the 32-byte seed.
  *
  * ML-DSA is read as RFC 9881 section 6 writes it, in any of its three forms:
  * the 32-byte seed, the expanded private key, or both. Which of them a key
@@ -134,6 +136,9 @@ extern "C" {
 #define GCERT_PKCS8_HASH_SLHDSA_SHAKE_256S 30u
 /** HashSLH-DSA, SLH-DSA-SHAKE-256f with SHAKE256. */
 #define GCERT_PKCS8_HASH_SLHDSA_SHAKE_256F 31u
+
+/** P-521 scalar, 66 bytes. */
+#define GCERT_PKCS8_P521 32u
 
 /**
  * @brief Key material viewed inside the PKCS#8 buffer.

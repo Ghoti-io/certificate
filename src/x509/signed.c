@@ -30,6 +30,7 @@
 
 #include <ghoti.io/security/ecdsa_p256.h>
 #include <ghoti.io/security/ecdsa_p384.h>
+#include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/sha256.h>
@@ -151,6 +152,9 @@ GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash
   return GCERT_OK;
 }
 
+/* A P-521 half: the order is 521 bits. */
+#define ECDSA_WIDEST 66u
+
 static GCERT_Result ecdsa_raw(const unsigned char * bits, size_t bits_len,
     size_t width, unsigned char * raw) {
   GCERT_Der seq;
@@ -180,10 +184,10 @@ static GCERT_Result ecdsa_raw(const unsigned char * bits, size_t bits_len,
       return result;
     }
     result = gcert_der_unsigned(&num, &be, &be_len);
-    if (result == GCERT_OK && be_len > width && be_len <= 67u) {
-      /* An integer wider than the widest curve here, but no wider than a P-521
-       * coordinate with its sign byte: a curve this library does not verify,
-       * not a malformed certificate. */
+    if (result == GCERT_OK && be_len > width && be_len <= ECDSA_WIDEST) {
+      /* An integer wider than the curve this signature is read for, but no
+       * wider than the widest curve here: another curve's signature, not a
+       * malformed certificate. */
       return GCERT_ERR_UNSUPPORTED;
     }
     if (result != GCERT_OK || be_len == 0 || be_len > width) {
@@ -202,7 +206,7 @@ static GCERT_Result ecdsa_raw(const unsigned char * bits, size_t bits_len,
 
 GCERT_Result x509_sig_bits(uint32_t key, const unsigned char * bits,
     size_t bits_len, const unsigned char ** sig, size_t * sig_len,
-    unsigned char raw[96]) {
+    unsigned char raw[132]) {
   if (key == GCERT_X509_RSA || key == GCERT_X509_ED25519 ||
       gcert_pqsig_by_kind(key) != NULL) {
     *sig = bits;
@@ -213,8 +217,9 @@ GCERT_Result x509_sig_bits(uint32_t key, const unsigned char * bits,
    * signature is read at the widest curve's size and cut to the issuer's when
    * the issuer is known. */
   if (key == GCERT_X509_P256 || key == GCERT_X509_P384 ||
-      key == GCERT_X509_ECDSA) {
-    size_t width = key == GCERT_X509_P256 ? 32u : 48u;
+      key == GCERT_X509_P521 || key == GCERT_X509_ECDSA) {
+    size_t width = key == GCERT_X509_P256 ? 32u
+        : (key == GCERT_X509_P384 ? 48u : ECDSA_WIDEST);
     GCERT_Result result = ecdsa_raw(bits, bits_len, width, raw);
     if (result != GCERT_OK) {
       return result;
@@ -226,18 +231,19 @@ GCERT_Result x509_sig_bits(uint32_t key, const unsigned char * bits,
   return GCERT_ERR_UNSUPPORTED;
 }
 
-/* The signature is r and s at 48 bytes each, and the hash is the algorithm
- * identifier's: either curve may sign with any of the three. */
+/* The signature is r and s at the widest curve's width, and the hash is the
+ * algorithm identifier's: any curve here may sign with any of the three. */
 static GCERT_Result ecdsa_verify(uint32_t key, uint32_t hash,
     const unsigned char * sig, size_t sig_len, const unsigned char * tbs,
     size_t tbs_len, const GCERT_X509 * issuer) {
   unsigned char digest[GSEC_SHA512_DIGEST_LEN];
-  unsigned char cut[64];
+  unsigned char cut[2u * ECDSA_WIDEST];
   size_t digest_len;
+  size_t width;
   size_t i;
   GSEC_Result made;
 
-  if (key != GCERT_X509_ECDSA || sig_len != 96u) {
+  if (key != GCERT_X509_ECDSA || sig_len != 2u * ECDSA_WIDEST) {
     return GCERT_ERR_MISMATCH;
   }
   if (hash == GSEC_RSA_SHA256) {
@@ -255,19 +261,25 @@ static GCERT_Result ecdsa_verify(uint32_t key, uint32_t hash,
   if (made != GSEC_OK) {
     return gcert_from_gsec(made);
   }
-  if (issuer->key == GCERT_X509_P384) {
-    return gcert_from_gsec(gsec_ecdsa_p384_verify_digest(issuer->point, digest,
-        digest_len, sig));
-  }
-  for (i = 0; i < 16u; i++) {
-    /* Not below P-256's order, so it was not made with this key. */
-    if (sig[i] != 0 || sig[48u + i] != 0) {
+  width = issuer->key == GCERT_X509_P256 ? 32u
+      : (issuer->key == GCERT_X509_P384 ? 48u : ECDSA_WIDEST);
+  for (i = 0; i < ECDSA_WIDEST - width; i++) {
+    /* Wider than the issuer's order, so it was not made with this key. */
+    if (sig[i] != 0 || sig[ECDSA_WIDEST + i] != 0) {
       return GCERT_ERR_MISMATCH;
     }
   }
-  for (i = 0; i < 32u; i++) {
-    cut[i] = sig[16u + i];
-    cut[32u + i] = sig[64u + i];
+  for (i = 0; i < width; i++) {
+    cut[i] = sig[ECDSA_WIDEST - width + i];
+    cut[width + i] = sig[2u * ECDSA_WIDEST - width + i];
+  }
+  if (issuer->key == GCERT_X509_P521) {
+    return gcert_from_gsec(gsec_ecdsa_p521_verify_digest(issuer->point, digest,
+        digest_len, cut));
+  }
+  if (issuer->key == GCERT_X509_P384) {
+    return gcert_from_gsec(gsec_ecdsa_p384_verify_digest(issuer->point, digest,
+        digest_len, cut));
   }
   return gcert_from_gsec(gsec_ecdsa_p256_verify_digest(issuer->point, digest,
       digest_len, cut));
@@ -292,7 +304,8 @@ GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash, const unsigned char * 
   if (issuer == NULL || tbs == NULL || sig == NULL || issuer->key == 0) {
     return GCERT_ERR_INVALID;
   }
-  if (issuer->key == GCERT_X509_P256 || issuer->key == GCERT_X509_P384) {
+  if (issuer->key == GCERT_X509_P256 || issuer->key == GCERT_X509_P384 ||
+      issuer->key == GCERT_X509_P521) {
     return ecdsa_verify(key, hash, sig, sig_len, tbs, tbs_len, issuer);
   }
   if (key != issuer->key) {

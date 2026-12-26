@@ -83,6 +83,8 @@ int main(int argc, char ** argv) {
     name = "p256";
   } else if (cert.key == GCERT_X509_P384) {
     name = "p384";
+  } else if (cert.key == GCERT_X509_P521) {
+    name = "p521";
   } else if (cert.key == GCERT_X509_ED25519) {
     name = "ed25519";
   } else if (cert.key == GCERT_X509_MLDSA44) {

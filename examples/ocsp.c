@@ -27,7 +27,7 @@
  * `revoked` and the revocation instant, or `unknown`, when the issuer
  * signed the response. The issuer name and key hashes are SHA-1, which
  * is what a response from that era carries. The issuer key has to be
- * P-256 or P-384. Anything else exits 1.
+ * P-256, P-384 or P-521. Anything else exits 1.
  */
 
 #include <ghoti.io/certificate/macros.h>
@@ -89,7 +89,7 @@ int main(int argc, char ** argv) {
   static unsigned char response[GCERT_OCSP_DER_MAX];
   unsigned char issuer[GCERT_X509_DER_MAX];
   unsigned char serial[32];
-  unsigned char point[1u + 96u];
+  unsigned char point[1u + 132u];
   unsigned char name_hash[GSEC_SHA1_DIGEST_LEN];
   unsigned char key_hash[GSEC_SHA1_DIGEST_LEN];
   size_t response_len = 0;
@@ -116,8 +116,9 @@ int main(int argc, char ** argv) {
       gcert_ocsp_signed_by(&ocsp, &ca) != GCERT_OK) {
     return 1;
   }
-  if ((ca.key != GCERT_X509_P256 && ca.key != GCERT_X509_P384) ||
-      ca.point_len > 96u) {
+  if ((ca.key != GCERT_X509_P256 && ca.key != GCERT_X509_P384 &&
+      ca.key != GCERT_X509_P521) ||
+      ca.point_len > 132u) {
     return 1;
   }
   point[0] = 0x04;

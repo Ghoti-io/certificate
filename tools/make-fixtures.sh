@@ -51,11 +51,19 @@ pair md5 md5 rsa:2048
 # 1b. ECDSA with a hash that is not the curve's own. The identifier names the
 #     hash alone, and roots in use pair them each way.
 for row in p256-sha384:sha384:prime256v1 p256-sha512:sha512:prime256v1 \
-    p384-sha256:sha256:secp384r1 p384-sha512:sha512:secp384r1; do
+    p384-sha256:sha256:secp384r1 p384-sha512:sha512:secp384r1 \
+    p521-sha256:sha256:secp521r1 p521-sha384:sha384:secp521r1 \
+    p521-sha512:sha512:secp521r1; do
   IFS=: read -r name digest curve <<< "$row"
   openssl ecparam -name "$curve" -out "$TMP/$curve.pem"
   pair "ec-$name" "$digest" "ec:$TMP/$curve.pem"
 done
+
+# 1c. A P-521 CA and leaf, and the leaf's key, as PKCS#8 DER.
+openssl ecparam -name secp521r1 -out "$TMP/secp521r1.pem"
+pair p521 sha512 "ec:$TMP/secp521r1.pem"
+openssl pkcs8 -topk8 -nocrypt -in "$TMP/p521-leaf.key" -outform DER \
+    -out "$OUT/p521-leaf.pkcs8"
 
 # 2. A key below GCERT_X509_RSA_MIN_BITS, signed with SHA-256 so the digest is
 #    not what the test is measuring.
@@ -175,5 +183,5 @@ openssl pkcs8 -topk8 -in "$TMP/plen-leaf.key" -out "$OUT/overiter.p8" \
     -iter 10000001 >/dev/null 2>&1
 
 printf 'wrote to %s:\n' "$OUT"
-ls -1 "$OUT" | grep -E '^(sha1|md5|weakkey|shortca|eku|plen|nokcs|rev-ext|nomac|overiter)' \
+ls -1 "$OUT" | grep -E '^(p521|ec-p521|sha1|md5|weakkey|shortca|eku|plen|nokcs|rev-ext|nomac|overiter)' \
     | sed 's/^/  /'
