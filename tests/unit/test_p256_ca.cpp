@@ -91,7 +91,7 @@ struct Built {
 };
 
 Built build(const Bytes & leaf, const std::vector<Bytes> & anchors,
-    const std::vector<Bytes> & pool, bool refuse, uint32_t attempts = 0) {
+    const std::vector<Bytes> & pool, bool refuse, uint32_t attempts = 0, bool avoid = false) {
   GCERT_TrustStore * store = nullptr;
   EXPECT_EQ(gcert_trust_new(nullptr, nullptr, &store), GCERT_OK);
   for (const Bytes & a : anchors) {
@@ -109,6 +109,7 @@ Built build(const Bytes & leaf, const std::vector<Bytes> & anchors,
     limits.max_chain_attempts = attempts;
   }
   GCERT_PolicyInputs p = inputs(refuse);
+  p.avoid_p256_ca_keys = avoid;
   Built b;
   b.result = gcert_chain_build_policy(store, leaf.data(), leaf.size(), v.data(), n.data(),
       v.size(), kNow, 0, &p, &limits, &b.chain, nullptr);
@@ -242,6 +243,61 @@ TEST(P256CaChain, NoBoundOnAttemptsLetsRefusingFindMore) {
     }
   }
   EXPECT_GT(both, 0u);
+}
+
+/* --- The preference ------------------------------------------------------- */
+
+TEST(P256CaPrefer, TakesTheOtherPathAndSettlesForTheOnlyOne) {
+  Bytes old_root = ca("old", "old", k256, k256);
+  Bytes new_root = ca("new", "new", k384, k384);
+  Bytes from_old = ca("int", "old", k384b, k256, 2);
+  Bytes from_new = ca("int", "new", k384b, k384, 3);
+  Bytes leaf = ee("int", k384c, k384b);
+  Built b = build(leaf, {old_root, new_root}, {from_old, from_new}, false, 0, true);
+  ASSERT_EQ(b.result, GCERT_OK);
+  EXPECT_EQ(b.chain.anchor, 1u);
+  EXPECT_EQ(b.chain.mid[0], 1u);
+  b = build(leaf, {old_root}, {from_old}, false, 0, true);
+  ASSERT_EQ(b.result, GCERT_OK);
+  EXPECT_EQ(b.chain.anchor, 0u);
+  EXPECT_EQ(b.chain.mid[0], 0u);
+  /* Refusing is the stronger of the two. */
+  EXPECT_EQ(build(leaf, {old_root}, {from_old}, true, 0, true).result, GCERT_ERR_MISMATCH);
+}
+
+/* A path is validated by gcert_x509_path_policy whichever way. */
+TEST(P256CaPrefer, ThePathCheckIgnoresIt) {
+  Bytes root = ca("root", "root", k256, k256);
+  GCERT_PolicyInputs p = inputs(false);
+  p.avoid_p256_ca_keys = 1;
+  EXPECT_EQ(path(ee("root", k384, k256), {}, root, &p), GCERT_OK);
+}
+
+/* Whatever there is to find and however few the attempts, the preference
+ * answers as the search without it does, and fails as it does. */
+TEST(P256CaPrefer, NeverChangesTheAnswer) {
+  Bytes r256 = ca("root", "root", k256, k256);
+  Bytes r384 = ca("root", "root", k384, k384);
+  Bytes under256 = ca("int", "root", k384b, k256, 2);
+  Bytes under384 = ca("int", "root", k384b, k384, 4);
+  Bytes decoy = ca("int", "root", k256b, k384, 3);
+  Bytes leaf = ee("int", k384c, k384b);
+  const std::vector<std::vector<Bytes>> anchors = {{r256}, {r384}, {r256, r384}, {r384, r256}};
+  const std::vector<std::vector<Bytes>> pools = {{}, {under256}, {under384}, {decoy},
+      {under256, decoy, under384}, {decoy, under256}};
+  for (size_t a = 0; a < anchors.size(); a++) {
+    for (size_t p = 0; p < pools.size(); p++) {
+      for (uint32_t attempts = 1; attempts <= 10; attempts++) {
+        SCOPED_TRACE(std::to_string(a) + "/" + std::to_string(p) + "/" + std::to_string(attempts));
+        const Built off = build(leaf, anchors[a], pools[p], false, attempts);
+        const Built on = build(leaf, anchors[a], pools[p], false, attempts, true);
+        EXPECT_EQ(on.result, off.result);
+        if (off.result != GCERT_OK) {
+          EXPECT_EQ(on.chain.failure, off.chain.failure);
+        }
+      }
+    }
+  }
 }
 
 /* --- Revocation: the certificate's issuer --------------------------------- */

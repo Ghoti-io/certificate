@@ -597,6 +597,25 @@ typedef struct GCERT_PolicyInputs {
    * sets both.
    */
   int refuse_p256_ca_keys;
+  /**
+   * Nonzero: **choose a path with no P-256 CA key when there is one**. It is
+   * read by ::gcert_chain_build_policy alone, the one function here that
+   * chooses among paths: ::gcert_x509_path_policy is handed its path and
+   * ignores it. 0, the default: the first path found is the answer.
+   *
+   * The search is made as under ::refuse_p256_ca_keys, and when that finds no
+   * path, as without either setting. So it changes which path is returned,
+   * and never whether one is: what is accepted, and the failure reported when
+   * nothing is, are exactly as with 0. ::GCERT_Limits::max_chain_attempts
+   * bounds each of the two searches, so the work may be twice as much. It has
+   * no effect beside ::refuse_p256_ca_keys.
+   *
+   * The path returned is the one to check for revocation, and its certificates
+   * are not the other path's: one of them may be revoked, or have no evidence
+   * to be had, where the other path's would not. A caller that must not lose
+   * a connection to this builds again with 0 when that check refuses.
+   */
+  int avoid_p256_ca_keys;
 } GCERT_PolicyInputs;
 
 /**

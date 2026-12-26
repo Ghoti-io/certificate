@@ -186,6 +186,14 @@ key is what fails; a CRL issuer off the path reports
 `GCERT_REVOCATION_SIGNER`, as any signer that does not stand. Under soft fail
 an unchecked certificate is accepted, this setting's included.
 
+**Preferring other keys** (`GCERT_PolicyInputs::avoid_p256_ca_keys`, off by
+default) is for a caller that would rather have a path Chrome keeps but must
+not lose one it has. `gcert_chain_build_policy` searches as if refusing, and
+when that finds nothing, searches without the setting and returns that
+answer. The first search accepts only what the second would, so the set of
+accepted leaves is the same as with it off. A revocation check is of the path
+returned, though, and another path has other certificates to check.
+
 **The verdict**, from the most severe:
 
 - `GCERT_PATH_REVOKED` when any certificate is shown revoked;

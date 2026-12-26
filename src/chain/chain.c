@@ -407,7 +407,7 @@ GCERT_Result gcert_chain_build_sig(const GCERT_TrustStore * store, const void * 
       limits, out, NULL, sig, sig_ctx);
 }
 
-static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
+static GCERT_Result build_once(const GCERT_TrustStore * store, const void * leaf,
     size_t leaf_len, const void * const * pool, const size_t * pool_lens,
     size_t pool_count, int64_t unix_time, unsigned purpose,
     const GCERT_PolicyInputs * policy, const GCERT_Limits * limits, GCERT_Chain * out,
@@ -547,4 +547,27 @@ static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
     out->failure = s.best != GCERT_CHAIN_NONE ? s.best : GCERT_CHAIN_UNKNOWN_ISSUER;
   }
   return GCERT_ERR_MISMATCH;
+}
+
+/* GCERT_PolicyInputs::avoid_p256_ca_keys: the search that refuses such keys,
+ * and when it finds no path, the search as it is without the setting, whose
+ * answer is then the answer. The first finds nothing the second would not
+ * accept (key_refused), so the setting changes which path, never whether. */
+static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
+    size_t leaf_len, const void * const * pool, const size_t * pool_lens,
+    size_t pool_count, int64_t unix_time, unsigned purpose,
+    const GCERT_PolicyInputs * policy, const GCERT_Limits * limits, GCERT_Chain * out,
+    GCERT_PolicySet * policies, GCERT_ChainSigFn sig, void * sig_ctx) {
+  if (policy != NULL && policy->avoid_p256_ca_keys && !policy->refuse_p256_ca_keys) {
+    GCERT_PolicyInputs first = *policy;
+    GCERT_Result r;
+    first.refuse_p256_ca_keys = 1;
+    r = build_once(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose,
+        &first, limits, out, policies, sig, sig_ctx);
+    if (r == GCERT_OK || r == GCERT_ERR_OOM) {
+      return r;
+    }
+  }
+  return build_once(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose,
+      policy, limits, out, policies, sig, sig_ctx);
 }

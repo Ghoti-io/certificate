@@ -64,6 +64,9 @@
  * search without it reaches the bound first. It is noted as
  * ::GCERT_CHAIN_REJECTED whether or not it would have proved to be the signer.
  *
+ * ::GCERT_PolicyInputs::avoid_p256_ca_keys instead prefers such a path and
+ * settles for one with a P-256 key when there is no other.
+ *
  * Every candidate is validated with the certificate policy processing of
  * ::gcert_x509_path_policy, with the default inputs from
  * ::gcert_chain_build and the caller's from ::gcert_chain_build_policy.
