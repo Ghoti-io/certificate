@@ -28,18 +28,27 @@
  * buffer. They are the key, so the caller wipes that buffer. PKCS#12 is a
  * different encoding: see pkcs12.h.
  *
- * RSA yields the modulus, the public exponent, and the private exponent.
+ * RSA yields the modulus, the public exponent, and the private exponent, and
+ * prime1 to coefficient when the RSAPrivateKey has all five and none is zero.
+ * A field there that is not a non-negative INTEGER, or anything after
+ * coefficient, is ::GCERT_ERR_CORRUPT; a key of more than two primes is
+ * ::GCERT_ERR_UNSUPPORTED.
  * P-256, P-384 and P-521 yield the scalar, at
  * the curve's full width of 32, 48 or 66 bytes (RFC 5915 section 3); a
  * shorter one, leading zeros left out, is refused. After the scalar an
  * ECPrivateKey may give its curve and its public key, in that order, and
  * nothing else: a curve other than the AlgorithmIdentifier's is
  * ::GCERT_ERR_CORRUPT, and a public key, uncompressed or compressed, is
- * @p pub, the point's octets. Ed25519 yields the 32-byte seed.
+ * @p pub, the point's octets. Ed25519 yields the 32-byte seed, which the file
+ * holds in an OCTET STRING inside privateKey (RFC 8410 section 7).
  *
  * After the private key, RFC 5958 section 2 allows attributes and, in a
  * version 2 structure, a publicKey, in that order; anything else, or a
- * publicKey in a version 1 structure, is ::GCERT_ERR_CORRUPT. A publicKey must
+ * publicKey in a version 1 structure, is ::GCERT_ERR_CORRUPT. Attributes are
+ * checked to be a DER SET OF Attribute and are not otherwise read; one whose
+ * values nest more than 16 deep is ::GCERT_ERR_LIMIT. publicKey is implicitly
+ * tagged; for Ed25519 alone an explicit [1] around the BIT STRING, which
+ * ring 0.16 writes, is read too. A publicKey must
  * be the private key's: for RSA the DER of its RSAPublicKey, for an elliptic
  * curve the point (agreeing with the one inside the ECPrivateKey, when there
  * are both), for Ed25519, ML-DSA and SLH-DSA the public key's octets. An RSA

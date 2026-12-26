@@ -79,27 +79,32 @@ static void clear_out(GCERT_Pkcs8 * out) {
   out->qinv_len = 0;
 }
 
-void gcert_pkcs8_rsa_crt(const unsigned char * cursor, size_t left, GCERT_Pkcs8 * out) {
+GCERT_Result gcert_pkcs8_rsa_crt(const unsigned char * cursor, size_t left,
+    GCERT_Pkcs8 * out) {
   const unsigned char * value[5];
   size_t len[5];
   size_t i;
+  int all = 1;
 
-  for (i = 0; i < 5; i++) {
+  for (i = 0; i < 5 && left != 0; i++) {
     GCERT_Der field;
     size_t j;
     unsigned char any = 0;
 
-    if (left == 0 || gcert_der_next(&cursor, &left, &field) != GCERT_OK ||
-        !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 2) ||
+    if (gcert_der_next(&cursor, &left, &field) != GCERT_OK ||
         gcert_der_unsigned(&field, &value[i], &len[i]) != GCERT_OK) {
-      return;
+      return GCERT_ERR_CORRUPT;
     }
     for (j = 0; j < len[i]; j++) {
       any |= value[i][j];
     }
-    if (any == 0) {
-      return;
-    }
+    all &= any != 0;
+  }
+  if (left != 0) {
+    return GCERT_ERR_CORRUPT; /* nothing follows coefficient in two primes */
+  }
+  if (i < 5 || !all) {
+    return GCERT_OK; /* a key without CRT values */
   }
   out->p = value[0];
   out->p_len = len[0];
@@ -111,6 +116,7 @@ void gcert_pkcs8_rsa_crt(const unsigned char * cursor, size_t left, GCERT_Pkcs8 
   out->dq_len = len[3];
   out->qinv = value[4];
   out->qinv_len = len[4];
+  return GCERT_OK;
 }
 
 static GCERT_Result parse_rsa(const unsigned char * p, size_t n, GCERT_Pkcs8 * out) {
@@ -136,8 +142,11 @@ static GCERT_Result parse_rsa(const unsigned char * p, size_t n, GCERT_Pkcs8 * o
     return result;
   }
   result = gcert_der_unsigned(&field, &be, &be_len);
-  if (result != GCERT_OK || be_len != 1 || be[0] != 0) {
+  if (result != GCERT_OK || be_len != 1 || be[0] > 1) {
     return GCERT_ERR_CORRUPT;
+  }
+  if (be[0] == 1) {
+    return GCERT_ERR_UNSUPPORTED; /* more than two primes */
   }
   result = gcert_der_next(&cursor, &left, &field);
   if (result != GCERT_OK) {
@@ -163,12 +172,9 @@ static GCERT_Result parse_rsa(const unsigned char * p, size_t n, GCERT_Pkcs8 * o
   if (result != GCERT_OK || out->d_len == 0) {
     return GCERT_ERR_CORRUPT;
   }
-  gcert_pkcs8_rsa_crt(cursor, left, out);
-  while (left != 0) {
-    result = gcert_der_next(&cursor, &left, &field);
-    if (result != GCERT_OK) {
-      return result;
-    }
+  result = gcert_pkcs8_rsa_crt(cursor, left, out);
+  if (result != GCERT_OK) {
+    return result;
   }
   out->kind = GCERT_PKCS8_RSA;
   return GCERT_OK;
@@ -373,12 +379,108 @@ static GCERT_Result parse_slhdsa(const unsigned char * p, size_t n, const GCERT_
   return GCERT_OK;
 }
 
-/* What may follow the privateKey of any key (RFC 5958 section 2): attributes
- * [0], then, in a version 2 structure, publicKey [1], an implicitly tagged BIT
- * STRING; nothing else. @p pub is the octets of that string, or NULL. */
-static GCERT_Result parse_tail(const unsigned char * cursor, size_t left, int version,
+/* The deepest nesting read inside an attribute's value. */
+#define ATTRIBUTE_DEPTH_MAX 16u
+
+/* Whether @p v, which has been read, is DER all the way down: every value a
+ * constructed one holds, and the universal types this can judge. What a value
+ * means is not read. */
+static GCERT_Result der_within(const GCERT_Der * v, unsigned depth) {
+  const unsigned char * cursor = v->value;
+  size_t left = v->value_len;
+
+  if (v->tag_class == GCERT_DER_UNIVERSAL) {
+    /* DER: a SEQUENCE or SET is constructed, everything else primitive. */
+    int aggregate = v->number == 16 || v->number == 17;
+    if (v->number == 0 || (v->constructed != 0) != aggregate) {
+      return GCERT_ERR_CORRUPT;
+    }
+    if (v->number == 3) {
+      const unsigned char * bits;
+      size_t bits_len;
+      return gcert_der_bit_payload(v, &bits, &bits_len);
+    }
+    if (v->number == 6) {
+      return gcert_der_oid_ok(v);
+    }
+  }
+  if (!v->constructed) {
+    return GCERT_OK;
+  }
+  if (depth == ATTRIBUTE_DEPTH_MAX) {
+    return GCERT_ERR_LIMIT;
+  }
+  while (left != 0) {
+    GCERT_Der child;
+    GCERT_Result result = gcert_der_next(&cursor, &left, &child);
+    if (result == GCERT_OK) {
+      result = der_within(&child, depth + 1u);
+    }
+    if (result != GCERT_OK) {
+      return result;
+    }
+  }
+  return GCERT_OK;
+}
+
+/* Attributes [0]: an implicitly tagged SET OF Attribute, each a SEQUENCE of a
+ * type and a non-empty SET of values (RFC 5958 section 2), in DER. */
+static GCERT_Result check_attributes(const GCERT_Der * field) {
+  GCERT_Der set = *field;
+  const unsigned char * cursor = field->value;
+  size_t left = field->value_len;
+  GCERT_Result result;
+
+  set.tag_class = GCERT_DER_UNIVERSAL;
+  set.number = 17;
+  result = gcert_der_set_sorted(&set);
+  while (result == GCERT_OK && left != 0) {
+    GCERT_Der attribute;
+    GCERT_Der type;
+    GCERT_Der values;
+    const unsigned char * inner;
+    size_t inner_left;
+
+    if (gcert_der_next(&cursor, &left, &attribute) != GCERT_OK ||
+        !gcert_der_is(&attribute, GCERT_DER_UNIVERSAL, 1, 16)) {
+      return GCERT_ERR_CORRUPT;
+    }
+    inner = attribute.value;
+    inner_left = attribute.value_len;
+    if (gcert_der_next(&inner, &inner_left, &type) != GCERT_OK ||
+        gcert_der_oid_ok(&type) != GCERT_OK ||
+        gcert_der_next(&inner, &inner_left, &values) != GCERT_OK ||
+        !gcert_der_is(&values, GCERT_DER_UNIVERSAL, 1, 17) ||
+        values.value_len == 0 || inner_left != 0) {
+      return GCERT_ERR_CORRUPT;
+    }
+    result = der_within(&values, 0);
+  }
+  return result;
+}
+
+/* RFC 5958's publicKey, [1], as an implicitly tagged BIT STRING: the octets of
+ * the string whose content is @p n bytes at @p p. */
+static GCERT_Result public_octets(const unsigned char * p, size_t n,
     const unsigned char ** pub, size_t * pub_len) {
+  /* Every key here has a public key of whole octets. */
+  if (n < 2 || p[0] != 0) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *pub = p + 1;
+  *pub_len = n - 1u;
+  return GCERT_OK;
+}
+
+/* What may follow the privateKey of any key (RFC 5958 section 2): attributes
+ * [0], then, in a version 2 structure, publicKey [1]; nothing else. @p pub is
+ * the public key's octets, or NULL. When @p explicit_too is set, publicKey may
+ * also be tagged explicitly, which RFC 5958 does not allow: ring 0.16 writes
+ * an Ed25519 key that way. */
+static GCERT_Result parse_tail(const unsigned char * cursor, size_t left, int version,
+    int explicit_too, const unsigned char ** pub, size_t * pub_len) {
   GCERT_Der field;
+  GCERT_Result result;
   int attributes = 0;
 
   *pub = NULL;
@@ -390,14 +492,24 @@ static GCERT_Result parse_tail(const unsigned char * cursor, size_t left, int ve
     if (!attributes && *pub == NULL &&
         gcert_der_is(&field, GCERT_DER_CONTEXT, 1, 0)) {
       attributes = 1;
+      result = check_attributes(&field);
     } else if (version == 1 && *pub == NULL &&
-        gcert_der_is(&field, GCERT_DER_CONTEXT, 0, 1) &&
-        field.value_len >= 2 && field.value[0] == 0) {
-      /* Every key here has a public key of whole octets. */
-      *pub = field.value + 1;
-      *pub_len = field.value_len - 1u;
+        gcert_der_is(&field, GCERT_DER_CONTEXT, 0, 1)) {
+      result = public_octets(field.value, field.value_len, pub, pub_len);
+    } else if (explicit_too && version == 1 && *pub == NULL &&
+        gcert_der_is(&field, GCERT_DER_CONTEXT, 1, 1)) {
+      GCERT_Der bits;
+      if (gcert_der_tlv(field.value, field.value_len, &bits) != GCERT_OK ||
+          bits.total_len != field.value_len ||
+          !gcert_der_is(&bits, GCERT_DER_UNIVERSAL, 0, 3)) {
+        return GCERT_ERR_CORRUPT;
+      }
+      result = public_octets(bits.value, bits.value_len, pub, pub_len);
     } else {
       return GCERT_ERR_CORRUPT;
+    }
+    if (result != GCERT_OK) {
+      return result;
     }
   }
   return GCERT_OK;
@@ -604,9 +716,9 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
         clear_out(out);
         return GCERT_ERR_CORRUPT;
       }
-      if (field.value_len == 32) {
-        out->scalar = field.value;
-      } else {
+      {
+        /* RFC 8410 section 7: CurvePrivateKey, an OCTET STRING, inside the
+         * privateKey one. */
         GCERT_Der inner;
         result = gcert_der_tlv(field.value, field.value_len, &inner);
         if (result != GCERT_OK || inner.total_len != field.value_len ||
@@ -642,7 +754,8 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
   if (result == GCERT_OK) {
     const unsigned char * pub;
     size_t pub_len;
-    result = parse_tail(cursor, left, version, &pub, &pub_len);
+    result = parse_tail(cursor, left, version,
+        out->kind == GCERT_PKCS8_ED25519, &pub, &pub_len);
     if (result == GCERT_OK) {
       result = check_public(pub, pub_len, pq, out);
     }

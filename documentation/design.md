@@ -39,7 +39,7 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | --- | --- |
 | `gcert_der_tlv` | One DER value, viewed inside the caller's buffer, with no allocation. An indefinite length, a non-minimal length or tag, and a truncated value are `GCERT_ERR_CORRUPT`. Bytes after the value are not an error; the caller advances by `total_len`. |
 | `gcert_pem_decode`, `gcert_pem_encode` | The first PEM block in, and one block out at 64 characters to the line. Neither output is NUL-terminated, and the decoded bytes are not a string. |
-| `gcert_pkcs8_parse`, `gcert_pkcs8_decrypt` | An unencrypted PrivateKeyInfo, and an EncryptedPrivateKeyInfo under PBES2 or PBES1. The result is the RSA factors or the elliptic scalar. An Ed25519 seed is the raw 32 bytes or one octet string around them, which is what OpenSSL and RFC 8410 write. An ML-DSA key is RFC 9881's seed, expanded key, or both; see "ML-DSA". An SLH-DSA key is RFC 9909's 4n bytes; see "SLH-DSA". The password bytes are used as given. |
+| `gcert_pkcs8_parse`, `gcert_pkcs8_decrypt` | An unencrypted PrivateKeyInfo, and an EncryptedPrivateKeyInfo under PBES2 or PBES1. The result is the RSA factors or the elliptic scalar. An Ed25519 seed is an octet string inside `privateKey`, which is what OpenSSL writes and RFC 8410 requires; 32 bytes with nothing around them are refused. An ML-DSA key is RFC 9881's seed, expanded key, or both; see "ML-DSA". An SLH-DSA key is RFC 9909's 4n bytes; see "SLH-DSA". The password bytes are used as given. |
 | `gcert_pkcs12_open` | A PFX, RFC 7292, and MacData is required rather than optional: an archive with none is `GCERT_ERR_UNSUPPORTED`, because nothing about it is authenticated and any success would read as approval. The MAC turns the UTF-8 password into the BMP string with the trailing two zero bytes; a PBES2 or PBES1 bag uses the UTF-8 bytes themselves. A wrong password fails the MAC. The key and the certificates are views of the caller's scratch buffer, or of the input where a bag was not encrypted. |
 | `gcert_x509_parse`, `gcert_x509_signed_by` | One certificate, viewed in the caller's buffer, and its signature checked with the primitives. A critical extension this parser does not understand is rejected, and any extension present twice, known or not, critical or not, is `GCERT_ERR_CORRUPT` (RFC 5280 4.2: "MUST NOT include more than one instance of a particular extension"); each extnID is compared with the ones before it. That is quadratic, so a certificate with more than `GCERT_X509_EXTENSIONS_MAX` (256) extensions is `GCERT_ERR_LIMIT`, refused before any comparison: real certificates carry well under 30, and the cap makes the repeat check at most 32,640 comparisons, where a 64 KiB certificate of minimal extensions would otherwise cost tens of millions on every parse. certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy are checked against RFC 5280's profile and kept for the path; see "Certificate policies". authorityInfoAccess, cRLDistributionPoints, freshestCRL, the TLS feature extension and id-pkix-ocsp-nocheck are checked strictly and kept (a malformed one is `GCERT_ERR_CORRUPT`); each one's criticality is recorded and never refuses, because all five are understood and RFC 5280 4.2 refuses only what is not. nocheck's value is exactly a NULL. |
 | `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1, an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints are applied to every form RFC 5280 section 4.2.1.10 defines a comparison for (directoryName, dNSName, rfc822Name with RFC 9598's SmtpUTF8Mailbox, uniformResourceIdentifier, iPAddress), as "Name constraints" below says; a constraint on otherName, x400Address, ediPartyName or registeredID refuses (`GCERT_ERR_UNSUPPORTED`) only a certificate that carries a name of that form. They apply to every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. Certificate policies are processed as section 6.1 says, with the default inputs (see "Certificate policies"), so a certificate's own requireExplicitPolicy is honored. RFC 7633 section 4.2.2 is applied at every link: when an issuer's TLS feature extension lists features, the certificate it issued "MUST contain ... the same set or a superset" of them, so it must have the extension and list each one (order, duplicates and extra features do not matter), or the path is `GCERT_ERR_MISMATCH`; an issuer whose list is empty constrains nothing. The anchor's list is applied too. That is a choice, not a requirement (RFC 5280 6.1 takes only the anchor's name and key as inputs), and it is the one this library makes for the anchor's name constraints. Only the issuer's own list is compared, so the constraint carries down the path link by link, and a self-issued certificate is not exempt (RFC 7633 makes no exception). The check marks the certificate's features in a 65,536-bit set, 8 KiB on the stack of `gcert_ext_tls_feature_covers`, and looks up the issuer's, so it is linear. The path does not check revocation; `gcert_revocation_check_path` checks a validated path's. A wildcard is only the entire leftmost label. |
@@ -1227,7 +1227,11 @@ on.
 A PKCS#8 file (RFC 5958's OneAsymmetricKey) may carry, after `privateKey`,
 attributes and then a `publicKey`, the latter only in a version 2 structure.
 Anything else there, either one twice, or the two out of order, is
-`GCERT_ERR_CORRUPT`, for every kind of key; attributes are not read. A
+`GCERT_ERR_CORRUPT`, for every kind of key. Attributes must be a DER SET OF
+Attribute, each a type and at least one value, DER all the way down; what they
+say is not read, and nesting more than 16 deep inside a value is
+`GCERT_ERR_LIMIT`. OpenSSL writes one, the key usage, into the key of a PKCS#12
+archive made with `-keysig` or `-keyex`. A
 `publicKey` that is not the private key's refuses the key, because what comes
 with a key is what a caller may publish for it. It is the DER of an
 RSAPublicKey with the same modulus and exponent; an elliptic-curve point,
@@ -1237,8 +1241,20 @@ public key's octets for Ed25519 (RFC 8410), ML-DSA (RFC 9881) and SLH-DSA
 (RFC 9909). `gcert_pkcs8_parse` judges the form of each and compares the RSA
 one; loading the key compares the rest with the public key it derives.
 
-The field is implicitly tagged, `[1]` primitive. A file that wraps the BIT
-STRING in an explicit `[1]` is refused.
+The field is implicitly tagged, `[1]` primitive, and a file that wraps the
+BIT STRING in an explicit `[1]` is refused, with one deliberate exception that
+is more lenient than RFC 5958. ring 0.16 writes its Ed25519 keys with the
+explicit tag (`[1] { BIT STRING }`) and requires it on reading, and OpenSSL
+reads them, so for Ed25519 alone that form is read and held to the same
+comparison. No other algorithm may use it.
+
+### Inside an RSAPrivateKey
+
+A two-prime RSAPrivateKey (RFC 8017 appendix A.1.2) ends at `coefficient`.
+Anything after it, or a field after `privateExponent` that is not a
+non-negative INTEGER, is `GCERT_ERR_CORRUPT`; more than two primes is
+`GCERT_ERR_UNSUPPORTED`. A key that leaves CRT values off the end, or writes
+one as zero, is a key without them and signs with `d`.
 
 X25519, X448 and Ed448 keys are `GCERT_ERR_UNSUPPORTED` with or without one.
 

@@ -8,6 +8,7 @@
 
 #include "test_helpers.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -265,12 +266,20 @@ TEST(Pkcs8Ec, NothingElseFollowsTheScalar) {
         {tlv(0xa0, join({tlv(0x06, c.oid), {0x05, 0x00}}))},
         {tlv(0xa1, {0x04, 0x01, 0x00})},      /* not a BIT STRING */
         {p, k, {0x05, 0x00}},
+        {tlv(0xa1, tlv(0x03, {}))},           /* no unused-bits octet */
     };
     for (size_t i = 0; i < bad.size(); i++) {
       SCOPED_TRACE(i);
       EXPECT_EQ(load_pkcs8(pkcs8_of(c, ec_private_key(s, bad[i]))), GCERT_ERR_CORRUPT);
       EXPECT_EQ(load_sec1(ec_private_key(s, bad[i])), GCERT_ERR_CORRUPT);
     }
+    /* The right point in a BIT STRING that claims unused bits. */
+    Bytes bits{1};
+    const Bytes point = uncompressed(xy_of(c, 1));
+    bits.insert(bits.end(), point.begin(), point.end());
+    const Bytes unused = ec_private_key(s, {tlv(0xa1, tlv(0x03, bits))});
+    EXPECT_EQ(load_pkcs8(pkcs8_of(c, unused)), GCERT_ERR_CORRUPT);
+    EXPECT_EQ(load_sec1(unused), GCERT_ERR_CORRUPT);
   }
 }
 
@@ -378,7 +387,7 @@ TEST(Pkcs8Tail, ThePublicKeyMustBeThePrivateKeys) {
       {"no octets at all", 1, tlv(0x81, {})},
       {"unused bits", 1, unused},
       {"in a version 1 structure", 0, field},
-      {"explicitly tagged", 1, tlv(0xa1, tlv(0x03, bits))},
+      {"explicitly tagged in a version 1 structure", 0, tlv(0xa1, tlv(0x03, bits))},
       {"twice", 1, join({field, field})},
       {"before the attributes", 1, join({field, attributes})},
       {"attributes twice", 0, join({attributes, attributes})},
@@ -391,6 +400,167 @@ TEST(Pkcs8Tail, ThePublicKeyMustBeThePrivateKeys) {
       SCOPED_TRACE(b.what);
       EXPECT_EQ(load_pkcs8(with_tail(der, b.version, b.tail)), GCERT_ERR_CORRUPT);
     }
+    /* The explicit tag RFC 5958 does not have is Ed25519's alone. */
+    EXPECT_EQ(load_pkcs8(with_tail(der, 1, tlv(0xa1, tlv(0x03, bits)))),
+        row.kind == GCERT_PKCS8_ED25519 ? GCERT_OK : GCERT_ERR_CORRUPT);
+  }
+}
+
+/* ring 0.16 writes an Ed25519 key as version 2 with [1] { BIT STRING }. It is
+ * read, and held to the same comparison as the implicit form. */
+TEST(Pkcs8Tail, AnEd25519PublicKeyMayBeTaggedExplicitly) {
+  const Bytes der = load("ed-leaf.pkcs8");
+  const Bytes pub = public_of_cert("ed-leaf.der", GCERT_PKCS8_ED25519);
+  auto wrapped = [](unsigned char unused, const Bytes & key) {
+    Bytes bits{unused};
+    bits.insert(bits.end(), key.begin(), key.end());
+    return tlv(0xa1, tlv(0x03, bits));
+  };
+  const Bytes field = wrapped(0, pub);
+  /* The bytes ring writes: A1 23 03 21 00 and the 32 octets. */
+  EXPECT_EQ(Bytes(field.begin(), field.begin() + 5), (Bytes{0xa1, 0x23, 0x03, 0x21, 0x00}));
+  for (const Bytes & tail : {field, join({tlv(0xa0, {}), field})}) {
+    const Bytes good = with_tail(der, 1, tail);
+    GCERT_Pkcs8 view;
+    ASSERT_EQ(gcert_pkcs8_parse(good.data(), good.size(), &view), GCERT_OK);
+    EXPECT_EQ(Bytes(view.pub, view.pub + view.pub_len), pub);
+    EXPECT_EQ(load_pkcs8(good), GCERT_OK);
+  }
+  Bytes wrong = pub;
+  wrong.back() ^= 1;
+  EXPECT_EQ(load_pkcs8(with_tail(der, 1, wrapped(0, wrong))), GCERT_ERR_CORRUPT);
+  Bytes cut = pub;
+  cut.pop_back();
+  Bytes longer = pub;
+  longer.push_back(0);
+  Bytes bits{0};
+  bits.insert(bits.end(), pub.begin(), pub.end());
+  const Bytes implicit = outer_public(pub);
+  const Bytes bad[] = {
+      wrapped(0, cut), wrapped(0, longer), wrapped(1, pub),
+      tlv(0xa1, {}), tlv(0xa1, tlv(0x03, {})),
+      tlv(0xa1, tlv(0x04, bits)),                       /* not a BIT STRING */
+      tlv(0xa1, implicit),                              /* not universal */
+      tlv(0xa1, join({tlv(0x03, bits), {0x05, 0x00}})), /* two values */
+      join({field, field}), join({field, implicit}), join({implicit, field}),
+      join({field, tlv(0xa0, {})}),
+  };
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+    SCOPED_TRACE(i);
+    const Bytes file = with_tail(der, 1, bad[i]);
+    GCERT_Pkcs8 view;
+    EXPECT_EQ(gcert_pkcs8_parse(file.data(), file.size(), &view), GCERT_ERR_CORRUPT);
+    EXPECT_EQ(load_pkcs8(file), GCERT_ERR_CORRUPT);
+  }
+}
+
+/* The parser judges the form of an Ed25519 publicKey on its own, without the
+ * private key's arithmetic. */
+TEST(Pkcs8Tail, TheParserRefusesAnEd25519PublicKeyOfTheWrongLength) {
+  const Bytes der = load("ed-leaf.pkcs8");
+  for (size_t n : {1u, 31u, 33u, 64u}) {
+    SCOPED_TRACE(n);
+    const Bytes bad = with_tail(der, 1, outer_public(Bytes(n, 7)));
+    GCERT_Pkcs8 view;
+    EXPECT_EQ(gcert_pkcs8_parse(bad.data(), bad.size(), &view), GCERT_ERR_CORRUPT);
+    EXPECT_EQ(view.scalar, nullptr);
+  }
+}
+
+/* RFC 8410 section 7 puts the seed in an OCTET STRING inside privateKey, and
+ * OpenSSL reads no other form. */
+TEST(Pkcs8, AnEd25519SeedWithNothingAroundItIsRefused) {
+  const Bytes id = tlv(0x30, tlv(0x06, {0x2b, 0x65, 0x70}));
+  auto file = [&](const Bytes & private_key) {
+    return tlv(0x30, join({tlv(0x02, {0}), id, tlv(0x04, private_key)}));
+  };
+  const Bytes seed(32, 7);
+  EXPECT_EQ(load_pkcs8(file(tlv(0x04, seed))), GCERT_OK);
+  EXPECT_EQ(load_pkcs8(file(seed)), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(load_pkcs8(file(join({tlv(0x04, seed), {0x05, 0x00}}))), GCERT_ERR_CORRUPT);
+}
+
+/* Attributes are not read, and must still be a DER SET OF Attribute. */
+TEST(Pkcs8Tail, AttributesMustBeDer) {
+  const Bytes der = load("p256-leaf.pkcs8");
+  const Bytes oid = tlv(0x06, {0x55, 0x1d, 0x0f});
+  const Bytes bit = tlv(0x03, {0x07, 0x80});
+  auto attribute = [&](const Bytes & value) { return tlv(0x30, join({oid, tlv(0x31, value)})); };
+  auto nested = [](size_t depth) {
+    Bytes v = {0x05, 0x00};
+    for (size_t i = 0; i < depth; i++) {
+      v = tlv(0x30, v);
+    }
+    return v;
+  };
+  auto load_with = [&](const Bytes & content) {
+    return load_pkcs8(with_tail(der, 0, tlv(0xa0, content)));
+  };
+  const Bytes usage = attribute(bit);
+  const Bytes name = tlv(0x30, join({tlv(0x06, {0x2a, 0x03}), tlv(0x31, tlv(0x0c, {'a'}))}));
+  /* DER orders a SET OF by its elements' encodings. */
+  const Bytes first = usage < name ? usage : name;
+  const Bytes second = usage < name ? name : usage;
+  EXPECT_EQ(load_with({}), GCERT_OK);
+  EXPECT_EQ(load_with(usage), GCERT_OK);
+  EXPECT_EQ(load_with(join({first, second})), GCERT_OK);
+  EXPECT_EQ(load_with(attribute(nested(15))), GCERT_OK);
+  EXPECT_EQ(load_with(attribute(nested(17))), GCERT_ERR_LIMIT);
+  const Bytes bad[] = {
+      {0x05},                                         /* cut off */
+      {0x05, 0x00},                                   /* not an Attribute */
+      tlv(0x31, {}),
+      tlv(0x30, {}),                                  /* no type */
+      tlv(0x30, oid),                                 /* no values */
+      tlv(0x30, join({oid, tlv(0x31, {})})),          /* an empty set of them */
+      tlv(0x30, join({oid, tlv(0x30, bit)})),         /* not a SET */
+      tlv(0x30, join({bit, tlv(0x31, bit)})),         /* the type not an OID */
+      tlv(0x30, join({tlv(0x06, {0x80, 0x01}), tlv(0x31, bit)})),
+      tlv(0x30, join({oid, tlv(0x31, bit), {0x05, 0x00}})),
+      join({second, first}),                          /* out of order */
+      join({usage, usage}),
+      attribute({0x04, 0x81, 0x01, 0x00}),            /* a long length for a short one */
+      attribute({0x30, 0x80, 0x00, 0x00}),            /* an indefinite length */
+      attribute(tlv(0x24, tlv(0x04, {1}))),           /* a constructed string */
+      attribute({0x10, 0x00}),                        /* a primitive SEQUENCE */
+      attribute({0x00, 0x00}),
+      attribute({0x02, 0x02, 0x00, 0x01}),            /* a padded INTEGER */
+      attribute({0x01, 0x01, 0x02}),                  /* a BOOLEAN of 2 */
+      attribute(tlv(0x03, {0x08})),
+      attribute(tlv(0x06, {0x81})),
+      attribute(tlv(0x30, {0x04, 0x02, 0x00})),       /* cut off inside */
+      attribute(tlv(0xa0, {0x02, 0x00})),             /* inside a context tag */
+      attribute(join({tlv(0x04, {2}), tlv(0x04, {1})})),
+  };
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(load_with(bad[i]), GCERT_ERR_CORRUPT);
+  }
+}
+
+/* What OpenSSL writes into the key of a PKCS#12 archive made with -keysig:
+ * the key usage, as an attribute of the PrivateKeyInfo. */
+TEST(Pkcs8Tail, TheAttributeOpenSslWritesLoads) {
+  for (const char * name : {"rsa", "p256", "ed25519"}) {
+    SCOPED_TRACE(name);
+    const std::string dir = gsectest::data_dir() + "/keys/" + name;
+    const Bytes p12 = slurp(dir + ".keysig.p12");
+    const Bytes cert = slurp(dir + ".cert.der");
+    Bytes scratch(p12.size());
+    GCERT_Pkcs12 bag;
+    ASSERT_EQ(gcert_pkcs12_open(p12.data(), p12.size(), "hunter2", 7, scratch.data(),
+        scratch.size(), &bag, nullptr), GCERT_OK);
+    ASSERT_NE(bag.key, nullptr);
+    const Bytes key(bag.key, bag.key + bag.key_len);
+    const Bytes usage = tlv(0x06, {0x55, 0x1d, 0x0f});
+    EXPECT_NE(std::search(key.begin(), key.end(), usage.begin(), usage.end()), key.end())
+        << "the fixture has no attribute";
+    GCERT_X509 view;
+    ASSERT_EQ(gcert_x509_parse(cert.data(), cert.size(), &view), GCERT_OK);
+    GCERT_Key * k = nullptr;
+    ASSERT_EQ(gcert_key_from_pkcs8(nullptr, key.data(), key.size(), &k), GCERT_OK);
+    EXPECT_EQ(gcert_key_matches(k, &view), GCERT_OK);
+    gcert_key_free(k);
   }
 }
 

@@ -10,6 +10,7 @@
 #include "test_helpers.h"
 #include "work_ratio.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -872,6 +873,42 @@ TEST(KeyRsaCrt, CrtValuesThatAreNotOneKeyWithTheModulusAreRefused) {
   EXPECT_EQ(load_both(pkcs1_of(bad, 3), &a, &b), GCERT_ERR_MISMATCH);
   /* With them, d is still checked, though it will not sign. */
   EXPECT_EQ(load_both(pkcs1_of(bad, 8), &a, &b), GCERT_ERR_MISMATCH);
+}
+
+/* RFC 8017 appendix A.1.2: a two-prime key ends at coefficient, and what
+ * follows privateExponent is INTEGERs. */
+TEST(KeyRsaCrt, NothingElseIsInAnRsaPrivateKey) {
+  const std::vector<Bytes> f = rsa_numbers();
+  auto with = [&](size_t count, const Bytes & extra) {
+    const Bytes whole = pkcs1_of(f, count);
+    GCERT_Der seq;
+    EXPECT_EQ(gcert_der_tlv(whole.data(), whole.size(), &seq), GCERT_OK);
+    Bytes body(seq.value, seq.value + seq.value_len);
+    body.insert(body.end(), extra.begin(), extra.end());
+    return der_tlv(0x30, body);
+  };
+  const std::vector<std::pair<size_t, Bytes>> bad = {
+      {8, der_uint(Bytes{3})}, {8, {0x05, 0x00}}, {8, der_tlv(0x30, {})}, {8, {0x00}},
+      {8, {0x02}}, {3, {0x05, 0x00}}, {3, der_tlv(0x04, {1})}, {7, {0x02, 0x01, 0x80}},
+      {4, der_tlv(0x30, {})},
+  };
+  for (size_t i = 0; i < bad.size(); i++) {
+    SCOPED_TRACE(i);
+    GCERT_Key * a = nullptr;
+    GCERT_Key * b = nullptr;
+    EXPECT_EQ(load_both(with(bad[i].first, bad[i].second), &a, &b), GCERT_ERR_CORRUPT);
+    EXPECT_EQ(a, nullptr);
+    EXPECT_EQ(b, nullptr);
+  }
+  /* Version 1 is the multi-prime form, which is not read. */
+  Bytes multi = pkcs1_of(f, 8);
+  const Bytes version = {0x02, 0x01, 0x00};
+  auto at = std::search(multi.begin(), multi.end(), version.begin(), version.end());
+  ASSERT_NE(at, multi.end());
+  at[2] = 1;
+  GCERT_Key * a = nullptr;
+  GCERT_Key * b = nullptr;
+  EXPECT_EQ(load_both(multi, &a, &b), GCERT_ERR_UNSUPPORTED);
 }
 
 /* big-endian a + b - 1, as long as a plus the carry. */

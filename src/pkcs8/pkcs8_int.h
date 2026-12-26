@@ -33,15 +33,16 @@
 
 /**
  * Read an RSAPrivateKey's prime1 to coefficient from the fields that follow
- * privateExponent, into @p out. All five are set, or none: a key that lacks
- * one, or gives one as zero or as something other than a non-negative
- * INTEGER, is a key without CRT values.
+ * privateExponent, into @p out. All five are set, or none: a key that leaves
+ * some off the end, or gives one as zero, is a key without CRT values.
  *
  * @param cursor The bytes after privateExponent.
  * @param left Their length.
  * @param out The view to fill.
+ * @return ::GCERT_OK, or ::GCERT_ERR_CORRUPT when a field is not a
+ *   non-negative INTEGER or anything follows coefficient.
  */
-void gcert_pkcs8_rsa_crt(const unsigned char * cursor, size_t left, GCERT_Pkcs8 * out);
+GCERT_Result gcert_pkcs8_rsa_crt(const unsigned char * cursor, size_t left, GCERT_Pkcs8 * out);
 
 /**
  * Read what follows the privateKey of an ECPrivateKey (RFC 5915 section 3):

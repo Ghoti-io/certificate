@@ -497,14 +497,6 @@ static GCERT_Result from_pkcs1(const GCERT_Allocator * allocator, const unsigned
       return GCERT_ERR_CORRUPT;
     }
   }
-  memset(&v, 0, sizeof v);
-  v.kind = GCERT_PKCS8_RSA;
-  gcert_pkcs8_rsa_crt(p, left, &v);
-  if (gcert_der_unsigned(&f[1], &v.n, &v.n_len) != GCERT_OK ||
-      gcert_der_unsigned(&f[2], &v.e, &v.e_len) != GCERT_OK ||
-      gcert_der_unsigned(&f[3], &v.d, &v.d_len) != GCERT_OK) {
-    return GCERT_ERR_CORRUPT;
-  }
   /* f[0] is the version, 0 for two primes. */
   {
     const unsigned char * ver;
@@ -512,6 +504,17 @@ static GCERT_Result from_pkcs1(const GCERT_Allocator * allocator, const unsigned
     if (gcert_der_unsigned(&f[0], &ver, &ver_len) != GCERT_OK || ver_len != 1 || ver[0] != 0) {
       return GCERT_ERR_UNSUPPORTED;
     }
+  }
+  memset(&v, 0, sizeof v);
+  v.kind = GCERT_PKCS8_RSA;
+  result = gcert_pkcs8_rsa_crt(p, left, &v);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (gcert_der_unsigned(&f[1], &v.n, &v.n_len) != GCERT_OK ||
+      gcert_der_unsigned(&f[2], &v.e, &v.e_len) != GCERT_OK ||
+      gcert_der_unsigned(&f[3], &v.d, &v.d_len) != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
   }
   return gcert_key_from_pkcs8_view(allocator, &v, out);
 }

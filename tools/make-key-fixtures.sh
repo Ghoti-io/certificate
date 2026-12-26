@@ -10,6 +10,8 @@
 #   <name>.<scheme>.sig OpenSSL's signature of `message` with that scheme
 # for each P-curve also <name>.<form>.pem: compressed and hybrid points, no
 # public key, and explicit curve parameters,
+# for rsa, p256 and ed25519 <name>.keysig.p12: a PKCS#12 archive whose key has
+# an attribute,
 # and rsa.enc.pem, the RSA key as an ENCRYPTED PRIVATE KEY under the password in
 # `password`, and combined.pem, a certificate then a key in one file.
 #
@@ -63,6 +65,15 @@ for name in p256 p384 p521; do
   q openssl pkey -in $k -ec_param_enc explicit -out "$OUT/$name.explicit.pk8.pem"
 done
 q openssl pkcs8 -topk8 -v2 aes-256-cbc -passout pass:hunter2 -in rsa.key -out "$OUT/rsa.enc.pem"
+
+# PKCS#12 archives whose key carries an attribute: -keysig puts the key usage
+# into the PrivateKeyInfo itself. The bags are not encrypted, so the key is the
+# one OpenSSL encoded.
+for name in rsa p256 ed25519; do
+  openssl x509 -inform DER -in "$OUT/$name.cert.der" -out "$name.cert.pem"
+  q openssl pkcs12 -export -keysig -keypbe NONE -certpbe NONE -inkey "$name.key" \
+    -in "$name.cert.pem" -passout pass:hunter2 -out "$OUT/$name.keysig.p12"
+done
 
 openssl x509 -inform DER -in "$OUT/rsa.cert.der" -out cert.pem
 cat cert.pem "$OUT/rsa.pk8.pem" > "$OUT/combined.pem"
