@@ -14,6 +14,9 @@
 #include "test_helpers.h"
 #include "ocsp_build.h"
 #include "crl_build.h"
+#ifdef REVPATH_P256_SWEEP
+#include "p256_compare.h"
+#endif
 
 #if !defined(_WIN32)
 #include <dlfcn.h>
@@ -35,11 +38,11 @@ using pki::kNow;
 
 const int64_t kSkew = GCERT_REVOCATION_SKEW_DEFAULT;
 
-const pki::Key kRootKey = pki::key(0x41);
-const pki::Key kCaKey = pki::key(0x42);
+pki::Key kRootKey = pki::key(0x41);
+pki::Key kCaKey = pki::key(0x42);
 const pki::Key kLeafKey = pki::key(0x43);
-const pki::Key kResponderKey = pki::key(0x44);
-const pki::Key kIcaKey = pki::key(0x45);
+pki::Key kResponderKey = pki::key(0x44);
+pki::Key kIcaKey = pki::key(0x45);
 const pki::Key kLocalKey = pki::key(0x46);
 const pki::Key kStrangerKey = pki::key(0x47);
 
@@ -165,6 +168,11 @@ struct Answer {
 };
 
 /* One call of gcert_revocation_check_path. */
+#ifdef REVPATH_P256_SWEEP
+size_t p256_compared = 0;
+size_t p256_downgraded = 0;
+#endif
+
 struct PathRun {
   std::vector<Bytes> path;
   std::vector<Answer> staples;
@@ -182,8 +190,21 @@ struct PathRun {
   GCERT_Result result = GCERT_OK;
   GCERT_RevocationResult * out = nullptr;
 
+#ifdef REVPATH_P256_SWEEP
+  /* A second store, given what store is given, for the checks that refuse. */
+  GCERT_RevocationStore * shadow = nullptr;
+  GCERT_RevocationStore * shadow_s() {
+    if (shadow == nullptr) {
+      EXPECT_EQ(gcert_revstore_new(store_limits, nullptr, &shadow), GCERT_OK);
+    }
+    return shadow;
+  }
+#endif
   PathRun() { gcert_revocation_policy_default(&policy); }
   ~PathRun() {
+#ifdef REVPATH_P256_SWEEP
+    gcert_revstore_free(shadow);
+#endif
     gcert_revocation_result_free(out);
     gcert_revstore_free(store);
   }
@@ -201,6 +222,10 @@ struct PathRun {
     EXPECT_EQ(gcert_revstore_add_crl(s(), der.data(), der.size(), GCERT_STORE_LOADED, kNow,
         &stored), GCERT_OK);
     EXPECT_EQ(stored, 1);
+#ifdef REVPATH_P256_SWEEP
+    EXPECT_EQ(gcert_revstore_add_crl(shadow_s(), der.data(), der.size(), GCERT_STORE_LOADED, kNow,
+        &stored), GCERT_OK);
+#endif
   }
   size_t entries() {
     GCERT_RevocationStoreStats st;
@@ -212,6 +237,10 @@ struct PathRun {
     EXPECT_EQ(gcert_revstore_add_ocsp(s(), der.data(), der.size(), GCERT_STORE_LOADED, kNow,
         &stored), GCERT_OK);
     EXPECT_EQ(stored, 1);
+#ifdef REVPATH_P256_SWEEP
+    EXPECT_EQ(gcert_revstore_add_ocsp(shadow_s(), der.data(), der.size(), GCERT_STORE_LOADED, kNow,
+        &stored), GCERT_OK);
+#endif
   }
 
   const GCERT_RevocationResult & go(int64_t now = kNow) {
@@ -275,7 +304,36 @@ struct PathRun {
     in.pool = pp.empty() ? nullptr : pp.data();
     in.pool_lens = pl.empty() ? nullptr : pl.data();
     in.pool_count = pp.size();
+#ifdef REVPATH_P256_SWEEP
+    /* Only while the two stores have been given the same: a test that fills
+     * one behind this object's back is not compared. */
+    if (store != nullptr) {
+      shadow_s();
+    }
+    const bool twins = p256cmp::same_stores(store, shadow);
+#endif
     result = gcert_revocation_check_path(&in, now, &out);
+#ifdef REVPATH_P256_SWEEP
+    if (twins && result == GCERT_OK) {
+      GCERT_RevocationPolicy refusing = policy;
+      refusing.refuse_p256_ca_keys = 1;
+      GCERT_RevocationCheck other = in;
+      other.policy = &refusing;
+      other.store = store != nullptr ? shadow : nullptr;
+      GCERT_RevocationResult * on = nullptr;
+      EXPECT_EQ(gcert_revocation_check_path(&other, now, &on), GCERT_OK);
+      if (on != nullptr) {
+        p256cmp::outcomes(*out, *on);
+        EXPECT_TRUE(p256cmp::same_stores(store, shadow));
+        p256_compared++;
+        for (size_t i = 0; i < on->outcome_count; i++) {
+          p256_downgraded += out->outcomes[i].status == GCERT_OUTCOME_GOOD &&
+              on->outcomes[i].status != GCERT_OUTCOME_GOOD;
+        }
+        gcert_revocation_result_free(on);
+      }
+    }
+#endif
     static GCERT_RevocationResult empty;
     std::memset(&empty, 0, sizeof empty);
     EXPECT_EQ(result, GCERT_OK);
@@ -3156,10 +3214,12 @@ TEST(RevId, Arguments) {
   EXPECT_EQ(p.hit(id), 0);
 }
 
+#ifndef REVPATH_P256_SWEEP
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+#endif
 
 /* --- What is read first, and what a spent budget may say ------------------- */
 

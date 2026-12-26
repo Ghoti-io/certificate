@@ -151,13 +151,23 @@ typedef struct GCERT_RevocationPolicy {
    * caller's authority. The key of the certificate asked about is not looked
    * at.
    *
-   * **It takes good answers away and never a revocation.** A revoked answer,
-   * and a list's entry, that such a key signed counts as it does without this
-   * setting: believing it can only refuse, and dropping it would let turning
-   * the setting on accept a certificate that was refused without it. What
-   * such a key alone says good is ::GCERT_REVOCATION_KEY_REFUSED, or for a
-   * CRL issuer other than the certificate's issuer
-   * ::GCERT_REVOCATION_SIGNER.
+   * **It takes good answers away and changes nothing else.** Every check is
+   * made as without this setting: which lists and signers are read, how a CRL
+   * issuer stands, what is revoked and with what, and what
+   * ::gcert_revocation_check_path records in the store. An answer that came
+   * out good is then asked for again with no refused key signing anything or
+   * standing on a path, and a CRL issuer relied on then has to stand in both
+   * readings. When that reading does not say good the answer is unusable,
+   * ::GCERT_REVOCATION_KEY_REFUSED where the certificate's issuer's key is the
+   * reason and otherwise as that reading found it
+   * (::GCERT_REVOCATION_SIGNER for a CRL issuer that does not serve). So
+   * turning the setting on never turns a refusal into an acceptance. Under
+   * GCERT_RevocationPolicy::soft_fail an answer taken away is unchecked, and
+   * so accepted: a caller that means the setting to refuse does not fail soft.
+   *
+   * In ::gcert_revocation_check_path the second reading has a budget of its
+   * own, as large as GCERT_RevocationCheck::max_revocation_checks, so that a
+   * check may spend twice that.
    *
    * It does not refuse a certification path: that is
    * ::GCERT_PolicyInputs::refuse_p256_ca_keys, at validation. A caller that
@@ -242,7 +252,8 @@ typedef enum GCERT_RevocationReason {
    * The evidence says good on the authority of a CA key that
    * GCERT_RevocationPolicy::refuse_p256_ca_keys refuses: an OCSP response of
    * the certificate's issuer or of its delegated responder, or a CRL the
-   * certificate's issuer signed. A revocation by the same key counts.
+   * certificate's issuer signed. A revocation by the same key counts, and no
+   * revocation is ever reported as this.
    */
   GCERT_REVOCATION_KEY_REFUSED
 } GCERT_RevocationReason;
@@ -1233,6 +1244,8 @@ typedef struct GCERT_RevocationCheck {
    * path with delegated responders throughout, so it binds only on a path
    * built to be expensive (many candidate lists or responders, a decoy
    * pool), and what it leaves undecided is never read as checked.
+   * GCERT_RevocationPolicy::refuse_p256_ca_keys adds a second reading with
+   * this bound of its own.
    */
   uint32_t max_revocation_checks;
   /**

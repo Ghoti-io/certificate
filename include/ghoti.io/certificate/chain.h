@@ -57,9 +57,11 @@
  *
  * Under ::GCERT_PolicyInputs::refuse_p256_ca_keys a candidate issuer with a
  * P-256 key, an anchor or a pool certificate, is passed over before its
- * signature is verified, as one out of its validity period is, so that it
- * costs no attempt and the search goes on to another: a cross-certified CA is
- * found by whichever of its paths has no such key. It is noted as
+ * signature is verified, and the search goes on to another: a cross-certified
+ * CA is found by whichever of its paths has no such key. It costs the one
+ * attempt that verification would have, so that within
+ * ::GCERT_Limits::max_chain_attempts the setting never finds a path where the
+ * search without it reaches the bound first. It is noted as
  * ::GCERT_CHAIN_REJECTED whether or not it would have proved to be the signer.
  *
  * Every candidate is validated with the certificate policy processing of

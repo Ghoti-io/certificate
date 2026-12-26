@@ -153,16 +153,38 @@ every anchor it is given.
 
 *In a path* it is a refusal like a weak RSA modulus,
 `GCERT_ERR_UNSUPPORTED`. The chain build passes over such a candidate issuer
-before spending a signature verification on it (`GCERT_CHAIN_REJECTED` when
-nothing else remains), so a second path through another curve is found and a
-pool of refused certificates costs no attempts.
+before verifying its signature (`GCERT_CHAIN_REJECTED` when nothing else
+remains), so a second path through another curve is found. The candidate still
+costs one attempt: if it cost none, the setting could reach a path within
+`max_chain_attempts` that the search without it never gets to, and turning a
+restriction on would accept what was refused.
 
-*In revocation it only takes good answers away.* A refused key's good answer is
-`GCERT_REVOCATION_KEY_REFUSED` (a CRL issuer off the path reports
-`GCERT_REVOCATION_SIGNER`, as any signer that does not stand); a revocation it
-signed counts as before. Discarding the revocation would let the setting
-accept a certificate that is refused without it. So a CRL signer is looked for
-through refused keys too, and counts only for what it revokes.
+**The invariant: turning the setting on accepts nothing refused with it off.**
+A path is only ever refused more. In revocation the evidence is shared by many
+decisions, and letting the setting into any one of them moves the others: a
+CRL issuer found revoked takes its own lists' revocations with it, a list
+whose signer may only revoke is not recorded as accepted, and an OCSP answer
+the store does not record leaves older ones in place. So the setting enters
+none of them. Each check is made exactly as with it off, and then:
+
+- A result that came out **good** is read a second time (`strictly_good`),
+  with no refused key signing a list or standing on a path to the anchor. A
+  CRL issuer relied on in that reading has to stand in both readings, since the
+  second does not take a refused key's word, and that word may be that the
+  issuer is revoked. When the second reading does not say good the result is
+  unusable; it is never made revoked.
+- An **OCSP** answer of good is refused when the issuer's key is, and a
+  delegated responder's own CRL check is made the same two ways.
+- The **path check** decides every certificate first. Then each one that came
+  out good, or rests partly on a good staple, is evaluated again, and may only
+  get worse: good to unchecked, a staple to bad. Nothing in this pass is
+  recorded in the store or remembered, and it has a signature budget of its
+  own, so it cannot use up what deciding a revocation needs.
+
+`GCERT_REVOCATION_KEY_REFUSED` is the reason when the certificate's issuer's
+key is what fails; a CRL issuer off the path reports
+`GCERT_REVOCATION_SIGNER`, as any signer that does not stand. Under soft fail
+an unchecked certificate is accepted, this setting's included.
 
 **The verdict**, from the most severe:
 

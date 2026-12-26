@@ -5,7 +5,7 @@
  * GCERT_RevocationPolicy::refuse_p256_ca_keys: off, P-256 CA keys are taken
  * as any other; on, a path with one is refused wherever in it the key stands,
  * the chain build goes round it, and what such a key says good about
- * revocation is not believed while what it revokes is.
+ * revocation is not believed. Turning it on only ever takes away.
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -13,10 +13,12 @@
 #include "test_helpers.h"
 #include "ocsp_build.h"
 #include "crl_build.h"
+#include "p256_compare.h"
 
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -190,31 +192,56 @@ TEST(P256CaChain, GoesRoundToTheOtherRoot) {
   EXPECT_EQ(b.chain.mid[0], 1u);
 }
 
-/* What is passed over costs no attempt: three of them and then the good one,
- * within the attempts the good one takes alone (two signatures and one path
- * validation). */
-TEST(P256CaChain, PoolCandidatesPassedOverCostNoAttempt) {
+/* What is passed over costs the one attempt its signature would have, so three
+ * of them and then the good one take three more than the good one alone (two
+ * signatures and one path validation). */
+TEST(P256CaChain, PoolCandidatesPassedOverCostOneAttempt) {
   Bytes root = ca("root", "root", k384, k384);
   Bytes good = ca("int", "root", k384b, k384, 9);
   std::vector<Bytes> pool = {ca("int", "root", k256, k384, 2), ca("int", "root", k256b, k384, 3),
       ca("int", "root", k256c, k384, 4), good};
   Bytes leaf = ee("int", k384c, k384b);
-  Built b = build(leaf, {root}, pool, true, 3);
+  Built b = build(leaf, {root}, pool, true, 6);
   ASSERT_EQ(b.result, GCERT_OK);
   EXPECT_EQ(b.chain.mid[0], 3u);
-  /* Without the setting they are asked, and the attempts run out. */
-  EXPECT_EQ(build(leaf, {root}, pool, false, 3).result, GCERT_ERR_LIMIT);
+  EXPECT_EQ(build(leaf, {root}, pool, true, 5).result, GCERT_ERR_LIMIT);
 }
 
-TEST(P256CaChain, AnchorsPassedOverCostNoAttempt) {
+/* A refused anchor costs the same one attempt. */
+TEST(P256CaChain, AnchorsPassedOverCostOneAttempt) {
   std::vector<Bytes> anchors = {ca("root", "root", k256, k256), ca("root", "root", k256b, k256b),
       ca("root", "root", k256c, k256c), ca("root", "root", k384, k384)};
   Bytes mid = ca("int", "root", k384b, k384);
   Bytes leaf = ee("int", k384c, k384b);
-  Built b = build(leaf, anchors, {mid}, true, 3);
+  Built b = build(leaf, anchors, {mid}, true, 6);
   ASSERT_EQ(b.result, GCERT_OK);
   EXPECT_EQ(b.chain.anchor, 3u);
-  EXPECT_EQ(build(leaf, anchors, {mid}, false, 3).result, GCERT_ERR_LIMIT);
+  EXPECT_EQ(build(leaf, anchors, {mid}, true, 5).result, GCERT_ERR_LIMIT);
+}
+
+/* At no bound does refusing find a path that the search without it does not:
+ * candidates that sign, candidates that do not, and refused anchors. */
+TEST(P256CaChain, NoBoundOnAttemptsLetsRefusingFindMore) {
+  std::vector<Bytes> anchors = {ca("root", "root", k256, k256), ca("root", "root", k384, k384)};
+  std::vector<Bytes> pool = {
+      /* Signs the leaf, under the P-256 root: the first path without the
+       * setting. */
+      ca("int", "root", k384b, k256, 2),
+      ca("int", "root", k256b, k384, 3),
+      ca("int", "root", k384b, k384, 4),
+  };
+  Bytes leaf = ee("int", k384c, k384b);
+  size_t both = 0;
+  for (uint32_t attempts = 1; attempts <= 12; attempts++) {
+    SCOPED_TRACE(attempts);
+    const GCERT_Result off = build(leaf, anchors, pool, false, attempts).result;
+    const GCERT_Result on = build(leaf, anchors, pool, true, attempts).result;
+    if (on == GCERT_OK) {
+      EXPECT_EQ(off, GCERT_OK);
+      both++;
+    }
+  }
+  EXPECT_GT(both, 0u);
 }
 
 /* --- Revocation: the certificate's issuer --------------------------------- */
@@ -625,6 +652,289 @@ TEST(P256CaRevPath, AnIndirectList) {
     EXPECT_EQ(v.status, GCERT_OUTCOME_UNCHECKED);
     EXPECT_EQ(check_path(certs, {}, w.lists(true), pool, true).verdict, GCERT_PATH_REVOKED);
   }
+}
+
+/* --- Turning it on only takes away ---------------------------------------- */
+
+namespace {
+
+/* One check of a whole path, with fetched lists. */
+struct Whole {
+  GCERT_RevocationResult * out = nullptr;
+  ~Whole() { gcert_revocation_result_free(out); }
+  void go(const std::vector<Bytes> & certs, const std::vector<Bytes> & lists,
+      const std::vector<Bytes> & pool, const std::vector<std::pair<size_t, Bytes>> & staples,
+      bool refuse, bool soft, int64_t now, GCERT_RevocationStore * store) {
+    std::vector<GCERT_X509> path;
+    for (const Bytes & c : certs) {
+      path.push_back(x509(c));
+    }
+    std::vector<GCERT_RevocationAnswer> fetched;
+    for (const Bytes & l : lists) {
+      fetched.push_back({0, GCERT_EVIDENCE_CRL, l.data(), l.size(), nullptr, 0});
+    }
+    std::vector<GCERT_RevocationAnswer> stapled;
+    for (const auto & s : staples) {
+      stapled.push_back({s.first, GCERT_EVIDENCE_OCSP, s.second.data(), s.second.size(), nullptr,
+          0});
+    }
+    std::vector<const void *> v;
+    std::vector<size_t> n;
+    for (const Bytes & p : pool) {
+      v.push_back(p.data());
+      n.push_back(p.size());
+    }
+    GCERT_RevocationPolicy p = policy(refuse);
+    p.soft_fail = soft;
+    GCERT_RevocationCheck in;
+    std::memset(&in, 0, sizeof in);
+    in.path = path.data();
+    in.path_len = path.size();
+    in.fetched = fetched.empty() ? nullptr : fetched.data();
+    in.fetched_count = fetched.size();
+    in.staples = stapled.empty() ? nullptr : stapled.data();
+    in.staple_count = stapled.size();
+    in.pool = v.empty() ? nullptr : v.data();
+    in.pool_lens = n.empty() ? nullptr : n.data();
+    in.pool_count = v.size();
+    in.policy = &p;
+    in.store = store;
+    in.scope = GCERT_SCOPE_PATH;
+    gcert_revocation_result_free(out);
+    out = nullptr;
+    ASSERT_EQ(gcert_revocation_check_path(&in, now, &out), GCERT_OK);
+  }
+};
+
+/* A certificate whose status is kept by the indirect CRL issuer "signer". */
+Bytes pointed(const std::string & subject, const std::string & issuer, const Key & key,
+    const Key & signer, unsigned serial, bool is_ca) {
+  crlb::Dp dp;
+  dp.name = crlb::full({pki::gn_uri("http://signer.example/crl")});
+  dp.crl_issuer = crlb::names({pki::gn_dir(pki::name("signer"))});
+  std::vector<Bytes> extensions = {crlb::cdp_extension({dp})};
+  if (is_ca) {
+    extensions.insert(extensions.begin(), pki::ca_extension());
+  }
+  return pki::raw_cert(pki::name(subject), pki::name(issuer), key, signer, extensions, serial);
+}
+
+/* signer's list, naming serial @p serial of issuer @p of unless it is 0. */
+Bytes indirect_list(const Key & signer, const std::string & of, unsigned serial) {
+  crlb::Crl c;
+  c.issuer = pki::name("signer");
+  c.signer = signer;
+  c.next_update = kNow + 400 * pki::kDay;
+  crlb::Idp idp;
+  idp.name = crlb::full({pki::gn_uri("http://signer.example/crl")});
+  idp.indirect = true;
+  c.extensions = {crlb::idp_ext(idp)};
+  if (serial != 0) {
+    crlb::Entry e = crlb::entry(serial, 1);
+    e.cert_issuer = crlb::names({pki::gn_dir(pki::name(of))});
+    c.entries = {e};
+  }
+  return crlb::build(c);
+}
+
+Bytes long_list(const std::string & issuer, const Key & signer,
+    const std::vector<unsigned> & revoked = {}) {
+  crlb::Crl c;
+  c.issuer = pki::name(issuer);
+  c.signer = signer;
+  c.next_update = kNow + 400 * pki::kDay;
+  for (unsigned s : revoked) {
+    c.entries.push_back(crlb::entry(s, 1));
+  }
+  return crlb::build(c);
+}
+
+Bytes crl_signer(const std::string & issuer, const Key & key, const Key & by, unsigned serial,
+    int64_t not_after = kNow + 30 * pki::kDay) {
+  return pki::raw_cert(pki::name("signer"), pki::name(issuer), key, by,
+      {crlb::ku_extension(crlb::kKuCrlSign)}, serial, kNow - 30 * pki::kDay, not_after);
+}
+
+} /* namespace */
+
+/* root -> int -> leaf, int revoked by an indirect CRL issuer under root. int's
+ * key holder names the leaf as the root, allows it cRLSign, and signs a "root"
+ * list with it that revokes the CRL issuer. That must not remove int's
+ * revocation, whichever key the CRL issuer has and whatever is refused. */
+TEST(P256CaRevPath, ALowerCertificateCannotRidTheSignerOfItsStanding) {
+  for (const Key * sk : {&k384b, &k256}) {
+    Bytes root = ca("root", "root", k384, k384);
+    Bytes signer = crl_signer("root", *sk, k384, 4);
+    Bytes mid = pointed("int", "root", k384d, k384, 2, true);
+    Bytes leaf = pki::raw_cert(pki::name("root"), pki::name("int"), k384c, k384d,
+        {crlb::ku_extension(crlb::kKuCrlSign | crlb::kKuDigitalSignature)}, 5);
+    std::vector<Bytes> lists = {indirect_list(*sk, "root", 2), long_list("root", k384),
+        long_list("int", k384d)};
+    for (bool forged : {false, true}) {
+      if (forged) {
+        lists.push_back(long_list("root", k384c, {4}));
+      }
+      for (bool refuse : {false, true}) {
+        for (bool soft : {false, true}) {
+          SCOPED_TRACE(std::string(sk == &k256 ? "P-256" : "P-384") + (refuse ? " refuse" : "") +
+              (forged ? " forged" : "") + (soft ? " soft" : ""));
+          Whole w;
+          w.go({leaf, mid, root}, lists, {signer}, {}, refuse, soft, kNow, nullptr);
+          ASSERT_NE(w.out, nullptr);
+          EXPECT_EQ(w.out->verdict, GCERT_PATH_REVOKED);
+          EXPECT_EQ(w.out->outcomes[1].status, GCERT_OUTCOME_REVOKED);
+        }
+      }
+    }
+  }
+}
+
+/* A permanent revocation by an indirect issuer, kept in a store, holds after
+ * that issuer's certificate has ended. */
+TEST(P256CaRevPath, APermanentRevocationOutlivesARefusedSigner) {
+  for (const Key * sk : {&k384b, &k256}) {
+    Bytes root = ca("root", "root", k384, k384);
+    Bytes signer = crl_signer("root", *sk, k384, 4, kNow + 2 * pki::kDay);
+    Bytes mid = ca("ca", "root", k384d, k384, 2);
+    Bytes leaf = pointed("leaf", "ca", k384c, k384d, 5, false);
+    std::vector<Bytes> lists = {indirect_list(*sk, "ca", 5), long_list("root", k384),
+        long_list("ca", k384d)};
+    for (bool refuse : {false, true}) {
+      SCOPED_TRACE(std::string(sk == &k256 ? "P-256" : "P-384") + (refuse ? " refuse" : ""));
+      GCERT_RevocationStore * store = nullptr;
+      ASSERT_EQ(gcert_revstore_new(nullptr, nullptr, &store), GCERT_OK);
+      Whole w;
+      w.go({leaf, mid, root}, lists, {signer}, {}, refuse, false, kNow, store);
+      ASSERT_NE(w.out, nullptr);
+      EXPECT_EQ(w.out->outcomes[0].status, GCERT_OUTCOME_REVOKED);
+      w.go({leaf, mid, root}, {}, {signer}, {}, refuse, false, kNow + 3 * pki::kDay, store);
+      ASSERT_NE(w.out, nullptr);
+      EXPECT_EQ(w.out->outcomes[0].status, GCERT_OUTCOME_REVOKED);
+      gcert_revstore_free(store);
+    }
+  }
+}
+
+/* The CA's own list says good with a key that is refused. A CRL issuer with
+ * another key would serve instead, but it is revoked, by a list of a P-256 key
+ * the root keeps for signing lists. Refusing that key does not bring the CRL
+ * issuer back. */
+TEST(P256CaRevocation, ARevocationByARefusedKeyStillBarsItsCrlIssuer) {
+  Bytes root = ca("root", "root", k384, k384);
+  Bytes issuer = ca("ca", "root", k256, k384, 2);
+  Bytes list_key = pki::raw_cert(pki::name("root"), pki::name("root"), k256b, k384,
+      {crlb::ku_extension(crlb::kKuCrlSign)}, 7);
+  Bytes signer = crl_signer("root", k384c, k384, 6);
+  crlb::Dp own;
+  own.name = crlb::full({pki::gn_uri("http://ca.example/crl")});
+  crlb::Dp other;
+  other.name = crlb::full({pki::gn_uri("http://signer.example/crl")});
+  other.crl_issuer = crlb::names({pki::gn_dir(pki::name("signer"))});
+  Bytes leaf = ee("ca", kEd, k256, 5, {crlb::cdp_extension({own, other})});
+  std::vector<Bytes> lists = {list_of("ca", k256), indirect_list(k384c, "ca", 0),
+      list_of("root", k384), list_of("root", k256b, {6})};
+  std::vector<Bytes> pool = {issuer, signer, list_key};
+  expect_status(crl_check(leaf, issuer, lists, false, root, pool), GCERT_REVOCATION_GOOD,
+      GCERT_REVOCATION_NONE, "off");
+  GCERT_Revocation on = crl_check(leaf, issuer, lists, true, root, pool);
+  EXPECT_EQ(on.status, GCERT_REVOCATION_UNUSABLE);
+  /* Without that revocation the CRL issuer serves. */
+  lists.back() = list_of("root", k256b);
+  expect_status(crl_check(leaf, issuer, lists, true, root, pool), GCERT_REVOCATION_GOOD,
+      GCERT_REVOCATION_NONE, "not revoked");
+}
+
+/* Every combination of who has a P-256 key, how the CRL issuer is certified,
+ * what each list and staple says, and a second look from the store after the
+ * CRL issuer has ended: with the setting nothing is accepted that was not
+ * without it, every revocation is the same, and the store holds the same. */
+TEST(P256CaRevPath, SweepOfCrlIssuerTopologies) {
+  const Key & other = kEd;  /* a key that is not refused, and fast */
+  const Key intk = pki::key(0x31);
+  const Key leafk = pki::key(0x32);
+  size_t compared = 0;
+  size_t downgraded = 0;
+  size_t revoked = 0;
+  for (unsigned bits = 0; bits < (1u << 10); bits++) {
+    const bool p_root = bits & 1u;
+    const bool p_signer = bits & 2u;
+    const bool through_mid = bits & 4u;
+    const bool second_path = bits & 8u;
+    const bool int_listed = bits & 16u;
+    const bool signer_listed = bits & 32u;
+    const bool leaf_listed = bits & 64u;
+    const bool forged = bits & 128u;
+    const bool staple_int = bits & 256u;
+    const bool soft = bits & 512u;
+    if (second_path && !through_mid) {
+      continue;
+    }
+    for (bool p_mid : {false, true}) {
+      if (p_mid && !through_mid) {
+        continue;
+      }
+      SCOPED_TRACE("bits " + std::to_string(bits) + (p_mid ? " p256 mid" : ""));
+      const Key & rk = p_root ? k256 : other;
+      const Key & sk = p_signer ? k256b : k384b;
+      const Key & mk = p_mid ? k256c : k384c;
+      Bytes root = ca("root", "root", rk, rk);
+      Bytes mid = ca("mid", "root", mk, rk, 3);
+      Bytes signer = crl_signer(through_mid ? "mid" : "root", sk, through_mid ? mk : rk, 4,
+          kNow + 2 * pki::kDay);
+      Bytes direct = crl_signer("root", sk, rk, 6, kNow + 2 * pki::kDay);
+      Bytes intermediate = pointed("int", "root", intk, rk, 2, true);
+      Bytes leaf = pki::raw_cert(pki::name("root"), pki::name("int"), leafk, intk,
+          {crlb::ku_extension(crlb::kKuCrlSign | crlb::kKuDigitalSignature)}, 5);
+      std::vector<Bytes> pool = {signer};
+      std::vector<Bytes> lists = {indirect_list(sk, "root", int_listed ? 2 : 0),
+          long_list("root", rk, signer_listed ? std::vector<unsigned>{4} : std::vector<unsigned>{}),
+          long_list("int", intk, leaf_listed ? std::vector<unsigned>{5} : std::vector<unsigned>{})};
+      if (through_mid) {
+        pool.push_back(mid);
+        lists.push_back(long_list("mid", mk));
+      }
+      if (second_path) {
+        pool.push_back(direct);
+      }
+      if (forged) {
+        lists.push_back(long_list("root", leafk, {4, 6}));
+      }
+      std::vector<std::pair<size_t, Bytes>> staples;
+      if (staple_int) {
+        staples.push_back({1, response(root, intermediate, rk, false)});
+      }
+      GCERT_RevocationStore * stores[2] = {nullptr, nullptr};
+      for (GCERT_RevocationStore *& s : stores) {
+        ASSERT_EQ(gcert_revstore_new(nullptr, nullptr, &s), GCERT_OK);
+      }
+      const std::vector<Bytes> none;
+      for (int look = 0; look < 2; look++) {
+        SCOPED_TRACE(look);
+        Whole w[2];
+        for (int on = 0; on < 2; on++) {
+          w[on].go({leaf, intermediate, root}, look == 0 ? lists : none, pool,
+              look == 0 ? staples : std::vector<std::pair<size_t, Bytes>>{}, on != 0, soft,
+              kNow + look * 3 * pki::kDay, stores[on]);
+          ASSERT_NE(w[on].out, nullptr);
+        }
+        p256cmp::outcomes(*w[0].out, *w[1].out);
+        EXPECT_TRUE(p256cmp::same_stores(stores[0], stores[1]));
+        compared++;
+        for (size_t i = 0; i < 2; i++) {
+          revoked += w[1].out->outcomes[i].status == GCERT_OUTCOME_REVOKED;
+          downgraded += w[0].out->outcomes[i].status == GCERT_OUTCOME_GOOD &&
+              w[1].out->outcomes[i].status != GCERT_OUTCOME_GOOD;
+        }
+      }
+      for (GCERT_RevocationStore * s : stores) {
+        gcert_revstore_free(s);
+      }
+    }
+  }
+  /* The sweep reaches both what the setting is for and what it must keep. */
+  EXPECT_GT(compared, 1000u);
+  EXPECT_GT(downgraded, 100u);
+  EXPECT_GT(revoked, 100u);
 }
 
 int main(int argc, char ** argv) {

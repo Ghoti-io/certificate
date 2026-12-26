@@ -204,7 +204,9 @@ static int in_path(const Search * s, size_t depth, size_t index) {
 }
 
 /* A candidate issuer no accepted path can hold: passed over before its
- * signature is spent on. */
+ * signature is verified. It is charged the one attempt that verification is,
+ * so that a search refusing such keys never gets further within its attempts
+ * than one that does not. */
 static int key_refused(const Search * s, const GCERT_X509 * ca) {
   return gcert_ca_key_refused(ca, s->policy != NULL && s->policy->refuse_p256_ca_keys);
 }
@@ -303,16 +305,16 @@ static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t d
     const GCERT_X509 * a = &s->store->v[found->cand[i]]->x;
     GCERT_ChainFailure w = window(a, s->t);
     considered = 1;
-    if (key_refused(s, a)) {
-      note(s, GCERT_CHAIN_REJECTED);
-      continue;
-    }
     if (w != GCERT_CHAIN_NONE) {
       note(s, w);
       continue;
     }
     if (!spend(s)) {
       return 0;
+    }
+    if (key_refused(s, a)) {
+      note(s, GCERT_CHAIN_REJECTED);
+      continue;
     }
     if (!sig_ok(s, cur, a)) {
       if (s->hard != GCERT_OK) {
@@ -340,10 +342,6 @@ static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t d
         continue;
       }
       considered = 1;
-      if (key_refused(s, &c->x)) {
-        note(s, GCERT_CHAIN_REJECTED);
-        continue;
-      }
       w = window(&c->x, s->t);
       if (w != GCERT_CHAIN_NONE) {
         note(s, w);
@@ -351,6 +349,10 @@ static int search(Search * s, const GCERT_X509 * cur, size_t cur_index, size_t d
       }
       if (!spend(s)) {
         return 0;
+      }
+      if (key_refused(s, &c->x)) {
+        note(s, GCERT_CHAIN_REJECTED);
+        continue;
       }
       if (!sig_ok(s, cur, &c->x)) {
         if (s->hard != GCERT_OK) {

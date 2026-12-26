@@ -131,6 +131,7 @@ typedef struct Ctx {
   Origin reading;                 /* the response being read, for its certificates' signatures */
   uint32_t refused;               /* verifications refused, the budget spent */
   int no_spend;                   /* answer from what is remembered only */
+  int quiet;                      /* refuse_keys: nothing is recorded or remembered */
   GCERT_RevHook hook;
   CertMemo * cmemo;
   size_t cmemo_count;
@@ -265,7 +266,8 @@ static GCERT_Result rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer,
   size_t i;
   if (have_key) {
     if (rec->entry != NULL) {
-      if (gcert_revstore_memo_get(c->in->store, rec->entry, key, c->now, &ok)) {
+      if (c->quiet ? gcert_revstore_memo_peek(c->in->store, rec->entry, key, &ok)
+                   : gcert_revstore_memo_get(c->in->store, rec->entry, key, c->now, &ok)) {
         return ok ? GCERT_OK : GCERT_ERR_MISMATCH;
       }
     } else {
@@ -284,7 +286,7 @@ static GCERT_Result rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer,
     return made;  /* nothing was learned, so nothing is remembered */
   }
   ok = made == GCERT_OK;
-  if (have_key) {
+  if (have_key && !c->quiet) {
     if (rec->entry != NULL) {
       gcert_revstore_memo_put(c->in->store, rec->entry, key, ok, c->now);
       if (ok) {
@@ -803,7 +805,7 @@ static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X50
   it->source = source_of(&it->r, channel);
   /* Usable for this path, so worth keeping if it was fetched: a response
    * refused for its nonce, its signer or its times is not. */
-  if (r == GCERT_OK && (it->r.status == GCERT_REVOCATION_GOOD ||
+  if (r == GCERT_OK && !c->quiet && (it->r.status == GCERT_REVOCATION_GOOD ||
           it->r.status == GCERT_REVOCATION_REVOKED)) {
     rec->usable |= !it->limited;
     accepted(c, rec);
@@ -1391,6 +1393,70 @@ done:
   return r;
 }
 
+/* GCERT_RevocationPolicy::refuse_p256_ca_keys, over outcomes every one of
+ * which has been decided without it. Each that says good, or rests partly on a
+ * good staple, is evaluated again with it, and may only get worse: a good
+ * outcome may stop being one, and a staple may turn out bad. A revocation is
+ * left as it is. Nothing is recorded or remembered (Ctx::quiet), so the store
+ * ends as it would without the setting. The signature budget is the caller's
+ * over again, so that what this spends takes nothing from the first
+ * evaluation. */
+static GCERT_Result refuse_keys(Ctx * c, size_t checked, CertState * states,
+    GCERT_RevocationOutcome * outcomes) {
+  const uint32_t spent = c->spent;
+  size_t i;
+  GCERT_Result r = GCERT_OK;
+
+  c->policy.refuse_p256_ca_keys = 1;
+  c->quiet = 1;
+  c->hook.crl_used = NULL;
+  c->spent = 0;
+  memset(c->spent_by, 0, sizeof c->spent_by);
+  for (i = 0; i < checked && r == GCERT_OK; i++) {
+    const GCERT_RevocationOutcome was = outcomes[i];
+    const CertState before = states[i];
+    GCERT_RevocationOutcome now;
+    if (was.status == GCERT_OUTCOME_REVOKED ||
+        (was.status != GCERT_OUTCOME_GOOD && was.staple_status == GCERT_STAPLE_NONE)) {
+      continue;
+    }
+    r = evaluate(c, i, &states[i], &now);
+    if (r != GCERT_OK) {
+      break;
+    }
+    if (was.status == GCERT_OUTCOME_GOOD && now.status != GCERT_OUTCOME_GOOD) {
+      outcomes[i] = now;
+      if (now.status == GCERT_OUTCOME_REVOKED) {
+        outcomes[i] = was;
+        outcomes[i].status = GCERT_OUTCOME_UNCHECKED;
+        outcomes[i].reason = GCERT_REVOCATION_SIGNER;
+      }
+    } else {
+      states[i] = before;
+      if (was.status == GCERT_OUTCOME_GOOD) {
+        outcomes[i].source = now.source;
+        if (now.expires < was.expires) {
+          outcomes[i].expires = now.expires;
+        }
+      }
+    }
+    /* A staple bad in either evaluation is bad. */
+    if (was.bad_staple || now.bad_staple) {
+      const GCERT_RevocationOutcome * from = was.bad_staple ? &was : &now;
+      outcomes[i].bad_staple = 1;
+      outcomes[i].staple_status = GCERT_STAPLE_BAD;
+      outcomes[i].staple_reason = from->staple_reason;
+      states[i].pending = NULL;
+      if (outcomes[i].status == GCERT_OUTCOME_UNCHECKED &&
+          outcomes[i].reason != GCERT_REVOCATION_LIMIT) {
+        outcomes[i].status = GCERT_OUTCOME_BAD_STAPLE;
+      }
+    }
+  }
+  c->spent += spent;
+  return r;
+}
+
 static GCERT_Result validate(const GCERT_RevocationCheck * in, const GCERT_Limits * lim) {
   size_t i;
   size_t j;
@@ -1572,6 +1638,7 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   if (in->policy != NULL) {
     c.policy = *in->policy;
   }
+  c.policy.refuse_p256_ca_keys = 0;  /* refuse_keys, once everything is decided */
   if (in->store != NULL) {
     (void)gcert_revstore_serve(in->store, &c.policy);  /* fails only without a store */
   }
@@ -1687,6 +1754,12 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
       continue;  /* none, or it could change nothing */
     }
     r = evaluate(&c, i, &states[i], &res->outcomes[i]);
+    if (r != GCERT_OK) {
+      goto fail;
+    }
+  }
+  if (in->policy != NULL && in->policy->refuse_p256_ca_keys) {
+    r = refuse_keys(&c, checked, states, res->outcomes);
     if (r != GCERT_OK) {
       goto fail;
     }

@@ -263,7 +263,6 @@ typedef struct Memo {
   int signer_outlived;              /* its path was valid at the list's thisUpdate, and is not now */
   int signer_fell;                  /* its own status is not good, nor that of another with its key */
   int signer_weak;                  /* what it revokes counts, and nothing else it says */
-  int signer_barred;                /* weak as the certificate's issuer with a refused key */
   const GCERT_X509 * signer_end;    /* the end of its path, or NULL when it needs none, */
   int signer_any;                   /* and whether that goes through any pool certificate */
   int signer_passed;                /* see find_signer */
@@ -333,6 +332,11 @@ typedef struct Ctx {
   const void ** clear;        /* the pool without a key (signer_path) */
   const GCERT_RevHook * hook; /* every signature verification, or NULL */
   GCERT_Result error;         /* GCERT_ERR_OOM or _INVALID: ends the check */
+  /* Nonzero: the second reading of a good answer under
+   * GCERT_RevocationPolicy::refuse_p256_ca_keys (strictly_good), in which no
+   * refused CA key signs anything or is a step of a path. */
+  int strict;
+  struct Ctx * base;          /* then, the first reading */
 } Ctx;
 
 /* What one certificate's check has gathered so far. */
@@ -644,21 +648,13 @@ static size_t may_vouch(const Ctx * c) {
   return c->wide ? c->opt->pool_count : c->vouch;
 }
 
-/* May a refused CA key not vouch here? Among those that may only revoke, and
- * in asking after such a one's own status, every key may speak: what comes of
- * it can only refuse (GCERT_RevocationPolicy::refuse_p256_ca_keys). */
-static int refusing(const Ctx * c) {
-  return c->p.refuse_p256_ca_keys && !c->wide;
-}
-
 /* Build the path from pool certificate @p k, which is not the anchor, to the
  * anchor as of @p at, through the first @p count certificates of the pool and
- * none with the key of CertPath::avoid, and with @p strict through no refused
+ * none with the key of CertPath::avoid, and when Ctx::strict through no refused
  * CA key. 1 with CertPath::issuer and the path;
  * 0 when there is none, CertPath::refused set when that is for want of a
  * verification, or with the error in @p c. */
-static int build_path(Ctx * c, size_t k, int64_t at, size_t count, int strict,
-    CertPath * way) {
+static int build_path(Ctx * c, size_t k, int64_t at, size_t count, CertPath * way) {
   const void * const * pool = c->opt->pool;
   GCERT_PolicyInputs inputs;
   GCERT_Chain chain;
@@ -707,7 +703,7 @@ static int build_path(Ctx * c, size_t k, int64_t at, size_t count, int strict,
   /* Through the hook, so that the path's verifications count against the
    * caller's budget and are remembered with the others. */
   memset(&inputs, 0, sizeof inputs);
-  inputs.refuse_p256_ca_keys = strict;
+  inputs.refuse_p256_ca_keys = c->strict;
   r = gcert_chain_build_sig(c->store, c->opt->pool[k], c->opt->pool_lens[k], pool,
       c->opt->pool_lens, count, at, 0, &inputs, &c->lim,
       c->hook != NULL ? c->hook->cert_sig : NULL,
@@ -770,8 +766,7 @@ static int path_as(Ctx * c, size_t k, int then, int64_t at, int wide, CertPath *
   way->from = at;
   way->refused = 0;
   for (i = 0; i < (then ? 3u : 1u) && c->error == GCERT_OK; i++) {
-    if (build_path(c, k, when[i], wide ? c->opt->pool_count : c->vouch,
-            refusing(c) && !wide, way)) {
+    if (build_path(c, k, when[i], wide ? c->opt->pool_count : c->vouch, way)) {
       way->found = 1;
       way->from = c->anchor.not_before;
       way->until = c->anchor.not_after;
@@ -796,9 +791,7 @@ static int path_as(Ctx * c, size_t k, int then, int64_t at, int wide, CertPath *
  * set when that is for want of a verification, or with the error in @p c. */
 static const CertPath * signer_path(Ctx * c, size_t k, const GCERT_X509 * cert, int any,
     int then, int64_t at, int * refusal) {
-  /* The two share what is remembered when they are built through the same
-   * certificates by the same rule. */
-  const int wide = any || (!refusing(c) && may_vouch(c) == c->opt->pool_count);
+  const int wide = any || may_vouch(c) == c->opt->pool_count;
   CertPath * way = &c->pool[k].way[wide][then];
   size_t i;
 
@@ -1204,6 +1197,33 @@ static int displaced(Ctx * c, size_t i, const GCERT_X509 * x, const GCERT_X509 *
 static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
     GCERT_Revocation * out, GCERT_RevUnread * left, int * doubted);
 
+static const Standing * signer_status(Ctx * c, size_t k, const GCERT_X509 * issuer, int wide);
+
+/* A CRL issuer stands in the strict reading only if it stands in the first one
+ * too. The strict reading does not take the word of a refused key, and that
+ * word may be that the CRL issuer is revoked: what the first reading found of
+ * it, both along the path it took and along the strict one (@p issuer), is
+ * what holds. */
+static void as_first_read(Ctx * base, size_t k, const GCERT_X509 * issuer, Standing * st) {
+  const Standing * first = &base->pool[k].standing[0];
+  int i;
+  if (pool_cert(base, k) == NULL) {
+    return;  /* it parsed for the caller, from the same bytes */
+  }
+  for (i = first->issuer != NULL ? 0 : 1; i < 2; i++) {
+    const Standing * b = i == 0 ? first : signer_status(base, k, issuer, 0);
+    if (st->status.status != GCERT_REVOCATION_GOOD) {
+      break;
+    }
+    if (b->status.status != GCERT_REVOCATION_GOOD) {
+      st->status = b->status;
+      st->unread = b->unread;
+    } else if (b->doubted) {
+      unusable(&st->status, GCERT_REVOCATION_SIGNER);
+    }
+  }
+}
+
 /* Step 7: the own revocation of CRL issuer @p k, whose path ended at @p issuer,
  * decided once per check, issuer and @p wide. A signer that may vouch is judged
  * by those that may, and a revocation by any other leaves it Standing::doubted.
@@ -1230,6 +1250,9 @@ static const Standing * signer_status(Ctx * c, size_t k, const GCERT_X509 * issu
         st->status.status = GCERT_REVOCATION_REVOKED;
         st->status.permanent = 1;  /* nothing left unread here lifts it */
       }
+    }
+    if (c->strict) {
+      as_first_read(c->base, k, issuer, st);
     }
   }
   return st;
@@ -1298,7 +1321,6 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
   int outlived = 0;
   int fell = 0;
   int weak = 0;
-  int barred = 0;
   const GCERT_X509 * end_of = NULL;
   int any_of = 0;
   int pass;
@@ -1316,12 +1338,12 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
       aki_fits(l, issuer)) {
     if (!may_sign_lists(issuer)) {
       own = GCERT_REVOCATION_CANNOT_SIGN;
+    } else if (gcert_ca_key_refused(issuer, c->strict)) {
+      own = GCERT_REVOCATION_KEY_REFUSED;
     } else if (displaced(c, i, issuer, cert, g)) {
       passed = 1;
     } else if (signed_by(c, i, issuer)) {
       *signer = issuer;
-      barred = gcert_ca_key_refused(issuer, refusing(c));
-      weak = barred;
     } else {
       refusal |= m->sig_refused;
       own = GCERT_REVOCATION_BAD_SIGNATURE;
@@ -1333,7 +1355,8 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
     const int then = pass & 1;
     const int any = pass >> 1;
     const size_t count = any ? c->opt->pool_count : may_vouch(c);
-    if ((then && !late) || (any && !may_revoke(c, i, cert))) {
+    /* One that may only revoke says nothing the strict reading asks. */
+    if ((then && !late) || (any && (c->strict || !may_revoke(c, i, cert)))) {
       continue;
     }
     for (k = 0; (*signer == NULL || fell) && c->error == GCERT_OK && k < count; k++) {
@@ -1344,13 +1367,11 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
           !aki_fits(l, &pc->x) || same_tbs(&pc->x, issuer) ||
           (!self_ok && same_tbs(&pc->x, cert)) || !may_sign_lists(&pc->x) ||
           (fell && !same_key(*signer, &pc->x)) ||
-          (!any && gcert_ca_key_refused(&pc->x, refusing(c)))) {
+          gcert_ca_key_refused(&pc->x, c->strict)) {
         continue;
       }
       if (is_anchor(c, k)) {
-        /* It needs no path, so it is read once: among those that may vouch,
-         * or, when its key is refused, among those that may only revoke. */
-        if (pass != (gcert_ca_key_refused(&pc->x, refusing(c)) ? 2 : 0)) {
+        if (pass != 0) {
           continue;
         }
       } else {
@@ -1397,7 +1418,6 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
   m->signer_outlived = outlived;
   m->signer_fell = fell;
   m->signer_weak = weak;
-  m->signer_barred = barred;
   m->signer_issuer = issuer;
   m->signer_cert = cert;
   m->signer_wide = c->wide;
@@ -1694,8 +1714,7 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   if (hit == NULL && (weak || (depth == 0 && pool_at >= 0 &&
           own_key(signer, cert, at->dp.crl_issuer != NULL)))) {
     /* Whoever has @p cert's key would say so, the certificate revoked or not. */
-    failed(g, c->memo[i].signer_barred ? GCERT_REVOCATION_KEY_REFUSED : GCERT_REVOCATION_SIGNER,
-        l, &c->p, NULL, 0);
+    failed(g, GCERT_REVOCATION_SIGNER, l, &c->p, NULL, 0);
     return;
   }
   if (!rescued || hit != NULL) {
@@ -2080,6 +2099,96 @@ static void ctx_free(Ctx * c, void * p) {
   }
 }
 
+/* Allocate what one reading of the candidates needs, its other members set. */
+static GCERT_Result ctx_open(Ctx * c) {
+  GCERT_Result r = GCERT_OK;
+  if (c->count != 0) {
+    c->memo = (Memo *)c->alloc->calloc_fn(c->alloc->ctx, c->count, sizeof *c->memo);
+    c->rows = (Row *)c->alloc->calloc_fn(c->alloc->ctx, c->count, sizeof *c->rows);
+    c->places = (Place *)c->alloc->calloc_fn(c->alloc->ctx, c->count, sizeof *c->places);
+    r = c->memo == NULL || c->rows == NULL || c->places == NULL ? GCERT_ERR_OOM : arrange(c);
+  }
+  if (r == GCERT_OK && c->opt->pool_count != 0) {
+    c->pool = (PoolCert *)c->alloc->calloc_fn(c->alloc->ctx, c->opt->pool_count, sizeof *c->pool);
+    if (c->pool == NULL) {
+      r = GCERT_ERR_OOM;
+    }
+  }
+  return r;
+}
+
+static void ctx_close(Ctx * c) {
+  ctx_free(c, c->wins);
+  ctx_free(c, c->clear);
+  ctx_free(c, c->pool);
+  ctx_free(c, c->places);
+  ctx_free(c, c->rows);
+  ctx_free(c, c->memo);
+  gcert_trust_free(c->store);
+}
+
+/* GCERT_RevocationPolicy::refuse_p256_ca_keys, applied to @p out, which
+ * @p first read as good: it stays good when the candidates still say so with no
+ * refused CA key signing anything or standing on a path, and is otherwise
+ * unusable for what that reading says. It is never made revoked, and the hook
+ * is told nothing, so that the setting changes neither a revocation nor what
+ * the caller records. @p left, as the first reading left it, gains what this
+ * one left unread. */
+static GCERT_Result strictly_good(Ctx * first, const GCERT_X509 * cert,
+    const GCERT_X509 * issuer, GCERT_Revocation * out, GCERT_RevUnread * left) {
+  Ctx c;
+  GCERT_RevHook quiet;
+  GCERT_Revocation again;
+  GCERT_RevUnread of_again;
+  GCERT_Result r;
+  int doubted = 0;
+
+  memset(&c, 0, sizeof c);
+  c.crls = first->crls;
+  c.count = first->count;
+  c.opt = first->opt;
+  c.p = first->p;
+  c.lim = first->lim;
+  c.alloc = first->alloc;
+  c.now = first->now;
+  c.vouch = first->vouch;
+  c.strict = 1;
+  c.base = first;
+  c.error = GCERT_OK;
+  if (first->hook != NULL) {
+    quiet = *first->hook;
+    quiet.crl_used = NULL;
+    quiet.standing = NULL;
+    c.hook = &quiet;
+    first->hook = &quiet;  /* as_first_read may ask more of it */
+  }
+  memset(&of_again, 0, sizeof of_again);
+  unusable(&again, GCERT_REVOCATION_MALFORMED);
+  r = ctx_open(&c);
+  if (r == GCERT_OK) {
+    r = run(&c, cert, issuer, 0, &again, &of_again, &doubted);
+  }
+  ctx_close(&c);
+  if (r == GCERT_OK) {
+    r = first->error;
+  }
+  left->other |= of_again.other;
+  left->revocation |= of_again.revocation;
+  left->deferred |= of_again.deferred;
+  if (r != GCERT_OK) {
+    unusable(out, GCERT_REVOCATION_MALFORMED);
+  } else if (again.status == GCERT_REVOCATION_GOOD) {
+    if (again.expires < out->expires) {
+      out->expires = again.expires;
+    }
+  } else if (again.status == GCERT_REVOCATION_UNUSABLE) {
+    *out = again;
+  } else {
+    unusable(out, GCERT_REVOCATION_SIGNER);
+  }
+  return r;
+}
+
 GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * issuer,
     const GCERT_CrlCandidate * crls, size_t count, const GCERT_CrlOptions * opt,
     int64_t now, const GCERT_RevHook * hook, GCERT_Revocation * out) {
@@ -2142,30 +2251,15 @@ GCERT_Result gcert_crl_check_hook(const GCERT_X509 * cert, const GCERT_X509 * is
     unusable(out, GCERT_REVOCATION_WRONG_ISSUER);
     return GCERT_OK;
   }
-  r = GCERT_OK;
-  if (count != 0) {
-    c.memo = (Memo *)c.alloc->calloc_fn(c.alloc->ctx, count, sizeof *c.memo);
-    c.rows = (Row *)c.alloc->calloc_fn(c.alloc->ctx, count, sizeof *c.rows);
-    c.places = (Place *)c.alloc->calloc_fn(c.alloc->ctx, count, sizeof *c.places);
-    r = c.memo == NULL || c.rows == NULL || c.places == NULL ? GCERT_ERR_OOM : arrange(&c);
-  }
-  if (r == GCERT_OK && opt->pool_count != 0) {
-    c.pool = (PoolCert *)c.alloc->calloc_fn(c.alloc->ctx, opt->pool_count, sizeof *c.pool);
-    if (c.pool == NULL) {
-      r = GCERT_ERR_OOM;
+  r = ctx_open(&c);
+  if (r == GCERT_OK) {
+    GCERT_RevUnread * to = hook != NULL && hook->unread != NULL ? hook->unread : &left;
+    r = run(&c, cert, issuer, 0, out, to, &doubted);
+    if (r == GCERT_OK && c.p.refuse_p256_ca_keys && out->status == GCERT_REVOCATION_GOOD) {
+      r = strictly_good(&c, cert, issuer, out, to);
     }
   }
-  if (r == GCERT_OK) {
-    r = run(&c, cert, issuer, 0, out, hook != NULL && hook->unread != NULL ? hook->unread : &left,
-        &doubted);
-  }
-  ctx_free(&c, c.wins);
-  ctx_free(&c, c.clear);
-  ctx_free(&c, c.pool);
-  ctx_free(&c, c.places);
-  ctx_free(&c, c.rows);
-  ctx_free(&c, c.memo);
-  gcert_trust_free(c.store);
+  ctx_close(&c);
   return r;
 }
 /* The digest an OCSP CertID names, by its GSEC_HMAC_* id. */
