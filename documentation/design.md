@@ -196,8 +196,10 @@ and no more: an answer the setting takes away is not asked for again.
   delegated responder's own CRL check is made the same two ways.
 
 `GCERT_REVOCATION_KEY_REFUSED` is the reason when the certificate's issuer's
-key is what fails; a CRL issuer off the path reports
-`GCERT_REVOCATION_SIGNER`, as any signer that does not stand. Under soft fail
+key is what fails, and when the second reading runs out of its budget, which it
+can with no P-256 key anywhere (a bound enough for a first reading that had
+verifications from the store can be too small for it). A CRL issuer off the
+path reports `GCERT_REVOCATION_SIGNER`, as any signer that does not stand. Under soft fail
 an unchecked certificate is accepted, this setting's included; a bad staple is
 not.
 

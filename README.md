@@ -231,7 +231,9 @@ There is a small program for each format in [`examples/`](examples).
   and OCSP answers. To prefer a chain without one and still take what there is,
   set `avoid_p256_ca_keys` in `GCERT_PolicyInputs`; set it beside the refusal
   too if a cross-certified CA should be found by its other path, since refusing
-  alone judges the first path found.
+  alone judges the first path found. When the preference picks another path,
+  that path is the one you check for revocation, so a revocation of a
+  certificate that is only on the first is not seen.
 - **Host names must be ASCII,** so convert an international name to its `xn--`
   form first. A wildcard matches exactly one label. There is no list of public
   suffixes, so a certificate for `*.co.uk` matches `a.co.uk`.

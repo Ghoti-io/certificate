@@ -175,7 +175,9 @@ typedef struct GCERT_RevocationPolicy {
    * check from a store pays for them each time. Running out of it takes the
    * answer away (::GCERT_REVOCATION_KEY_REFUSED, never
    * ::GCERT_REVOCATION_LIMIT), and a larger max_revocation_checks gives it
-   * more.
+   * more. That can happen with no P-256 key anywhere: a bound that was enough
+   * for the first reading, which had verifications from the store, can be too
+   * small for the second.
    *
    * It does not refuse a certification path: that is
    * ::GCERT_PolicyInputs::refuse_p256_ca_keys, at validation. A caller that
