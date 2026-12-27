@@ -151,23 +151,31 @@ typedef struct GCERT_RevocationPolicy {
    * caller's authority. The key of the certificate asked about is not looked
    * at.
    *
-   * **It takes good answers away and changes nothing else.** Every check is
-   * made as without this setting: which lists and signers are read, how a CRL
-   * issuer stands, what is revoked and with what, and what
-   * ::gcert_revocation_check_path records in the store. An answer that came
-   * out good is then asked for again with no refused key signing anything or
-   * standing on a path, and a CRL issuer relied on then has to stand in both
-   * readings. When that reading does not say good the answer is unusable,
+   * **It takes good answers away and changes nothing else.** The check is
+   * first made in full as without this setting. An answer that came out good
+   * is then asked for again with no refused key signing anything or standing
+   * on a path, and a CRL issuer relied on then has to stand in both readings.
+   * When that reading does not say good the answer is unusable:
    * ::GCERT_REVOCATION_KEY_REFUSED where the certificate's issuer's key is the
-   * reason and otherwise as that reading found it
-   * (::GCERT_REVOCATION_SIGNER for a CRL issuer that does not serve). So
-   * turning the setting on never turns a refusal into an acceptance. Under
+   * reason, and otherwise as that reading found it
+   * (::GCERT_REVOCATION_SIGNER for a CRL issuer that does not serve). A staple
+   * it does not show to be usable without such a key is unsatisfactory, which
+   * soft fail refuses too (::GCERT_PATH_BAD_STAPLE). So turning the setting on
+   * never turns a refusal into an acceptance. Under
    * GCERT_RevocationPolicy::soft_fail an answer taken away is unchecked, and
    * so accepted: a caller that means the setting to refuse does not fail soft.
    *
-   * In ::gcert_revocation_check_path the second reading has a budget of its
-   * own, as large as GCERT_RevocationCheck::max_revocation_checks, so that a
-   * check may spend twice that.
+   * In ::gcert_revocation_check_path, GCERT_RevocationResult::checks, the
+   * targets and what goes into the store are those of the check without the
+   * setting, and GCERT_RevocationResult::unrefused_outcomes and
+   * ::unrefused_verdict say what it came to. So an answer the setting takes
+   * away is not fetched again. **The second reading costs** up to
+   * GCERT_RevocationCheck::max_revocation_checks verifications more, on a
+   * budget of its own that is counted nowhere; it remembers none of them, so a
+   * check from a store pays for them each time. Running out of it takes the
+   * answer away (::GCERT_REVOCATION_KEY_REFUSED, never
+   * ::GCERT_REVOCATION_LIMIT), and a larger max_revocation_checks gives it
+   * more.
    *
    * It does not refuse a certification path: that is
    * ::GCERT_PolicyInputs::refuse_p256_ca_keys, at validation. A caller that
@@ -1499,6 +1507,16 @@ typedef struct GCERT_RevocationResult {
   size_t target_count;
   uint32_t checks;                          ///< Signature verifications this check spent.
   size_t not_stored;                        ///< Fetched answers that passed and that the store did not take, for want of room or of memory: they counted in this check, and the next will not have them. The first is what GCERT_RevocationStoreStats::lost counts.
+  /**
+   * The verdict and the outcomes without
+   * GCERT_RevocationPolicy::refuse_p256_ca_keys, which is what @p checks and
+   * @p targets belong to; @p unrefused_outcomes has @p outcome_count entries.
+   * Without the setting they are @p verdict and @p outcomes themselves. A
+   * caller that suspends for a fetch decides on these, and then refuses what
+   * @p verdict refuses.
+   */
+  GCERT_PathVerdict unrefused_verdict;
+  const GCERT_RevocationOutcome * unrefused_outcomes; ///< See @p unrefused_verdict.
 } GCERT_RevocationResult;
 
 /**

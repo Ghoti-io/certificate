@@ -107,10 +107,10 @@ const GCERT_Crl * gcert_reventry_crl(const GCERT_RevEntry * e);
 const GCERT_CrlIndex * gcert_reventry_index(const GCERT_RevEntry * e);
 const GCERT_Ocsp * gcert_reventry_ocsp(const GCERT_RevEntry * e);
 
-/* gcert_revstore_memo_get without what it does to the store on finding a
- * list's key: for a reading that must leave the store as it was. */
-int gcert_revstore_memo_peek(GCERT_RevocationStore * store, GCERT_RevEntry * e,
-    const unsigned char key[32], int * ok);
+/* Copy out up to @p max of what is remembered of @p e's signature, for a
+ * reading that is cut off from the store. How many. */
+size_t gcert_revstore_memo_copy(GCERT_RevocationStore * store, const GCERT_RevEntry * e,
+    unsigned char (*keys)[32], int * ok, size_t max);
 
 /* What a verification of @p e's signature by the key whose SubjectPublicKeyInfo
  * hashes to @p key (SHA-256) found: 1 and *ok when remembered, 0 when not. A

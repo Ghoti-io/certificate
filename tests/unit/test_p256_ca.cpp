@@ -4,8 +4,9 @@
  * GCERT_PolicyInputs::refuse_p256_ca_keys and
  * GCERT_RevocationPolicy::refuse_p256_ca_keys: off, P-256 CA keys are taken
  * as any other; on, a path with one is refused wherever in it the key stands,
- * the chain build goes round it, and what such a key says good about
- * revocation is not believed. Turning it on only ever takes away.
+ * and what such a key says good about revocation is not believed. Turning it
+ * on only ever takes away. avoid_p256_ca_keys chooses among paths, and with
+ * both set a path without such a key is looked for.
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -14,6 +15,7 @@
 #include "ocsp_build.h"
 #include "crl_build.h"
 #include "p256_compare.h"
+#include "../../src/revocation/refuse_int.h"
 
 #include <cstdint>
 #include <cstring>
@@ -176,7 +178,9 @@ TEST(P256CaChain, APathWithOneIsNotFound) {
   EXPECT_EQ(b.chain.failure, GCERT_CHAIN_REJECTED);
 }
 
-/* One intermediate cross-certified by two roots, the P-256 root first. */
+/* One intermediate cross-certified by two roots, the P-256 root first.
+ * Refusing alone judges the path the search finds; with the preference too the
+ * other one is found. */
 TEST(P256CaChain, GoesRoundToTheOtherRoot) {
   Bytes old_root = ca("old", "old", k256, k256);
   Bytes new_root = ca("new", "new", k384, k384);
@@ -187,41 +191,60 @@ TEST(P256CaChain, GoesRoundToTheOtherRoot) {
   ASSERT_EQ(b.result, GCERT_OK);
   EXPECT_EQ(b.chain.anchor, 0u);
   b = build(leaf, {old_root, new_root}, {from_old, from_new}, true);
+  EXPECT_EQ(b.result, GCERT_ERR_MISMATCH);
+  EXPECT_EQ(b.chain.failure, GCERT_CHAIN_REJECTED);
+  b = build(leaf, {old_root, new_root}, {from_old, from_new}, true, 0, true);
   ASSERT_EQ(b.result, GCERT_OK);
   EXPECT_EQ(b.chain.anchor, 1u);
   ASSERT_EQ(b.chain.mid_count, 1u);
   EXPECT_EQ(b.chain.mid[0], 1u);
 }
 
-/* What is passed over costs the one attempt its signature would have, so three
- * of them and then the good one take three more than the good one alone (two
- * signatures and one path validation). */
+/* In the search for a path without such a key, what is passed over costs the
+ * one attempt its signature would have. The plain search here takes the first
+ * path, under the P-256 root, and never reaches the three candidates that the
+ * second search passes over. That search's bound is its own: passing it
+ * refuses, or leaves the first path, and is not reported. */
 TEST(P256CaChain, PoolCandidatesPassedOverCostOneAttempt) {
-  Bytes root = ca("root", "root", k384, k384);
+  std::vector<Bytes> anchors = {ca("root", "root", k384, k384), ca("root", "root", k256, k256)};
+  Bytes under_p256 = ca("int", "root", k384b, k256, 1);
   Bytes good = ca("int", "root", k384b, k384, 9);
-  std::vector<Bytes> pool = {ca("int", "root", k256, k384, 2), ca("int", "root", k256b, k384, 3),
-      ca("int", "root", k256c, k384, 4), good};
+  std::vector<Bytes> pool = {under_p256, ca("int", "root", k256, k384, 2),
+      ca("int", "root", k256b, k384, 3), ca("int", "root", k256c, k384, 4), good};
   Bytes leaf = ee("int", k384c, k384b);
-  Built b = build(leaf, {root}, pool, true, 6);
+  /* The first: its signature, one anchor that did not sign it, the other and
+   * the path's validation. */
+  ASSERT_EQ(build(leaf, anchors, pool, false, 4).result, GCERT_OK);
+  Built b = build(leaf, anchors, pool, false, 9, true);
   ASSERT_EQ(b.result, GCERT_OK);
-  EXPECT_EQ(b.chain.mid[0], 3u);
-  EXPECT_EQ(build(leaf, {root}, pool, true, 5).result, GCERT_ERR_LIMIT);
+  EXPECT_EQ(b.chain.mid[0], 4u);
+  b = build(leaf, anchors, pool, false, 8, true);
+  ASSERT_EQ(b.result, GCERT_OK);
+  EXPECT_EQ(b.chain.mid[0], 0u);
+  b = build(leaf, anchors, pool, true, 8, true);
+  EXPECT_EQ(b.result, GCERT_ERR_MISMATCH);
+  EXPECT_EQ(b.chain.failure, GCERT_CHAIN_REJECTED);
 }
 
 /* A refused anchor costs the same one attempt. */
 TEST(P256CaChain, AnchorsPassedOverCostOneAttempt) {
   std::vector<Bytes> anchors = {ca("root", "root", k256, k256), ca("root", "root", k256b, k256b),
       ca("root", "root", k256c, k256c), ca("root", "root", k384, k384)};
-  Bytes mid = ca("int", "root", k384b, k384);
+  std::vector<Bytes> pool = {ca("int", "root", k384b, k256, 1),
+      ca("int", "root", k384b, k384, 9)};
   Bytes leaf = ee("int", k384c, k384b);
-  Built b = build(leaf, anchors, {mid}, true, 6);
+  ASSERT_EQ(build(leaf, anchors, pool, false, 3).result, GCERT_OK);
+  Built b = build(leaf, anchors, pool, false, 11, true);
   ASSERT_EQ(b.result, GCERT_OK);
+  EXPECT_EQ(b.chain.mid[0], 1u);
   EXPECT_EQ(b.chain.anchor, 3u);
-  EXPECT_EQ(build(leaf, anchors, {mid}, true, 5).result, GCERT_ERR_LIMIT);
+  b = build(leaf, anchors, pool, false, 10, true);
+  ASSERT_EQ(b.result, GCERT_OK);
+  EXPECT_EQ(b.chain.mid[0], 0u);
 }
 
-/* At no bound does refusing find a path that the search without it does not:
- * candidates that sign, candidates that do not, and refused anchors. */
+/* At no bound does either setting find a path that the search without it does
+ * not: candidates that sign, candidates that do not, and refused anchors. */
 TEST(P256CaChain, NoBoundOnAttemptsLetsRefusingFindMore) {
   std::vector<Bytes> anchors = {ca("root", "root", k256, k256), ca("root", "root", k384, k384)};
   std::vector<Bytes> pool = {
@@ -236,13 +259,46 @@ TEST(P256CaChain, NoBoundOnAttemptsLetsRefusingFindMore) {
   for (uint32_t attempts = 1; attempts <= 12; attempts++) {
     SCOPED_TRACE(attempts);
     const GCERT_Result off = build(leaf, anchors, pool, false, attempts).result;
-    const GCERT_Result on = build(leaf, anchors, pool, true, attempts).result;
+    const GCERT_Result on = build(leaf, anchors, pool, true, attempts, true).result;
     if (on == GCERT_OK) {
       EXPECT_EQ(off, GCERT_OK);
       both++;
     }
   }
   EXPECT_GT(both, 0u);
+}
+
+/* A P-256 candidate with an expensive subtree that leads nowhere, tried before
+ * the one good path. Passing it over costs far less than searching under it,
+ * so a search that refuses as it goes gets to the good path at bounds where the
+ * plain search does not. Neither setting may. */
+TEST(P256CaChain, ARefusedSubtreeDoesNotFreeAttempts) {
+  Bytes root = ca("root", "root", k384, k384);
+  std::vector<Bytes> pool = {
+      ca("int", "y", k384b, k256b, 2),   /* signed by y, a P-256 CA */
+      ca("y", "z", k256b, k384c, 3),
+  };
+  for (unsigned serial = 10; serial < 17; serial++) {
+    pool.push_back(ca("z", "nowhere", k384c, k384d, serial));
+  }
+  pool.push_back(ca("int", "root", k384b, k384, 4));
+  Bytes leaf = ee("int", k384d, k384b);
+  size_t limited = 0;
+  size_t found = 0;
+  for (uint32_t attempts = 1; attempts <= 40; attempts++) {
+    SCOPED_TRACE(attempts);
+    const Built off = build(leaf, {root}, pool, false, attempts);
+    limited += off.result == GCERT_ERR_LIMIT;
+    found += off.result == GCERT_OK;
+    for (bool refuse : {false, true}) {
+      const Built on = build(leaf, {root}, pool, refuse, attempts, true);
+      EXPECT_EQ(on.result, off.result);
+      EXPECT_EQ(on.chain.failure, off.chain.failure);
+    }
+    EXPECT_EQ(build(leaf, {root}, pool, true, attempts).result, off.result);
+  }
+  EXPECT_GT(limited, 0u);
+  EXPECT_GT(found, 0u);
 }
 
 /* --- The preference ------------------------------------------------------- */
@@ -344,8 +400,9 @@ GCERT_Revocation crl_check(const Bytes & cert, const Bytes & issuer,
 }
 
 Bytes list_of(const std::string & issuer, const Key & signer,
-    const std::vector<unsigned> & revoked = {}) {
+    const std::vector<unsigned> & revoked = {}, int64_t good_for = pki::kDay) {
   crlb::Crl c;
+  c.next_update = kNow + good_for;
   c.issuer = pki::name(issuer);
   c.signer = signer;
   for (unsigned s : revoked) {
@@ -487,8 +544,8 @@ struct Indirect {
   bool through_mid = false;
   Bytes root, ca_cert, mid, signer, leaf;
 
-  Indirect(const Key & r, const Key & s, const Key * m = nullptr)
-      : root_key(r), ca_key(k384d), mid_key(m != nullptr ? *m : r), signer_key(s),
+  Indirect(const Key & r, const Key & s, const Key * m = nullptr, const Key & c = k384d)
+      : root_key(r), ca_key(c), mid_key(m != nullptr ? *m : r), signer_key(s),
         through_mid(m != nullptr) {
     root = ca("root", "root", root_key, root_key);
     ca_cert = ca("ca", "root", ca_key, root_key, 2);
@@ -501,8 +558,12 @@ struct Indirect {
     leaf = ee("ca", kEd, ca_key, 5, {crlb::cdp_extension({dp})});
   }
 
+  /* How long after the check the signer's list says it is good. */
+  int64_t list_for = pki::kDay;
+
   Bytes list(bool revoke) const {
     crlb::Crl c;
+    c.next_update = kNow + list_for;
     c.issuer = pki::name("signer");
     c.signer = signer_key;
     crlb::Idp idp;
@@ -717,6 +778,7 @@ namespace {
 /* One check of a whole path, with fetched lists. */
 struct Whole {
   GCERT_RevocationResult * out = nullptr;
+  uint32_t max_checks = 0;
   ~Whole() { gcert_revocation_result_free(out); }
   void go(const std::vector<Bytes> & certs, const std::vector<Bytes> & lists,
       const std::vector<Bytes> & pool, const std::vector<std::pair<size_t, Bytes>> & staples,
@@ -756,6 +818,7 @@ struct Whole {
     in.policy = &p;
     in.store = store;
     in.scope = GCERT_SCOPE_PATH;
+    in.max_revocation_checks = max_checks;
     gcert_revocation_result_free(out);
     out = nullptr;
     ASSERT_EQ(gcert_revocation_check_path(&in, now, &out), GCERT_OK);
@@ -991,6 +1054,257 @@ TEST(P256CaRevPath, SweepOfCrlIssuerTopologies) {
   EXPECT_GT(compared, 1000u);
   EXPECT_GT(downgraded, 100u);
   EXPECT_GT(revoked, 100u);
+}
+
+/* --- What the setting may make of an outcome ------------------------------- */
+
+namespace {
+
+GCERT_RevocationOutcome outcome(GCERT_OutcomeStatus status, GCERT_EvidenceSource source,
+    int64_t expires, const unsigned char * who = nullptr) {
+  GCERT_RevocationOutcome o;
+  std::memset(&o, 0, sizeof o);
+  o.status = status;
+  o.source = source;
+  o.expires = expires;
+  o.reason_code = GCERT_REVOCATION_NO_REASON;
+  o.responder = who;
+  o.responder_len = who != nullptr ? 1 : 0;
+  return o;
+}
+
+GCERT_RevocationOutcome merged(const GCERT_RevocationOutcome & plain,
+    const GCERT_RevocationOutcome & strict) {
+  GCERT_RevocationOutcome out;
+  gcert_refuse_merge(&plain, &strict, &out);
+  return out;
+}
+
+const unsigned char kOne[] = {1};
+const unsigned char kTwo[] = {2};
+
+} /* namespace */
+
+/* Good twice: the second reading's source with its own responder, and the
+ * earlier expiry of the two. */
+TEST(P256CaMerge, TheEarlierExpiryAndOneSource) {
+  const auto plain = outcome(GCERT_OUTCOME_GOOD, GCERT_SOURCE_STORE, 100, kOne);
+  const auto early = outcome(GCERT_OUTCOME_GOOD, GCERT_SOURCE_STAPLE, 50);
+  GCERT_RevocationOutcome o = merged(plain, early);
+  EXPECT_EQ(o.status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(o.expires, 50);
+  EXPECT_EQ(o.source, GCERT_SOURCE_STAPLE);
+  EXPECT_EQ(o.responder, nullptr);
+  EXPECT_EQ(o.responder_len, 0u);
+  const auto late = outcome(GCERT_OUTCOME_GOOD, GCERT_SOURCE_FETCHED, 200, kTwo);
+  o = merged(plain, late);
+  EXPECT_EQ(o.expires, 100);
+  EXPECT_EQ(o.source, GCERT_SOURCE_FETCHED);
+  EXPECT_EQ(o.responder, kTwo);
+}
+
+/* Whatever else the second reading says of a good answer takes it away, and
+ * makes no revocation. */
+TEST(P256CaMerge, ARevocationInTheSecondReadingOnlyTakesAway) {
+  const auto plain = outcome(GCERT_OUTCOME_GOOD, GCERT_SOURCE_STORE, 100);
+  auto strict = outcome(GCERT_OUTCOME_REVOKED, GCERT_SOURCE_STORE, 90);
+  strict.revoked_at = 7;
+  strict.reason_code = 1;
+  const GCERT_RevocationOutcome o = merged(plain, strict);
+  EXPECT_EQ(o.status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(o.reason, GCERT_REVOCATION_SIGNER);
+  EXPECT_EQ(o.revoked_at, 0);
+  EXPECT_EQ(o.reason_code, GCERT_REVOCATION_NO_REASON);
+}
+
+/* The second reading's budget is not the check's, and is not reported as it. */
+TEST(P256CaMerge, ItsBoundIsNotTheChecks) {
+  const auto plain = outcome(GCERT_OUTCOME_GOOD, GCERT_SOURCE_STORE, 100);
+  auto strict = outcome(GCERT_OUTCOME_UNCHECKED, GCERT_SOURCE_NONE, 0);
+  strict.reason = GCERT_REVOCATION_LIMIT;
+  strict.unread = GCERT_UNREAD_REVOCATION;
+  const GCERT_RevocationOutcome o = merged(plain, strict);
+  EXPECT_EQ(o.status, GCERT_OUTCOME_UNCHECKED);
+  EXPECT_EQ(o.reason, GCERT_REVOCATION_KEY_REFUSED);
+  EXPECT_EQ(o.unread, GCERT_UNREAD_NONE);
+}
+
+TEST(P256CaMerge, AStapleOnlyTurnsBad) {
+  auto plain = outcome(GCERT_OUTCOME_GOOD, GCERT_SOURCE_STORE, 100);
+  plain.staple_status = GCERT_STAPLE_USABLE;
+  auto strict = plain;
+  strict.bad_staple = 1;
+  strict.staple_status = GCERT_STAPLE_BAD;
+  strict.staple_reason = GCERT_REVOCATION_BAD_SIGNATURE;
+  GCERT_RevocationOutcome o = merged(plain, strict);
+  EXPECT_EQ(o.status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(o.bad_staple, 1);
+  EXPECT_EQ(o.staple_status, GCERT_STAPLE_BAD);
+  EXPECT_EQ(o.staple_reason, GCERT_REVOCATION_BAD_SIGNATURE);
+  /* One it could not judge is not shown to be usable. */
+  strict = plain;
+  strict.staple_status = GCERT_STAPLE_UNJUDGED;
+  o = merged(plain, strict);
+  EXPECT_EQ(o.bad_staple, 1);
+  EXPECT_EQ(o.staple_reason, GCERT_REVOCATION_KEY_REFUSED);
+  /* A bad one stays as it was found, and nothing is made of a revocation. */
+  auto bad = plain;
+  bad.bad_staple = 1;
+  bad.staple_status = GCERT_STAPLE_BAD;
+  bad.staple_reason = GCERT_REVOCATION_STALE;
+  o = merged(bad, plain);
+  EXPECT_EQ(o.bad_staple, 1);
+  EXPECT_EQ(o.staple_reason, GCERT_REVOCATION_STALE);
+  const auto revoked = outcome(GCERT_OUTCOME_REVOKED, GCERT_SOURCE_STORE, 100);
+  o = merged(revoked, outcome(GCERT_OUTCOME_GOOD, GCERT_SOURCE_STAPLE, 5));
+  EXPECT_EQ(o.status, GCERT_OUTCOME_REVOKED);
+  EXPECT_EQ(o.expires, 100);
+}
+
+/* --- The same through the path check --------------------------------------- */
+
+namespace {
+
+/* The check without and with the setting, over two stores given the same. */
+struct Both {
+  Whole off;
+  Whole on;
+  GCERT_RevocationStore * stores[2] = {nullptr, nullptr};
+  Both() {
+    for (GCERT_RevocationStore *& s : stores) {
+      EXPECT_EQ(gcert_revstore_new(nullptr, nullptr, &s), GCERT_OK);
+    }
+  }
+  ~Both() {
+    for (GCERT_RevocationStore * s : stores) {
+      gcert_revstore_free(s);
+    }
+  }
+  void go(const std::vector<Bytes> & certs, const std::vector<Bytes> & lists,
+      const std::vector<Bytes> & pool, const std::vector<std::pair<size_t, Bytes>> & staples,
+      uint32_t max_checks = 0, int64_t now = kNow) {
+    off.max_checks = max_checks;
+    on.max_checks = max_checks;
+    off.go(certs, lists, pool, staples, false, false, now, stores[0]);
+    on.go(certs, lists, pool, staples, true, false, now, stores[1]);
+    ASSERT_NE(off.out, nullptr);
+    ASSERT_NE(on.out, nullptr);
+    p256cmp::outcomes(*off.out, *on.out);
+    EXPECT_TRUE(p256cmp::same_stores(stores[0], stores[1]));
+  }
+};
+
+} /* namespace */
+
+/* The list of a P-256 CRL issuer is good for longer than the CA's own staple.
+ * With the setting the answer lasts as long as what it can rest on. */
+TEST(P256CaRevPath, TheExpiryIsOfWhatItRestsOn) {
+  Indirect w(k384, k256);
+  w.list_for = 2 * pki::kDay;
+  Both b;
+  /* The CRL issuer's own status is from the root's list, which bounds it. */
+  b.go({w.leaf, w.ca_cert, w.root},
+      {w.list(false), list_of("root", w.root_key, {}, 3 * pki::kDay)}, {w.signer},
+      {{0, response(w.ca_cert, w.leaf, w.ca_key, false)}});
+  EXPECT_EQ(b.off.out->verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(b.on.out->verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(b.off.out->outcomes[0].source, GCERT_SOURCE_FETCHED);
+  EXPECT_EQ(b.on.out->outcomes[0].source, GCERT_SOURCE_STAPLE);
+  EXPECT_LT(b.on.out->outcomes[0].expires, b.off.out->outcomes[0].expires);
+}
+
+/* The leaf is good by a CRL issuer with no P-256 key, and its staple is the
+ * P-256 CA's: the certificate is good and the staple is not. */
+TEST(P256CaRevPath, AStapleBadOnlyWithTheSetting) {
+  Indirect w(k384, k384b, nullptr, k256);
+  Both b;
+  b.go({w.leaf, w.ca_cert, w.root}, w.lists(false), {w.signer},
+      {{0, response(w.ca_cert, w.leaf, w.ca_key, false)}});
+  EXPECT_EQ(b.off.out->verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(b.on.out->verdict, GCERT_PATH_BAD_STAPLE);
+  EXPECT_EQ(b.on.out->outcomes[0].status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(b.on.out->outcomes[0].bad_staple, 1);
+}
+
+/* At every budget the check without the setting is what it was, count and all;
+ * and at the count it needed, the second reading has as much again: here it
+ * takes the CRL issuer's other path, which is a verification of its own. */
+TEST(P256CaRevPath, TheSecondReadingHasItsOwnBudget) {
+  Indirect w(k384, k384b, &k256);
+  Bytes direct = pki::raw_cert(pki::name("signer"), pki::name("root"), w.signer_key, w.root_key,
+      {crlb::ku_extension(crlb::kKuCrlSign)}, 6);
+  const std::vector<Bytes> certs = {w.leaf, w.ca_cert, w.root};
+  const std::vector<Bytes> pool = {w.signer, w.mid, direct};
+  uint32_t needed = 0;
+  {
+    Both b;
+    b.go(certs, w.lists(false), pool, {});
+    ASSERT_EQ(b.off.out->verdict, GCERT_PATH_CHECKED);
+    EXPECT_EQ(b.on.out->verdict, GCERT_PATH_CHECKED);
+    needed = b.off.out->checks;
+  }
+  ASSERT_GT(needed, 0u);
+  for (uint32_t max = 1; max <= needed + 2; max++) {
+    SCOPED_TRACE(max);
+    Both b;
+    b.go(certs, w.lists(false), pool, {}, max);
+    if (max >= needed) {
+      EXPECT_EQ(b.on.out->verdict, GCERT_PATH_CHECKED);
+    }
+    for (size_t i = 0; i < b.on.out->outcome_count; i++) {
+      if (b.off.out->outcomes[i].status == GCERT_OUTCOME_GOOD) {
+        EXPECT_NE(b.on.out->outcomes[i].reason, GCERT_REVOCATION_LIMIT);
+      }
+    }
+  }
+}
+
+/* A second look from a store that remembers every signature spends nothing
+ * without the setting, and with it takes what the store remembers along. */
+TEST(P256CaRevPath, TheSecondReadingReadsWhatTheStoreRemembers) {
+  Indirect w(k384, k384b);
+  const std::vector<Bytes> certs = {w.leaf, w.ca_cert, w.root};
+  Both b;
+  b.go(certs, w.lists(false), {w.signer}, {});
+  EXPECT_EQ(b.on.out->verdict, GCERT_PATH_CHECKED);
+  b.go(certs, {}, {w.signer}, {}, 1);
+  EXPECT_EQ(b.on.out->verdict, GCERT_PATH_CHECKED);
+}
+
+/* One certificate of a CRL issuer with two paths, the one found first through
+ * a P-256 CA: the second reading takes the other. */
+TEST(P256CaRevPath, ACrlIssuersOtherPathIsTaken) {
+  Indirect w(k384, k384b, &k384c);
+  Bytes hop = ca("hop", "root", k256, w.root_key, 7);
+  Bytes by_hop = ca("mid", "hop", w.mid_key, k256, 8);
+  std::vector<Bytes> lists = w.lists(false);
+  lists.push_back(list_of("hop", k256));
+  Both b;
+  b.go({w.leaf, w.ca_cert, w.root}, lists, {w.signer, by_hop, hop, w.mid}, {});
+  EXPECT_EQ(b.off.out->verdict, GCERT_PATH_CHECKED);
+  EXPECT_EQ(b.on.out->verdict, GCERT_PATH_CHECKED);
+}
+
+/* The second reading leaves nothing in the store: with a P-256 CRL issuer
+ * passed over, it tries the other certificate of the name against the stored
+ * list, and a later check must not find that remembered. */
+TEST(P256CaRevPath, TheSecondReadingLeavesNothingInTheStore) {
+  Indirect w(k384, k256);
+  Bytes other = pki::raw_cert(pki::name("signer"), pki::name("root"), k384c, w.root_key,
+      {crlb::ku_extension(crlb::kKuCrlSign)}, 6);
+  const std::vector<Bytes> certs = {w.leaf, w.ca_cert, w.root};
+  Both b;
+  b.go(certs, w.lists(false), {w.signer}, {});
+  b.go(certs, {}, {w.signer, other}, {});
+  EXPECT_EQ(b.off.out->verdict, GCERT_PATH_CHECKED);
+  /* Both now without the setting, and without the CRL issuer's certificate. */
+  Whole later[2];
+  for (int i = 0; i < 2; i++) {
+    later[i].go(certs, {}, {other}, {}, false, false, kNow, b.stores[i]);
+    ASSERT_NE(later[i].out, nullptr);
+  }
+  EXPECT_GT(later[0].out->checks, 0u);
+  EXPECT_EQ(later[0].out->checks, later[1].out->checks);
 }
 
 int main(int argc, char ** argv) {

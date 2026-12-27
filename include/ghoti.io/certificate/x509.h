@@ -582,9 +582,18 @@ typedef struct GCERT_PolicyInputs {
    * the trust anchor and every intermediate, a self-issued or cross-certified
    * one among them. The leaf's own key is not one and is not asked about,
    * even when the leaf says it is a CA; neither is the curve or hash of any
-   * signature, except as the key that made it is a CA key. A path with such a
-   * key is ::GCERT_ERR_UNSUPPORTED, as one with an RSA key below
-   * ::GCERT_X509_RSA_MIN_BITS is.
+   * signature, except as the key that made it is a CA key.
+   *
+   * ::gcert_x509_path_policy refuses a path with such a key with
+   * ::GCERT_ERR_UNSUPPORTED, as it does one with an RSA key below
+   * ::GCERT_X509_RSA_MIN_BITS.
+   *
+   * ::gcert_chain_build_policy searches as without this setting, and refuses
+   * the path it found when that has such a key (::GCERT_ERR_MISMATCH,
+   * ::GCERT_CHAIN_REJECTED). **It does not go on to another path**, so it
+   * only ever turns an acceptance into a refusal. A caller that wants a
+   * cross-certified CA found by its other path sets @p avoid_p256_ca_keys as
+   * well.
    *
    * 0, the default: P-256 CA keys are accepted. Chrome has announced that
    * from 2027-03-15 it stops trusting P-256 CA keys in chains to the roots it
@@ -603,17 +612,19 @@ typedef struct GCERT_PolicyInputs {
    * chooses among paths: ::gcert_x509_path_policy is handed its path and
    * ignores it. 0, the default: the first path found is the answer.
    *
-   * The search is made as under ::refuse_p256_ca_keys, and when that finds no
-   * path, as without either setting. So it changes which path is returned,
-   * and never whether one is: what is accepted, and the failure reported when
-   * nothing is, are exactly as with 0. ::GCERT_Limits::max_chain_attempts
-   * bounds each of the two searches, so the work may be twice as much. It has
-   * no effect beside ::refuse_p256_ca_keys.
+   * The search is made as with 0. When it finds no path, that is the result.
+   * When the path it finds has a P-256 CA key, a second search, with its own
+   * ::GCERT_Limits::max_chain_attempts, looks for a path without one, and the
+   * first path is the answer if it finds none. So this setting changes which
+   * path is returned and never whether one is; the work may be twice as
+   * much. Beside ::refuse_p256_ca_keys it is what decides whether a path
+   * without such a key is found when the first one has it.
    *
    * The path returned is the one to check for revocation, and its certificates
-   * are not the other path's: one of them may be revoked, or have no evidence
-   * to be had, where the other path's would not. A caller that must not lose
-   * a connection to this builds again with 0 when that check refuses.
+   * are not the other path's. One of them may be revoked, or have no evidence
+   * to be had, where the other path's would not; and a revocation of a
+   * certificate that is only on the other path is not seen. A caller to whom
+   * either matters builds with 0.
    */
   int avoid_p256_ca_keys;
 } GCERT_PolicyInputs;

@@ -55,17 +55,15 @@
  * not parse is ignored, which is what a client wants of a peer's stray
  * bytes; the leaf must parse.
  *
- * Under ::GCERT_PolicyInputs::refuse_p256_ca_keys a candidate issuer with a
- * P-256 key, an anchor or a pool certificate, is passed over before its
- * signature is verified, and the search goes on to another: a cross-certified
- * CA is found by whichever of its paths has no such key. It costs the one
- * attempt that verification would have, so that within
- * ::GCERT_Limits::max_chain_attempts the setting never finds a path where the
- * search without it reaches the bound first. It is noted as
- * ::GCERT_CHAIN_REJECTED whether or not it would have proved to be the signer.
- *
- * ::GCERT_PolicyInputs::avoid_p256_ca_keys instead prefers such a path and
- * settles for one with a P-256 key when there is no other.
+ * ::GCERT_PolicyInputs::refuse_p256_ca_keys and ::avoid_p256_ca_keys do not
+ * change the search described here: it is made as without them, and what it
+ * fails with is the result. The first then refuses the path it found if that
+ * has a P-256 CA key (::GCERT_ERR_MISMATCH, ::GCERT_CHAIN_REJECTED). The
+ * second, when the path found has one, searches once more for a path without,
+ * passing over each P-256 candidate at the cost of one attempt and with
+ * ::GCERT_Limits::max_chain_attempts of its own, and keeps the first path when
+ * that search finds none. With both set, a cross-certified CA is found by
+ * whichever of its paths has no such key.
  *
  * Every candidate is validated with the certificate policy processing of
  * ::gcert_x509_path_policy, with the default inputs from
@@ -100,7 +98,7 @@ typedef enum GCERT_ChainFailure {
   GCERT_CHAIN_BAD_SIGNATURE,    ///< Candidate issuers existed and none of their keys signed it.
   GCERT_CHAIN_EXPIRED,          ///< A certificate that would have fit was past its notAfter.
   GCERT_CHAIN_NOT_YET_VALID,    ///< A certificate that would have fit was before its notBefore.
-  GCERT_CHAIN_REJECTED          ///< A path to an anchor was refused by ::gcert_x509_path's policy, or a candidate issuer was passed over for ::GCERT_PolicyInputs::refuse_p256_ca_keys.
+  GCERT_CHAIN_REJECTED          ///< A path to an anchor was refused by ::gcert_x509_path's policy, or the path found was refused for ::GCERT_PolicyInputs::refuse_p256_ca_keys.
 } GCERT_ChainFailure;
 
 /**

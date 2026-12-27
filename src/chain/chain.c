@@ -93,6 +93,7 @@ typedef struct Search {
   const GCERT_Limits * limits;
   GCERT_PolicySet * policies;
   int limited;   /* a candidate was refused with GCERT_ERR_LIMIT */
+  int refusable; /* the path found holds a P-256 CA key */
   uint32_t budget;
   uint32_t used;
   size_t path[GCERT_X509_CHAIN_MAX];
@@ -203,10 +204,9 @@ static int in_path(const Search * s, size_t depth, size_t index) {
   return 0;
 }
 
-/* A candidate issuer no accepted path can hold: passed over before its
- * signature is verified. It is charged the one attempt that verification is,
- * so that a search refusing such keys never gets further within its attempts
- * than one that does not. */
+/* A candidate issuer the search for a path without a refused key passes over,
+ * before its signature is verified. It is charged the one attempt that
+ * verification would have been. */
 static int key_refused(const Search * s, const GCERT_X509 * ca) {
   return gcert_ca_key_refused(ca, s->policy != NULL && s->policy->refuse_p256_ca_keys);
 }
@@ -235,6 +235,11 @@ static int try_anchor(Search * s, size_t depth, size_t anchor_index) {
       a->len, s->t, s->purpose, s->policy, s->limits, s->store->alloc, s->policies,
       checked_sig, s);
   if (result == GCERT_OK) {
+    /* Said of every path found, whatever was asked: see build. */
+    s->refusable = gcert_ca_key_refused(&a->x, 1);
+    for (i = 0; i < depth; i++) {
+      s->refusable |= gcert_ca_key_refused(&s->pool[s->path[i]].x, 1);
+    }
     if (s->out != NULL) {
       memset(s->out, 0, sizeof *s->out);
       for (i = 0; i < depth; i++) {
@@ -411,7 +416,7 @@ static GCERT_Result build_once(const GCERT_TrustStore * store, const void * leaf
     size_t leaf_len, const void * const * pool, const size_t * pool_lens,
     size_t pool_count, int64_t unix_time, unsigned purpose,
     const GCERT_PolicyInputs * policy, const GCERT_Limits * limits, GCERT_Chain * out,
-    GCERT_PolicySet * policies, GCERT_ChainSigFn sig, void * sig_ctx) {
+    GCERT_PolicySet * policies, GCERT_ChainSigFn sig, void * sig_ctx, int * refusable) {
   Search s;
   GCERT_X509 leaf_x;
   GCERT_Limits lim;
@@ -521,6 +526,9 @@ static GCERT_Result build_once(const GCERT_TrustStore * store, const void * leaf
     }
   }
   found = search(&s, &leaf_x, s.n, 0);
+  if (found && refusable != NULL) {
+    *refusable = s.refusable;
+  }
   if (s.pool != NULL) {
     store->alloc->free_fn(store->alloc->ctx, s.pool);
     store->alloc->free_fn(store->alloc->ctx, s.issued);
@@ -549,25 +557,64 @@ static GCERT_Result build_once(const GCERT_TrustStore * store, const void * leaf
   return GCERT_ERR_MISMATCH;
 }
 
-/* GCERT_PolicyInputs::avoid_p256_ca_keys: the search that refuses such keys,
- * and when it finds no path, the search as it is without the setting, whose
- * answer is then the answer. The first finds nothing the second would not
- * accept (key_refused), so the setting changes which path, never whether. */
+/* GCERT_PolicyInputs::refuse_p256_ca_keys and ::avoid_p256_ca_keys, by
+ * construction: the search is first made exactly as without either, with the
+ * same attempts, and when it finds no path that is the answer. So neither
+ * setting finds anything where that search fails. When the path it found has a
+ * P-256 CA key, avoid_p256_ca_keys looks for one without, on attempts of its
+ * own, and keeps the first when there is none; refuse_p256_ca_keys then only
+ * judges the path there is. */
 static GCERT_Result build(const GCERT_TrustStore * store, const void * leaf,
     size_t leaf_len, const void * const * pool, const size_t * pool_lens,
     size_t pool_count, int64_t unix_time, unsigned purpose,
     const GCERT_PolicyInputs * policy, const GCERT_Limits * limits, GCERT_Chain * out,
     GCERT_PolicySet * policies, GCERT_ChainSigFn sig, void * sig_ctx) {
-  if (policy != NULL && policy->avoid_p256_ca_keys && !policy->refuse_p256_ca_keys) {
-    GCERT_PolicyInputs first = *policy;
-    GCERT_Result r;
-    first.refuse_p256_ca_keys = 1;
+  GCERT_PolicyInputs plain;
+  GCERT_Result r;
+  int refusable = 0;
+
+  if (policy == NULL || (!policy->refuse_p256_ca_keys && !policy->avoid_p256_ca_keys)) {
+    return build_once(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose,
+        policy, limits, out, policies, sig, sig_ctx, NULL);
+  }
+  plain = *policy;
+  plain.refuse_p256_ca_keys = 0;
+  plain.avoid_p256_ca_keys = 0;
+  r = build_once(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose,
+      &plain, limits, out, policies, sig, sig_ctx, &refusable);
+  if (r != GCERT_OK || !refusable) {
+    return r;
+  }
+  if (policy->avoid_p256_ca_keys) {
+    GCERT_PolicyInputs other = plain;
+    GCERT_Chain chain;
+    GCERT_PolicySet set;
+
+    other.refuse_p256_ca_keys = 1;
     r = build_once(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose,
-        &first, limits, out, policies, sig, sig_ctx);
-    if (r == GCERT_OK || r == GCERT_ERR_OOM) {
+        &other, limits, &chain, policies != NULL ? &set : NULL, sig, sig_ctx, NULL);
+    if (r == GCERT_OK) {
+      if (out != NULL) {
+        *out = chain;
+      }
+      if (policies != NULL) {
+        *policies = set;
+      }
       return r;
     }
+    /* What this search ran into, its bound included, is not the answer's. */
+    if (r != GCERT_ERR_OOM && !policy->refuse_p256_ca_keys) {
+      return GCERT_OK;
+    }
+  } else {
+    r = GCERT_ERR_MISMATCH;
   }
-  return build_once(store, leaf, leaf_len, pool, pool_lens, pool_count, unix_time, purpose,
-      policy, limits, out, policies, sig, sig_ctx);
+  if (out != NULL) {
+    memset(out, 0, sizeof *out);
+    out->failure = GCERT_CHAIN_REJECTED;
+  }
+  if (policies != NULL) {
+    memset(policies, 0, sizeof *policies);
+  }
+  return r == GCERT_ERR_OOM ? r : GCERT_ERR_MISMATCH;
 }

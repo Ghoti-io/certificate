@@ -704,6 +704,7 @@ static int build_path(Ctx * c, size_t k, int64_t at, size_t count, CertPath * wa
    * caller's budget and are remembered with the others. */
   memset(&inputs, 0, sizeof inputs);
   inputs.refuse_p256_ca_keys = c->strict;
+  inputs.avoid_p256_ca_keys = c->strict;  /* by another path, if there is one */
   r = gcert_chain_build_sig(c->store, c->opt->pool[k], c->opt->pool_lens[k], pool,
       c->opt->pool_lens, count, at, 0, &inputs, &c->lim,
       c->hook != NULL ? c->hook->cert_sig : NULL,
@@ -2160,7 +2161,6 @@ static GCERT_Result strictly_good(Ctx * first, const GCERT_X509 * cert,
     quiet.crl_used = NULL;
     quiet.standing = NULL;
     c.hook = &quiet;
-    first->hook = &quiet;  /* as_first_read may ask more of it */
   }
   memset(&of_again, 0, sizeof of_again);
   unusable(&again, GCERT_REVOCATION_MALFORMED);

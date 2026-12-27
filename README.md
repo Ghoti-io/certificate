@@ -229,7 +229,9 @@ There is a small program for each format in [`examples/`](examples).
   Chrome will for the public roots from 2027-03-15, set `refuse_p256_ca_keys`
   in `GCERT_PolicyInputs` for chains and in `GCERT_RevocationPolicy` for CRL
   and OCSP answers. To prefer a chain without one and still take what there is,
-  set `avoid_p256_ca_keys` in `GCERT_PolicyInputs`.
+  set `avoid_p256_ca_keys` in `GCERT_PolicyInputs`; set it beside the refusal
+  too if a cross-certified CA should be found by its other path, since refusing
+  alone judges the first path found.
 - **Host names must be ASCII,** so convert an international name to its `xn--`
   form first. A wildcard matches exactly one label. There is no list of public
   suffixes, so a certificate for `*.co.uk` matches `a.co.uk`.

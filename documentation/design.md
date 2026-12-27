@@ -151,23 +151,42 @@ signatures or of cross-certificates, so those follow from the definition here.
 The library cannot tell a public root from a private one, so the setting covers
 every anchor it is given.
 
-*In a path* it is a refusal like a weak RSA modulus,
-`GCERT_ERR_UNSUPPORTED`. The chain build passes over such a candidate issuer
-before verifying its signature (`GCERT_CHAIN_REJECTED` when nothing else
-remains), so a second path through another curve is found. The candidate still
-costs one attempt: if it cost none, the setting could reach a path within
-`max_chain_attempts` that the search without it never gets to, and turning a
-restriction on would accept what was refused.
-
 **The invariant: turning the setting on accepts nothing refused with it off.**
-A path is only ever refused more. In revocation the evidence is shared by many
-decisions, and letting the setting into any one of them moves the others: a
-CRL issuer found revoked takes its own lists' revocations with it, a list
-whose signer may only revoke is not recorded as accepted, and an OCSP answer
-the store does not record leaves older ones in place. So the setting enters
-none of them. Each check is made exactly as with it off, and then:
+It holds by construction rather than path by path: in both places the work is
+done in full as without the setting, and only then is the setting allowed to
+turn an acceptance into a refusal. Anything else leaks. A candidate passed
+over costs less than one searched under, so a search that refuses as it goes
+reaches paths that the plain one runs out of attempts before; a verification
+spent on the setting is one a caller's budget gate then counts as spent; and a
+CRL issuer the setting found revoked would take its own lists' revocations
+with it.
 
-- A result that came out **good** is read a second time (`strictly_good`),
+*In a path* it is a refusal like a weak RSA modulus:
+`gcert_x509_path_policy` returns `GCERT_ERR_UNSUPPORTED`.
+`gcert_chain_build_policy` searches as with it off, returns that search's
+failure when it fails, and refuses the path it found when that has such a key
+(`GCERT_CHAIN_REJECTED`). It does not go looking for another: that is the
+preference below, which a caller sets beside it.
+
+*In the path check* (`gcert_revocation_check_path`) the check is completed
+first: outcomes, targets, verdict, the verification count and what goes into
+the store. That is the result's `unrefused_outcomes` and `unrefused_verdict`,
+and `checks` and `targets` are its own. Then each certificate that came out
+good, or rests partly on a good staple, is evaluated again with no refused key
+signing anything or standing on a path (`refuse_keys`), and one function
+(`gcert_refuse_merge`) makes the outcome the plain one or a worse one: good to
+unchecked, a usable staple to a bad one, an earlier expiry, never anything
+about a revocation. The second reading is cut off from the store (it is handed
+copies of what the store remembers), so it can neither record nor forget, and
+it has a signature budget of its own of the same size, counted nowhere. That
+is its cost: up to `max_revocation_checks` further verifications on each
+check, none remembered. A caller that suspends to fetch decides on the
+unrefused view and then applies the refusal, so it fetches what it would have
+and no more: an answer the setting takes away is not asked for again.
+
+*In a single check* (`gcert_crl_check`, `gcert_ocsp_check`):
+
+- A CRL result that came out **good** is read a second time (`strictly_good`),
   with no refused key signing a list or standing on a path to the anchor. A
   CRL issuer relied on in that reading has to stand in both readings, since the
   second does not take a refused key's word, and that word may be that the
@@ -175,24 +194,23 @@ none of them. Each check is made exactly as with it off, and then:
   unusable; it is never made revoked.
 - An **OCSP** answer of good is refused when the issuer's key is, and a
   delegated responder's own CRL check is made the same two ways.
-- The **path check** decides every certificate first. Then each one that came
-  out good, or rests partly on a good staple, is evaluated again, and may only
-  get worse: good to unchecked, a staple to bad. Nothing in this pass is
-  recorded in the store or remembered, and it has a signature budget of its
-  own, so it cannot use up what deciding a revocation needs.
 
 `GCERT_REVOCATION_KEY_REFUSED` is the reason when the certificate's issuer's
 key is what fails; a CRL issuer off the path reports
 `GCERT_REVOCATION_SIGNER`, as any signer that does not stand. Under soft fail
-an unchecked certificate is accepted, this setting's included.
+an unchecked certificate is accepted, this setting's included; a bad staple is
+not.
 
 **Preferring other keys** (`GCERT_PolicyInputs::avoid_p256_ca_keys`, off by
 default) is for a caller that would rather have a path Chrome keeps but must
-not lose one it has. `gcert_chain_build_policy` searches as if refusing, and
-when that finds nothing, searches without the setting and returns that
-answer. The first search accepts only what the second would, so the set of
-accepted leaves is the same as with it off. A revocation check is of the path
-returned, though, and another path has other certificates to check.
+not lose one it has. `gcert_chain_build_policy` searches as with it off; when
+that finds nothing, that is the answer, and when it finds a path with a P-256
+CA key it searches once more, on attempts of its own, for one without. So the
+set of accepted leaves is the same as with it off, and the path may be
+another. A revocation check is of the path returned: another path has other
+certificates to check, and a revocation of one that is only on the first is
+not seen. With both settings the preference picks the path and the refusal
+judges it, which is how a cross-certified CA is found by its other path.
 
 **The verdict**, from the most severe:
 

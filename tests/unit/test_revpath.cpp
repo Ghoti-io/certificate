@@ -227,6 +227,15 @@ struct PathRun {
         &stored), GCERT_OK);
 #endif
   }
+  /* The store forgotten, and the one compared with it. */
+  void drop_store() {
+    gcert_revstore_free(store);
+    store = nullptr;
+#ifdef REVPATH_P256_SWEEP
+    gcert_revstore_free(shadow);
+    shadow = nullptr;
+#endif
+  }
   size_t entries() {
     GCERT_RevocationStoreStats st;
     EXPECT_EQ(gcert_revstore_stats(s(), &st), GCERT_OK);
@@ -3748,6 +3757,15 @@ GCERT_Result keep(PathRun & r, const std::vector<Answer> & answers, size_t * hel
   in.policy = &r.policy;
   in.nonce = r.nonce;
   in.max_revocation_checks = r.max_checks;
+#ifdef REVPATH_P256_SWEEP
+  /* What is remembered must stay the same in both stores (PathRun::go). */
+  if (r.store != nullptr) {
+    in.store = r.shadow_s();
+    size_t mirrored = 0;
+    (void)gcert_revstore_add_fetched(&in, kNow, &mirrored);
+    in.store = r.store;
+  }
+#endif
   return gcert_revstore_add_fetched(&in, kNow, held);
 }
 
@@ -6076,8 +6094,7 @@ TEST(RevPath, TheKeyOfAnExpiredSignerRevokesNothingNew) {
       const auto add = crl ? gcert_revstore_add_crl : gcert_revstore_add_ocsp;
       for (int soft = 0; soft < 2; soft++) {
         SCOPED_TRACE(::testing::Message() << (crl ? "crl" : "ocsp") << " nocheck " << nocheck << " soft " << soft);
-        gcert_revstore_free(r.store);
-        r.store = nullptr;
+        r.drop_store();
         r.policy.soft_fail = soft;
         r.staples.clear();
         r.fetched.clear();
@@ -6103,10 +6120,16 @@ TEST(RevPath, TheKeyOfAnExpiredSignerRevokesNothingNew) {
           EXPECT_EQ(r.at(0).staple_status, GCERT_STAPLE_BAD);
           r.staples.clear();
         }
+#ifdef REVPATH_P256_SWEEP
+        (void)add(r.shadow_s(), forged.der.data(), forged.der.size(), GCERT_STORE_FETCHED, kNow, nullptr);
+#endif
         EXPECT_EQ(add(r.s(), forged.der.data(), forged.der.size(), GCERT_STORE_FETCHED, kNow, nullptr),
             GCERT_OK);
         EXPECT_EQ(r.go().verdict, before) << "in the store, as fetched";
         /* The application's word for it. */
+#ifdef REVPATH_P256_SWEEP
+        (void)add(r.shadow_s(), forged.der.data(), forged.der.size(), GCERT_STORE_LOADED, kNow, nullptr);
+#endif
         EXPECT_EQ(add(r.s(), forged.der.data(), forged.der.size(), GCERT_STORE_LOADED, kNow, nullptr),
             GCERT_OK);
         EXPECT_EQ(r.go().verdict, GCERT_PATH_REVOKED);
@@ -6210,8 +6233,7 @@ TEST(RevPath, AnotherCasEvidenceMakesNothingOutdated) {
       refused({w.leaf, w.ca}, ours);
       EXPECT_EQ(r.go().verdict, GCERT_PATH_UNCHECKED_HARD);
       /* Ours after theirs, before anything is read. */
-      gcert_revstore_free(r.store);
-      r.store = nullptr;
+      r.drop_store();
       if (ocsp) {
         r.load_ocsp(ocspb::build(good));
       } else {

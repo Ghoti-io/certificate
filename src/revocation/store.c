@@ -1955,20 +1955,16 @@ int gcert_revstore_memo_get(GCERT_RevocationStore * s, GCERT_RevEntry * e,
   return found;
 }
 
-int gcert_revstore_memo_peek(GCERT_RevocationStore * s, GCERT_RevEntry * e,
-    const unsigned char key[32], int * ok) {
+size_t gcert_revstore_memo_copy(GCERT_RevocationStore * s, const GCERT_RevEntry * e,
+    unsigned char (*keys)[32], int * ok, size_t max) {
   size_t i;
-  int found = 0;
   GCU_MUTEX_LOCK(s->lock);
-  for (i = 0; i < e->memo_count; i++) {
-    if (gcert_der_eq(e->memo[i].key, 32, key, 32)) {
-      *ok = e->memo[i].ok;
-      found = 1;
-      break;
-    }
+  for (i = 0; i < e->memo_count && i < max; i++) {
+    memcpy(keys[i], e->memo[i].key, 32);
+    ok[i] = e->memo[i].ok;
   }
   GCU_MUTEX_UNLOCK(s->lock);
-  return found;
+  return i;
 }
 
 /* Note in @p e, which no other thread sees or under the mutex, what @p key
