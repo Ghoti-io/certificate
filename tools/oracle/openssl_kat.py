@@ -24,6 +24,7 @@ OpenSSL and Wycheproof there. This file judges the encodings.
 import base64
 import datetime
 import ipaddress
+import hashlib
 import os
 import re
 import shutil
@@ -250,7 +251,7 @@ def diff_certs():
     if diff_pkcs8_encrypted() != 0 or diff_pkcs12() != 0 \
             or diff_crl() != 0 or diff_ocsp() != 0 or diff_names() != 0 \
             or diff_chain() != 0 or diff_policy() != 0 or diff_signature() != 0 \
-            or diff_revocation() != 0 or diff_issue() != 0:
+            or diff_revocation() != 0 or diff_issue() != 0 or diff_key_write() != 0:
         return 1
     return finish()
 
@@ -1733,6 +1734,121 @@ def diff_signature():
         shutil.rmtree(scratch, ignore_errors=True)
     return 0
 
+
+
+def diff_key_write():
+    """Keys this library writes are OpenSSL's keys, and OpenSSL's are read.
+
+    For every private key type OpenSSL makes that this library reads: the
+    PrivateKeyInfo this library writes, and its encrypted forms, give OpenSSL
+    the public key of the original; an encrypted key OpenSSL writes is read and
+    written back; and a signature over a digest verifies there. The pinned
+    release has no HashSLH-DSA, whose form is the pure one's.
+    """
+    saw("key", "pkcs8", "pem")
+    binary = os.environ["GCERT_PKCS8_BIN"]
+    scratch = tempfile.mkdtemp(prefix="gcert-write-")
+
+    def run(args, what):
+        done = subprocess.run([binary] + args, capture_output=True, text=True)
+        if done.returncode != 0:
+            sys.stderr.write("pkcs8 %s: exit %s %s\n" % (what, done.returncode, done.stderr))
+            raise SystemExit(1)
+        return done.stdout.strip()
+
+    def public(path, what, extra=()):
+        return must(ossl(["pkey", "-in", path, "-pubout"] + list(extra), scratch),
+                    "reference reads " + what).stdout
+
+    def differs(name, what, got, want):
+        if got != want:
+            sys.stderr.write("%s: %s has another public key\n" % (name, what))
+            raise SystemExit(1)
+
+    try:
+        kinds = [
+            ("rsa2048", ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]),
+            ("rsa4096", ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:4096"]),
+            ("p256", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]),
+            ("p384", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"]),
+            ("p521", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521"]),
+            ("ed25519", ["-algorithm", "ED25519"]),
+        ]
+        for bits in ("44", "65", "87"):
+            for form in ("seed-only", "priv-only", "seed-priv"):
+                kinds.append(("mldsa%s-%s" % (bits, form), [
+                    "-provparam", "ml-dsa.output_formats=" + form,
+                    "-algorithm", "ML-DSA-" + bits]))
+        for name in slhdsa_prehash.SETS:
+            kinds.append(("slhdsa-" + name, ["-algorithm", "SLH-DSA-" + name.upper()]))
+        prfs = ("hmacWithSHA256", "hmacWithSHA384", "hmacWithSHA512")
+        ciphers = ("aes-256-cbc", "aes-192-cbc", "aes-128-cbc")
+        for index, (name, genargs) in enumerate(kinds):
+            key = os.path.join(scratch, name + ".key")
+            ours = os.path.join(scratch, name + ".der")
+            sealed = os.path.join(scratch, name + ".sealed")
+            theirs = os.path.join(scratch, name + ".enc")
+            back = os.path.join(scratch, name + ".back")
+            must(ossl(["genpkey"] + genargs + ["-out", key], scratch), "genpkey " + name)
+            want = public(key, name)
+
+            run(["write", key, "-", ours], "write " + name)
+            differs(name, "the written key",
+                    public(ours, name, ["-inform", "DER"]), want)
+
+            run(["seal", key, "-", sealed, "secret", str(index % 3 + 1),
+                 str(index // 3 % 3 + 1)], "seal " + name)
+            differs(name, "the encrypted key",
+                    public(sealed, name, ["-passin", "pass:secret"]), want)
+
+            must(ossl(["pkcs8", "-topk8", "-in", key, "-out", theirs,
+                       "-passout", "pass:secret", "-v2", ciphers[index % 3],
+                       "-v2prf", prfs[index // 3 % 3]], scratch), "pkcs8 " + name)
+            run(["write", theirs, "secret", back], "open " + name)
+            differs(name, "the key opened from OpenSSL's file",
+                    public(back, name, ["-inform", "DER"]), want)
+        for label in ("rsa2048", "rsa4096"):
+            must(ossl(["pkey", "-inform", "DER", "-in",
+                       os.path.join(scratch, label + ".der"), "-check", "-noout"],
+                      scratch), "check " + label)
+
+        made = os.path.join(scratch, "made.pem")
+        run(["generate", made, "secret"], "generate")
+        must(ossl(["pkey", "-in", made, "-passin", "pass:secret", "-check", "-noout"],
+                  scratch), "reference checks a generated key")
+
+        digest_path = os.path.join(scratch, "digest")
+        sig_path = os.path.join(scratch, "sig")
+        pss = ["-pkeyopt", "rsa_padding_mode:pss", "-pkeyopt", "rsa_pss_saltlen:digest"]
+        schemes = (
+            ("rsa2048", "0x0401", "sha256", []),
+            ("rsa2048", "0x0501", "sha384", []),
+            ("rsa2048", "0x0601", "sha512", []),
+            ("rsa2048", "0x0804", "sha256", pss),
+            ("rsa2048", "0x0805", "sha384", pss),
+            ("rsa2048", "0x0806", "sha512", pss),
+            ("p256", "0x0403", "sha256", []),
+            ("p384", "0x0503", "sha384", []),
+            ("p521", "0x0603", "sha512", []),
+            ("p256", "0x0603", "sha512", []),
+            ("p521", "0x0403", "sha256", []),
+        )
+        for name, scheme, hash_name, options in schemes:
+            key = os.path.join(scratch, name + ".key")
+            digest = hashlib.new(hash_name, b"sample").digest()
+            with open(digest_path, "wb") as handle:
+                handle.write(digest)
+            signature = run(["sign-digest", key, "-", scheme, digest.hex()],
+                            "sign-digest %s %s" % (name, scheme))
+            with open(sig_path, "wb") as handle:
+                handle.write(bytes.fromhex(signature))
+            must(ossl(["pkeyutl", "-verify", "-inkey", key, "-in", digest_path,
+                       "-sigfile", sig_path, "-pkeyopt", "digest:" + hash_name]
+                      + options, scratch), "verify %s %s" % (name, scheme))
+        print("key-write %d kinds" % len(kinds))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return 0
 
 
 def diff_issue():

@@ -37,6 +37,16 @@
 int gcert_der_is(const GCERT_Der * v, unsigned tag_class, unsigned constructed,
     unsigned number);
 
+/**
+ * Put a DER identifier and length in front of the @p n content bytes at
+ * @p buf, moving them up. The buffer must hold @p n plus
+ * ::GCERT_DER_HEAD_MAX bytes. Returns the length of the whole value.
+ */
+size_t gcert_der_wrap(unsigned char * buf, size_t n, unsigned char tag);
+
+/** The most ::gcert_der_wrap adds: a tag and a length of up to four bytes. */
+#define GCERT_DER_HEAD_MAX 6u
+
 int gcert_der_eq(const unsigned char * a, size_t a_len, const unsigned char * b,
     size_t b_len);
 

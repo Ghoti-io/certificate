@@ -149,8 +149,20 @@ static GCERT_Result b64_decode(const unsigned char * text, size_t n,
   return GCERT_OK;
 }
 
-static const char B64[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/* The character for a value below 64 (RFC 4648 table 1), by arithmetic: the
+ * bytes may be a private key's, and a table would be read at an address that
+ * depends on them. Each term adds the step to the next run of the alphabet
+ * once @p v is past the end of the one before; `(limit - v) >> 8` has all the
+ * high bits set exactly then. */
+static char b64_char(unsigned v) {
+  unsigned c = v + 'A';
+
+  c += ((25u - v) >> 8) & (unsigned)('a' - 'A' - 26);
+  c -= ((51u - v) >> 8) & (unsigned)(('a' + 25) - '0' + 1);
+  c -= ((61u - v) >> 8) & (unsigned)('0' + 10 - '+');
+  c += ((62u - v) >> 8) & (unsigned)('/' - '+' - 1);
+  return (char)c;
+}
 
 void gcert_b64_group(const unsigned char * in, size_t n, char out[4]) {
   unsigned v = (unsigned)in[0] << 16;
@@ -160,10 +172,10 @@ void gcert_b64_group(const unsigned char * in, size_t n, char out[4]) {
   if (n > 2) {
     v |= in[2];
   }
-  out[0] = B64[(v >> 18) & 63u];
-  out[1] = B64[(v >> 12) & 63u];
-  out[2] = n > 1 ? B64[(v >> 6) & 63u] : '=';
-  out[3] = n > 2 ? B64[v & 63u] : '=';
+  out[0] = b64_char((v >> 18) & 63u);
+  out[1] = b64_char((v >> 12) & 63u);
+  out[2] = n > 1 ? b64_char((v >> 6) & 63u) : '=';
+  out[3] = n > 2 ? b64_char(v & 63u) : '=';
 }
 
 static const char BEGIN_MARK[] = "-----BEGIN ";

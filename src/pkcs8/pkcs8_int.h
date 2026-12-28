@@ -64,4 +64,14 @@ GCERT_Result gcert_pkcs8_rsa_crt(const unsigned char * cursor, size_t left, GCER
 GCERT_Result gcert_pkcs8_ec_tail(const unsigned char * cursor, size_t left,
     uint32_t kind, int curve_given, GCERT_Pkcs8 * out);
 
+/**
+ * Whether the RSAPublicKey in DER (RFC 8017 appendix A.1.1) at @p p is the
+ * modulus and public exponent of @p key, both of which are without leading
+ * zeros.
+ *
+ * @return ::GCERT_OK or ::GCERT_ERR_CORRUPT.
+ */
+GCERT_Result gcert_pkcs8_check_rsa_public(const unsigned char * p, size_t n,
+    const GCERT_Pkcs8 * key);
+
 #endif

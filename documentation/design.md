@@ -56,8 +56,10 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_revstore_new`, `gcert_revstore_free`, `gcert_revstore_add_crl`, `gcert_revstore_add_ocsp`, `gcert_revstore_add_fetched`, `gcert_revstore_serve`, `gcert_revstore_expire`, `gcert_revstore_stats` | A thread-safe store of CRLs and OCSP responses that the path check reads and adds fetched answers to. See "Revocation: the path check and the store". |
 | `gcert_revocation_id`, `gcert_revstore_may_be_revoked` | A certificate's revocation id (its issuer name's canonical digest, its issuer key's hashes and its serial, 105 bytes), and whether the store's evidence might revoke the certificate an id names, without its issuer: a hit means do a full check, and no hit is not a verdict. See "Asking without the issuer" under "Revocation: the path check and the store". |
 | `gcert_crl_check`, `gcert_ocsp_check`, `gcert_revocation_verdict` | The checks around crl.h and ocsp.h, which the path check is built from. Each returns good, revoked or unusable-with-a-reason and never an error for evidence it cannot use; the verdict is one function: any revoked refuses, otherwise any good accepts, otherwise the policy (hard fail by default). OCSP is checked as RFC 6960 says: the signer is the one the ResponderID names, looked for among the caller's local responders, then the issuer, then a delegated responder (the caller's, or one in the response's `certs`); a delegated responder must be signed by the issuer, name it, carry id-kp-OCSPSigning itself, allow digitalSignature when it carries keyUsage (RFC 5280 4.2.1.3; the issuer's own key is not held to this, because CA keys commonly lack the bit), and be in force within the clock skew, and its own revocation is read from id-pkix-ocsp-nocheck or from a CRL the caller passes (revoked there is `GCERT_REVOCATION_RESPONDER` with the responder's certificate; good there caps the result's expiry at that CRL's), and otherwise a good answer is reported as `GCERT_REVOCATION_RESPONDER_UNCHECKED` with the responder's certificate, so the caller can fetch and ask again. A revoked answer from such a responder stays revoked: believing it can only refuse, so a soft-fail caller cannot be led to accept a certificate an authorized responder called revoked. Every entry for the certificate is read, under any of the four CertID hashes, and two that disagree are `GCERT_REVOCATION_CONFLICT`, as are agreeing ones whose merged nextUpdate falls before their merged thisUpdate. The policy can require a nextUpdate and a nonce; when the caller sent a nonce, a nonce in the response must match it, and a response without one is refused only under `require_nonce`. The result carries thisUpdate, nextUpdate, when it stops being fresh, the reason a revocation gives, and which signer answered. A delegated responder's own CRLs are judged by one `gcert_crl_check` over all of them. CRLs are checked as RFC 5280 6.3 says, over a set of candidate lists for one certificate: see "CRLs". |
-| `gcert_key_from_pkcs8`, `gcert_key_from_pem`, `gcert_key_sign`, `gcert_key_matches`, `gcert_key_public`, `gcert_x509_verify_signature` | A private key and signing by TLS 1.3 scheme (RSA PKCS#1 and PSS, ECDSA P-256/P-384/P-521, Ed25519, ML-DSA, pure SLH-DSA; no scheme names HashSLH-DSA, so such a key is loaded, matched and published only) with DER ECDSA signatures; the matching verify against a certificate; the key's public half, in the form `gcert_x509_issue` takes. The key is wiped on free and on a failed load. An RSA key with its CRT values is held as a `security` private-key object and signs with them; making that object checks that they, and d, are one key with n and e, and d is then wiped. A key without them signs with d, and is round-tripped at load. The object is never changed, so threads share a key. It is allocated by `security`'s allocator, not the caller's. |
+| `gcert_key_from_pkcs8`, `gcert_key_from_pem`, `gcert_key_sign`, `gcert_key_matches`, `gcert_key_public`, `gcert_x509_verify_signature` | A private key and signing by TLS 1.3 scheme (RSA PKCS#1 and PSS, ECDSA P-256/P-384/P-521, Ed25519, ML-DSA, pure SLH-DSA; no scheme names HashSLH-DSA, so such a key signs under none) with DER ECDSA signatures; the matching verify against a certificate; the key's public half, in the form `gcert_x509_issue` takes. The key is wiped on free and on a failed load. An RSA key with its CRT values is held as a `security` private-key object and signs with them; making that object checks that they, and d, are one key with n and e, and d is then wiped. A key without them signs with d, and is round-tripped at load. The object is never changed, so threads share a key. It is allocated by `security`'s allocator, not the caller's. |
 | `gcert_key_scheme_fits_tls12`, `gcert_key_sign_tls12`, `gcert_x509_verify_signature_tls12` | The same, by TLS 1.2 scheme: see "TLS 1.2 signature schemes" below. |
+| `gcert_key_scheme_fits_digest`, `gcert_key_sign_digest` | A signature over a digest the caller made, for an RSA or elliptic-curve key: see "Signing a digest". |
+| `gcert_key_from_parts`, `gcert_key_from_rsa`, `gcert_key_to_pkcs8`, `gcert_pkcs8_encrypt` | A key from its numbers or from a `security` RSA key object; a key written as PKCS#8; and a PrivateKeyInfo encrypted under a password: see "Writing private keys". |
 | `gcert_x509_san_next`, `gcert_x509_name_attr` | Every subjectAltName entry, strictly, including kinds this library does not interpret; and a name's attributes by kind and index, returned only when the string encoding is one it can vouch for. |
 | `gcert_x509_aia_next`, `gcert_x509_crl_dp_next`, `gcert_x509_tls_feature_next`, `gcert_general_names_next` | The entries of authorityInfoAccess (accessMethod as `GCERT_AIA_OCSP`, `_CA_ISSUERS` or `_OTHER` with its OID, and the location's GeneralName), of cRLDistributionPoints or freshestCRL (`GCERT_DistPoint`: a full name's GeneralNames, a relative name's RDN as encoded, the reasons as `GCERT_DP_REASON_*` bits numbered as RFC 5280 numbers them, and cRLIssuer), and of the TLS feature extension (each feature a TLS extension number, 0 to 65535); and any GeneralNames, given its contents. Every walk is the one `gcert_x509_eku_next` makes: checked whole when it starts, with the validator the parser uses, so a malformed value yields nothing rather than a prefix, then one entry per call, so a walk is linear. One GeneralName rule holds in all four, stricter than the subjectAltName walk's: a context tag 0 to 8 with the choice's own constructed bit, ASCII mailboxes, host names and URIs, and a well-formed registeredID. A DistributionPoint with neither a name nor a cRLIssuer is malformed (4.2.1.13's "MUST"); so is a reason bit above 8. Nothing is interpreted: a URL of any scheme is reported as its bytes, and choosing what to fetch is the caller's. |
 | `gcert_x509_eku_next` | Every purpose extendedKeyUsage names, as the OID's content octets, in encoded order and literally: duplicates are reported twice and anyExtendedKeyUsage is reported as itself. It is what a TLS 1.3 client matches a server's `oid_filters` with (RFC 8446 4.2.5), where a purpose may have no `GCERT_X509_EKU_*` bit. A certificate with no extendedKeyUsage has no entries and permits every purpose, which `eku_set` tells apart from an empty list. The parser and the walk share one check of the extension's shape, run whole when a walk starts, so a malformed value yields no purposes rather than the ones before the defect; later calls read one purpose each, so a walk is linear in the extension's size (checking whole on every call made a maximal one take 7.8 seconds). |
@@ -1304,6 +1306,49 @@ Whether the key's curve is one the peer offered in `supported_groups`
 chooses a key. These functions sign or verify on whichever curve the key is
 on.
 
+### Signing a digest
+
+`gcert_key_sign_digest` is for a document hashed in pieces, or a format that
+hands over the hash. An RSA key takes the three PKCS#1 v1.5 and three PSS
+schemes, and an elliptic-curve key the three ECDSA schemes, each naming the
+hash only, as under TLS 1.2, so any curve takes any of the three. The digest
+must have that hash's length. The signature is the message form's, byte for
+byte for PKCS#1 v1.5 and ECDSA. Ed25519, ML-DSA and SLH-DSA sign the message
+itself and have no digest form of the same algorithm: Ed25519ph, HashML-DSA
+and HashSLH-DSA are different algorithms, whose signatures the pure ones'
+verifiers refuse. SHA-1 and MD5 digests are not signed, having no scheme.
+
+### Writing private keys
+
+`gcert_key_to_pkcs8` writes a version 0 PrivateKeyInfo with no attributes and
+no publicKey, in the form each algorithm's standard gives:
+
+| Key | privateKey | Standard |
+| --- | --- | --- |
+| RSA | RSAPrivateKey, two primes | RFC 8017 A.1.2 |
+| P-256, P-384, P-521 | ECPrivateKey with parameters and the uncompressed publicKey | RFC 5915 |
+| Ed25519 | CurvePrivateKey (the seed in an OCTET STRING) | RFC 8410 |
+| ML-DSA | the seed; the expanded key when no seed is known | RFC 9881 |
+| SLH-DSA, HashSLH-DSA | the 4n bytes | RFC 9909 |
+
+That is every private key type the library reads. An RSA key held without its
+CRT values (from a file, or from numbers, that gave only `d`) is the one key
+that cannot be written, RSAPrivateKey having no place for `d` alone. X25519
+and ML-KEM keys are not here in either direction: they establish keys, sign
+nothing and are used once, so no `GCERT_Key` holds one. An ECDH key on the
+three curves has the form of the signing key.
+
+`gcert_key_from_parts` takes the numbers as the view `gcert_pkcs8_parse`
+gives and checks them exactly as a file's, so a key made in a program is held
+to what a key read from disk is.
+
+`gcert_pkcs8_encrypt` writes PBES2 (RFC 8018 section 6.2) and nothing older:
+PBKDF2 with HMAC-SHA-256, -384 or -512 and AES-CBC, with a fresh 16-byte salt
+and IV. The default is SHA-256 at 600,000 iterations and AES-256. The count is
+held to what the default limits open. The form has no MAC, so it keeps a key
+secret from someone who reads the file and does not show that the file is the
+one written.
+
 ### After the private key
 
 A PKCS#8 file (RFC 5958's OneAsymmetricKey) may carry, after `privateKey`,
@@ -1439,8 +1484,8 @@ verified and issued. The primitives are `security`'s.
   the registry does not recommend the code points, so it may change; `tls`
   leaves them off unless an application asks for them. HashSLH-DSA has no
   scheme: `gcert_key_sign` and `gcert_x509_verify_signature` answer
-  `GCERT_ERR_UNSUPPORTED` for such a key, and its loaded object holds only the
-  public half. To issue with either form, pass the bytes `gcert_pkcs8_parse`
+  `GCERT_ERR_UNSUPPORTED` for such a key, whose loaded object keeps the
+  private bytes only to write them again. To issue with either form, pass the bytes `gcert_pkcs8_parse`
   gives to `gcert_x509_issue`.
 - `GCERT_SIG_MAX` stays ML-DSA-87's 4627 bytes, which callers put on the
   stack; a caller that may hold an SLH-DSA key asks

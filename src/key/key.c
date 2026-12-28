@@ -69,7 +69,7 @@ struct GCERT_Key {
   unsigned char d[RSA_MAX];   /* kept only for an RSA key without CRT values */
   size_t d_len;
   GSEC_RsaPrivateKey * rsa;   /* the CRT key object, or NULL; never changed */
-  unsigned char scalar[66];   /* EC scalar, or the Ed25519 seed */
+  unsigned char scalar[66];   /* EC scalar, or the Ed25519 or ML-DSA seed */
   size_t scalar_len;
   unsigned char pub[GSEC_MLDSA87_PK_LEN];  /* x then y, or the Ed25519, ML-DSA or SLH-DSA public key */
   size_t pub_len;
@@ -198,6 +198,21 @@ int gcert_key_scheme_fits_tls12(GCERT_SigScheme scheme, uint32_t kind) {
   return fits(scheme_info(scheme), kind, 1);
 }
 
+/* Whether row @p s signs a digest the caller made with a key of @p kind. RSA
+ * and ECDSA sign a digest; Ed25519, ML-DSA and pure SLH-DSA sign the message
+ * itself. An ECDSA row names its hash and takes any of the curves, as TLS 1.2
+ * reads it: a digest carries no curve. */
+static int fits_digest(const SchemeInfo * s, uint32_t kind) {
+  if (s == NULL || (s->hash == 0 && s->ec_hash == 0)) {
+    return 0;
+  }
+  return fits(s, kind, 1);
+}
+
+int gcert_key_scheme_fits_digest(GCERT_SigScheme scheme, uint32_t kind) {
+  return fits_digest(scheme_info(scheme), kind);
+}
+
 /* The digest of @p msg under @p ec_hash, a GSEC_HMAC_* id. */
 static GCERT_Result digest_of(uint32_t ec_hash, const void * msg, size_t msg_len,
     unsigned char out[64]) {
@@ -234,6 +249,9 @@ static GCERT_Result load_mldsa(GCERT_Key * k, const GCERT_PqSig * m, const GCERT
         gsec_equal(v->expanded, k->pq_sk, m->sk_len) != GSEC_OK)) {
       return GCERT_ERR_CORRUPT;
     }
+    /* Kept, so that the key can be written again as it came. */
+    memcpy(k->scalar, v->scalar, GSEC_MLDSA_SEED_LEN);
+    k->scalar_len = GSEC_MLDSA_SEED_LEN;
   } else {
     if (v->expanded == NULL || v->expanded_len != m->sk_len) {
       return GCERT_ERR_CORRUPT;
@@ -255,8 +273,8 @@ static GCERT_Result load_mldsa(GCERT_Key * k, const GCERT_PqSig * m, const GCERT
 
 /* An SLH-DSA key is checked as FIPS 205 section 3.1 proves possession:
  * PK.root is made again from the seeds, so a damaged key does not load. A pure
- * key is kept to sign with; no scheme names HashSLH-DSA, so such a key's
- * private half is not. */
+ * key signs with these bytes; a HashSLH-DSA key has no scheme to sign under
+ * and keeps them to be written again. */
 static GCERT_Result load_slhdsa(GCERT_Key * k, const GCERT_PqSig * s, const GCERT_Pkcs8 * v) {
   GSEC_Result made;
 
@@ -271,9 +289,7 @@ static GCERT_Result load_slhdsa(GCERT_Key * k, const GCERT_PqSig * s, const GCER
       gsec_equal(v->pub, k->pub, s->pk_len) != GSEC_OK)) {
     return GCERT_ERR_CORRUPT;
   }
-  if (s->prehash == 0) {
-    memcpy(k->pq_sk, v->scalar, s->sk_len);
-  }
+  memcpy(k->pq_sk, v->scalar, s->sk_len);
   k->kind = s->kind;
   k->pub_len = s->pk_len;
   return GCERT_OK;
@@ -377,6 +393,19 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
         result = GCERT_ERR_UNSUPPORTED;
         break;
       }
+      /* An RSAPublicKey carried beside the numbers must be theirs. The parser
+       * has checked one; a caller's view has not been. */
+      if (v->pub != NULL) {
+        GCERT_Pkcs8 numbers = *v;
+        numbers.n = n;
+        numbers.n_len = nl;
+        numbers.e = e;
+        numbers.e_len = el;
+        result = gcert_pkcs8_check_rsa_public(v->pub, v->pub_len, &numbers);
+        if (result != GCERT_OK) {
+          break;
+        }
+      }
       k->kind = GCERT_X509_RSA;
       memcpy(k->n, n, nl);
       k->n_len = nl;
@@ -472,6 +501,265 @@ GCERT_Result gcert_key_from_pkcs8(const GCERT_Allocator * allocator, const void 
     return result;
   }
   return gcert_key_from_pkcs8_view(allocator, &view, out);
+}
+
+/* Whether @p p and @p n are a field that may be read. */
+static int field_ok(const unsigned char * p, size_t n) {
+  return p != NULL || n == 0;
+}
+
+GCERT_Result gcert_key_from_parts(const GCERT_Allocator * allocator,
+    const GCERT_Pkcs8 * v, GCERT_Key ** out) {
+  int crt;
+
+  if (out == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  *out = NULL;
+  if (v == NULL || !field_ok(v->n, v->n_len) || !field_ok(v->e, v->e_len) ||
+      !field_ok(v->d, v->d_len) || !field_ok(v->scalar, v->scalar_len) ||
+      !field_ok(v->expanded, v->expanded_len) || !field_ok(v->pub, v->pub_len) ||
+      !field_ok(v->p, v->p_len) || !field_ok(v->q, v->q_len) ||
+      !field_ok(v->dp, v->dp_len) || !field_ok(v->dq, v->dq_len) ||
+      !field_ok(v->qinv, v->qinv_len)) {
+    return GCERT_ERR_INVALID;
+  }
+  if (v->kind == GCERT_PKCS8_RSA) {
+    crt = (v->p != NULL) + (v->q != NULL) + (v->dp != NULL) + (v->dq != NULL) +
+        (v->qinv != NULL);
+    if (v->n == NULL || v->e == NULL || v->d == NULL || (crt != 0 && crt != 5)) {
+      return GCERT_ERR_INVALID;
+    }
+  } else if (v->scalar == NULL && v->expanded == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  return gcert_key_from_pkcs8_view(allocator, v, out);
+}
+
+GCERT_Result gcert_key_from_rsa(const GCERT_Allocator * allocator,
+    const GSEC_RsaPrivateKey * rsa, GCERT_Key ** out) {
+  unsigned char numbers[GSEC_RSA_PRIVATE_KEY_EXPORT_MAX];
+  GSEC_RsaPrivateParts parts;
+  GCERT_Pkcs8 v;
+  GCERT_Result result;
+
+  if (out == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  *out = NULL;
+  if (rsa == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  result = gcert_from_gsec(gsec_rsa_private_key_export(rsa, numbers, sizeof numbers, &parts));
+  if (result == GCERT_OK) {
+    memset(&v, 0, sizeof v);
+    v.kind = GCERT_PKCS8_RSA;
+    v.n = parts.n;
+    v.n_len = parts.n_len;
+    v.e = parts.e;
+    v.e_len = parts.e_len;
+    v.d = parts.d;
+    v.d_len = parts.d_len;
+    v.p = parts.p;
+    v.p_len = parts.p_len;
+    v.q = parts.q;
+    v.q_len = parts.q_len;
+    v.dp = parts.dp;
+    v.dp_len = parts.dp_len;
+    v.dq = parts.dq;
+    v.dq_len = parts.dq_len;
+    v.qinv = parts.qinv;
+    v.qinv_len = parts.qinv_len;
+    result = gcert_key_from_pkcs8_view(allocator, &v, out);
+  }
+  (void)gsec_wipe(numbers, sizeof numbers);
+  return result;
+}
+
+/* ---- writing ----------------------------------------------------------- */
+
+/* The AlgorithmIdentifiers, whole. rsaEncryption takes a NULL (RFC 8017
+ * appendix A.1), id-ecPublicKey names its curve (RFC 5480 section 2.1.1) and
+ * id-Ed25519 has no parameters (RFC 8410 section 3). The post-quantum ones are
+ * in their table. */
+static const unsigned char ALG_RSA[] = {
+  0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00
+};
+static const unsigned char ALG_P256[] = {
+  0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07
+};
+static const unsigned char ALG_P384[] = {
+  0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22
+};
+static const unsigned char ALG_P521[] = {
+  0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23
+};
+static const unsigned char ALG_ED25519[] = {0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70};
+
+/* A non-negative INTEGER from a big-endian magnitude: the fewest octets, with
+ * a zero in front when the first would read as a sign. */
+static size_t put_unsigned(unsigned char * out, const unsigned char * v, size_t n) {
+  size_t zero;
+
+  while (n > 1u && v[0] == 0) {
+    v++;
+    n--;
+  }
+  zero = (v[0] & 0x80u) != 0 ? 1u : 0u;
+  out[0] = 0;
+  memcpy(out + zero, v, n);
+  return gcert_der_wrap(out, n + zero, 0x02);
+}
+
+/* RSAPrivateKey (RFC 8017 appendix A.1.2), version 0, two primes. */
+static GCERT_Result put_rsa(const GCERT_Key * k, unsigned char * out, size_t * len) {
+  unsigned char numbers[GSEC_RSA_PRIVATE_KEY_EXPORT_MAX];
+  GSEC_RsaPrivateParts parts;
+  GCERT_Result result;
+  size_t n = 0;
+
+  if (k->rsa == NULL) {
+    return GCERT_ERR_UNSUPPORTED; /* the form has no place for d alone */
+  }
+  result = gcert_from_gsec(gsec_rsa_private_key_export(k->rsa, numbers, sizeof numbers,
+      &parts));
+  if (result == GCERT_OK) {
+    static const unsigned char version[1] = {0};
+    n += put_unsigned(out + n, version, 1);
+    n += put_unsigned(out + n, parts.n, parts.n_len);
+    n += put_unsigned(out + n, parts.e, parts.e_len);
+    n += put_unsigned(out + n, parts.d, parts.d_len);
+    n += put_unsigned(out + n, parts.p, parts.p_len);
+    n += put_unsigned(out + n, parts.q, parts.q_len);
+    n += put_unsigned(out + n, parts.dp, parts.dp_len);
+    n += put_unsigned(out + n, parts.dq, parts.dq_len);
+    n += put_unsigned(out + n, parts.qinv, parts.qinv_len);
+    *len = gcert_der_wrap(out, n, 0x30);
+  }
+  (void)gsec_wipe(numbers, sizeof numbers);
+  return result;
+}
+
+/* ECPrivateKey (RFC 5915 section 3): version 1, the scalar at the curve's full
+ * width, the curve again in parameters [0], which the RFC requires, and the
+ * public key in publicKey [1], which it recommends. */
+static size_t put_ec(const GCERT_Key * k, const unsigned char * alg, size_t alg_len,
+    unsigned char * out) {
+  /* The curve's OID is what follows the SEQUENCE header and id-ecPublicKey. */
+  const unsigned char * curve = alg + 11;
+  size_t curve_len = alg_len - 11u;
+  size_t n = 0;
+  unsigned char * part;
+  size_t m;
+
+  out[n++] = 0x02;
+  out[n++] = 0x01;
+  out[n++] = 0x01;
+  memcpy(out + n, k->scalar, k->scalar_len);
+  n += gcert_der_wrap(out + n, k->scalar_len, 0x04);
+  memcpy(out + n, curve, curve_len);
+  n += gcert_der_wrap(out + n, curve_len, 0xa0);
+  part = out + n;
+  part[0] = 0; /* no unused bits */
+  part[1] = 4; /* uncompressed */
+  memcpy(part + 2, k->pub, k->pub_len);
+  m = gcert_der_wrap(part, k->pub_len + 2u, 0x03);
+  n += gcert_der_wrap(part, m, 0xa1);
+  return gcert_der_wrap(out, n, 0x30);
+}
+
+/* The contents of privateKey for @p k, and its AlgorithmIdentifier. */
+static GCERT_Result put_private(const GCERT_Key * k, unsigned char * out, size_t * len,
+    const unsigned char ** alg, size_t * alg_len) {
+  const GCERT_PqSig * m;
+
+  switch (k->kind) {
+    case GCERT_X509_RSA:
+      *alg = ALG_RSA;
+      *alg_len = sizeof ALG_RSA;
+      return put_rsa(k, out, len);
+    case GCERT_X509_P256:
+    case GCERT_X509_P384:
+    case GCERT_X509_P521:
+      *alg = k->kind == GCERT_X509_P256 ? ALG_P256
+          : (k->kind == GCERT_X509_P384 ? ALG_P384 : ALG_P521);
+      *alg_len = k->kind == GCERT_X509_P256 ? sizeof ALG_P256 : sizeof ALG_P384;
+      *len = put_ec(k, *alg, *alg_len, out);
+      return GCERT_OK;
+    case GCERT_X509_ED25519:
+      /* CurvePrivateKey, an OCTET STRING (RFC 8410 section 7). */
+      memcpy(out, k->scalar, 32);
+      *len = gcert_der_wrap(out, 32, 0x04);
+      *alg = ALG_ED25519;
+      *alg_len = sizeof ALG_ED25519;
+      return GCERT_OK;
+    default:
+      break;
+  }
+  m = gcert_pqsig_by_kind(k->kind);
+  if (m == NULL) {
+    return GCERT_ERR_INTERNAL;
+  }
+  *alg = m->alg;
+  *alg_len = sizeof m->alg;
+  if (m->mldsa == NULL) {
+    memcpy(out, k->pq_sk, m->sk_len); /* RFC 9909 section 7: the bytes themselves */
+    *len = m->sk_len;
+  } else if (k->scalar_len != 0) {
+    /* RFC 9881 section 6 recommends the seed: seed [0] IMPLICIT. */
+    memcpy(out, k->scalar, k->scalar_len);
+    *len = gcert_der_wrap(out, k->scalar_len, 0x80);
+  } else {
+    /* The seed cannot be had back from an expanded key. */
+    memcpy(out, k->pq_sk, m->sk_len);
+    *len = gcert_der_wrap(out, m->sk_len, 0x04);
+  }
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_key_to_pkcs8(const GCERT_Key * k, void * out, size_t cap,
+    size_t * out_len) {
+  unsigned char der[GCERT_PKCS8_DER_MAX];
+  unsigned char body[GCERT_PKCS8_DER_MAX];
+  const unsigned char * alg = NULL;
+  size_t alg_len = 0;
+  size_t body_len = 0;
+  size_t n = 0;
+  GCERT_Result result;
+
+  if (out_len == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  *out_len = 0;
+  if (k == NULL || (out == NULL && cap != 0)) {
+    return GCERT_ERR_INVALID;
+  }
+  result = put_private(k, body, &body_len, &alg, &alg_len);
+  if (result == GCERT_OK) {
+    der[n++] = 0x02; /* version v1(0): no publicKey (RFC 5958 section 2) */
+    der[n++] = 0x01;
+    der[n++] = 0x00;
+    memcpy(der + n, alg, alg_len);
+    n += alg_len;
+    memcpy(der + n, body, body_len);
+    n += gcert_der_wrap(der + n, body_len, 0x04);
+    n = gcert_der_wrap(der, n, 0x30);
+    if (n > cap) {
+      result = GCERT_ERR_LIMIT;
+    } else {
+      memcpy(out, der, n);
+      *out_len = n;
+    }
+  }
+  (void)gsec_wipe(body, sizeof body);
+  (void)gsec_wipe(der, sizeof der);
+  if (result != GCERT_OK && out != NULL) {
+    (void)gsec_wipe(out, cap);
+  }
+  return result;
 }
 
 /* PKCS#1 RSAPrivateKey: SEQUENCE { version, n, e, d, p, q, dP, dQ, qInv }. */
@@ -729,9 +1017,55 @@ static size_t der_ecdsa(unsigned char out[ECDSA_DER_MAX], const unsigned char * 
 
 /* ---- signing ----------------------------------------------------------- */
 
-/* Both readings: under TLS 1.3 an ECDSA scheme signs with the curve's own
- * hash, and under TLS 1.2 with the hash its code point names. */
-static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls12,
+/* The RSA signature of a message, or with @p hashed of its digest, with the
+ * CRT key object when there is one and with d when there is not. */
+static GCERT_Result rsa_pkcs1(const GCERT_Key * k, const SchemeInfo * s, int hashed,
+    const void * msg, size_t msg_len, void * out, size_t sl) {
+  GSEC_Result made;
+
+  if (k->rsa != NULL) {
+    made = hashed
+        ? gsec_rsa_private_key_pkcs1_v15_sign_digest(k->rsa, s->hash, msg, msg_len, out, sl)
+        : gsec_rsa_private_key_pkcs1_v15_sign(k->rsa, s->hash, msg, msg_len, out, sl);
+  } else {
+    made = hashed
+        ? gsec_rsa_private_pkcs1_v15_sign_digest(s->hash, k->n, k->n_len, k->e, k->e_len,
+              k->d, k->d_len, msg, msg_len, out, sl)
+        : gsec_rsa_private_pkcs1_v15_sign(s->hash, k->n, k->n_len, k->e, k->e_len, k->d,
+              k->d_len, msg, msg_len, out, sl);
+  }
+  return gcert_from_gsec(made);
+}
+
+/* As rsa_pkcs1, for PSS with a salt of the digest's length. */
+static GCERT_Result rsa_pss(const GCERT_Key * k, const SchemeInfo * s, int hashed,
+    const void * msg, size_t msg_len, void * out, size_t sl, const unsigned char * salt) {
+  GSEC_Result made;
+
+  if (k->rsa != NULL) {
+    made = hashed
+        ? gsec_rsa_private_key_pss_sign_digest(k->rsa, s->hash, s->hash, msg, msg_len, out,
+              sl, salt, s->digest)
+        : gsec_rsa_private_key_pss_sign(k->rsa, s->hash, s->hash, msg, msg_len, out, sl,
+              salt, s->digest);
+  } else {
+    made = hashed
+        ? gsec_rsa_private_pss_sign_digest(s->hash, s->hash, k->n, k->n_len, k->e, k->e_len,
+              k->d, k->d_len, msg, msg_len, out, sl, salt, s->digest)
+        : gsec_rsa_private_pss_sign(s->hash, s->hash, k->n, k->n_len, k->e, k->e_len, k->d,
+              k->d_len, msg, msg_len, out, sl, salt, s->digest);
+  }
+  return gcert_from_gsec(made);
+}
+
+/* How sign_by reads its input: a message under TLS 1.3 or TLS 1.2, or a digest
+ * the caller made. */
+typedef enum { SIGN_TLS13, SIGN_TLS12, SIGN_DIGEST } SignAs;
+
+/* One function for the three: under TLS 1.3 an ECDSA scheme signs with the
+ * curve's own hash, and under TLS 1.2 with the hash its code point names. A
+ * digest is signed where that hashing would have put it. */
+static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, SignAs as,
     const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len) {
   const SchemeInfo * s = scheme_info(scheme);
   unsigned char raw[132];
@@ -742,14 +1076,22 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
     return GCERT_ERR_INVALID;
   }
   *out_len = 0;
-  if (k == NULL || (msg == NULL && msg_len != 0) || (out == NULL && cap != 0)) {
+  if (k == NULL || (msg == NULL && (msg_len != 0 || as == SIGN_DIGEST)) ||
+      (out == NULL && cap != 0)) {
     return GCERT_ERR_INVALID;
   }
-  if (!fits(s, k->kind, tls12)) {
+  if (as == SIGN_DIGEST ? !fits_digest(s, k->kind)
+                        : !fits(s, k->kind, as == SIGN_TLS12)) {
     if (out != NULL) {
       (void)gsec_wipe(out, cap);
     }
     return GCERT_ERR_UNSUPPORTED;
+  }
+  if (as == SIGN_DIGEST && msg_len != s->digest) {
+    if (out != NULL) {
+      (void)gsec_wipe(out, cap);
+    }
+    return GCERT_ERR_INVALID;
   }
   switch (k->kind) {
     case GCERT_X509_ED25519:
@@ -767,7 +1109,9 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
     case GCERT_X509_P521: {
       const Curve * c = curve_of(k->kind);
       unsigned char der[ECDSA_DER_MAX];
-      if (tls12) {
+      if (as == SIGN_DIGEST) {
+        result = gcert_from_gsec(c->sign_digest(k->scalar, s->ec_hash, msg, msg_len, raw));
+      } else if (as == SIGN_TLS12) {
         unsigned char digest[64];
         result = digest_of(s->ec_hash, msg, msg_len, digest);
         if (result == GCERT_OK) {
@@ -800,18 +1144,11 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, int tls
       if (s->pss) {
         result = gcert_from_gsec(gsec_random_bytes(salt, s->digest, NULL));
         if (result == GCERT_OK) {
-          result = gcert_from_gsec(k->rsa != NULL
-              ? gsec_rsa_private_key_pss_sign(k->rsa, s->hash, s->hash, msg, msg_len, out, sl,
-                  salt, s->digest)
-              : gsec_rsa_private_pss_sign(s->hash, s->hash, k->n, k->n_len, k->e, k->e_len,
-                  k->d, k->d_len, msg, msg_len, out, sl, salt, s->digest));
+          result = rsa_pss(k, s, as == SIGN_DIGEST, msg, msg_len, out, sl, salt);
         }
         (void)gsec_wipe(salt, sizeof salt);
       } else {
-        result = gcert_from_gsec(k->rsa != NULL
-            ? gsec_rsa_private_key_pkcs1_v15_sign(k->rsa, s->hash, msg, msg_len, out, sl)
-            : gsec_rsa_private_pkcs1_v15_sign(s->hash, k->n, k->n_len, k->e, k->e_len, k->d,
-                k->d_len, msg, msg_len, out, sl));
+        result = rsa_pkcs1(k, s, as == SIGN_DIGEST, msg, msg_len, out, sl);
       }
       if (result == GCERT_OK) {
         *out_len = sl;
@@ -871,12 +1208,17 @@ size_t gcert_key_signature_max(const GCERT_Key * k) {
 
 GCERT_Result gcert_key_sign(const GCERT_Key * k, GCERT_SigScheme scheme, const void * msg,
     size_t msg_len, void * out, size_t cap, size_t * out_len) {
-  return sign_by(k, scheme, 0, msg, msg_len, out, cap, out_len);
+  return sign_by(k, scheme, SIGN_TLS13, msg, msg_len, out, cap, out_len);
 }
 
 GCERT_Result gcert_key_sign_tls12(const GCERT_Key * k, GCERT_SigScheme scheme,
     const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len) {
-  return sign_by(k, scheme, 1, msg, msg_len, out, cap, out_len);
+  return sign_by(k, scheme, SIGN_TLS12, msg, msg_len, out, cap, out_len);
+}
+
+GCERT_Result gcert_key_sign_digest(const GCERT_Key * k, GCERT_SigScheme scheme,
+    const void * digest, size_t digest_len, void * out, size_t cap, size_t * out_len) {
+  return sign_by(k, scheme, SIGN_DIGEST, digest, digest_len, out, cap, out_len);
 }
 
 /* ---- verifying --------------------------------------------------------- */

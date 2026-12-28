@@ -251,6 +251,79 @@ GCERT_API GCERT_Result gcert_pkcs8_decrypt(const void * der, size_t len,
     const void * password, size_t password_len, void * out, size_t out_cap,
     size_t * out_len, const GCERT_Limits * limits);
 
+/** AES-256-CBC, the default. */
+#define GCERT_PKCS8_AES256_CBC 1u
+/** AES-192-CBC. */
+#define GCERT_PKCS8_AES192_CBC 2u
+/** AES-128-CBC. */
+#define GCERT_PKCS8_AES128_CBC 3u
+
+/** PBKDF2 with HMAC-SHA-256, the default. */
+#define GCERT_PKCS8_PBKDF2_SHA256 1u
+/** PBKDF2 with HMAC-SHA-384. */
+#define GCERT_PKCS8_PBKDF2_SHA384 2u
+/** PBKDF2 with HMAC-SHA-512. */
+#define GCERT_PKCS8_PBKDF2_SHA512 3u
+
+/** The PBKDF2 iteration count ::gcert_pkcs8_encrypt uses when none is
+ * given. */
+#define GCERT_PKCS8_ITERATIONS_DEFAULT 600000u
+
+/** The most ::gcert_pkcs8_encrypt's output exceeds its input by. */
+#define GCERT_PKCS8_ENCRYPT_OVERHEAD 144u
+
+/**
+ * @brief How ::gcert_pkcs8_encrypt protects a key. A field of 0 means the
+ * default, so a zeroed structure is the default.
+ */
+typedef struct GCERT_Pkcs8Encryption {
+  uint32_t cipher;     ///< ::GCERT_PKCS8_AES256_CBC and its siblings.
+  uint32_t prf;        ///< ::GCERT_PKCS8_PBKDF2_SHA256 and its siblings.
+  /** PBKDF2 iterations, at most ::GCERT_PBE_ITERATIONS_DEFAULT, so that the
+   * default limits can open the result. Default
+   * ::GCERT_PKCS8_ITERATIONS_DEFAULT. A small count makes a password cheap to
+   * guess. */
+  uint32_t iterations;
+} GCERT_Pkcs8Encryption;
+
+/**
+ * @brief Encrypt a PrivateKeyInfo under a password.
+ *
+ * The result is a DER EncryptedPrivateKeyInfo (RFC 5958 section 3) with
+ * PBES2 (RFC 8018 section 6.2): PBKDF2 over a fresh 16-byte salt, and AES in
+ * CBC with the padding of RFC 8018 section 6.1.1 under a fresh 16-byte IV.
+ * ::gcert_pkcs8_decrypt opens it, ::gcert_pem_encode armours it under the
+ * label ENCRYPTED PRIVATE KEY, and ::gcert_key_from_pem reads that.
+ *
+ * The form carries no MAC, so it hides the key and does not show whether it
+ * was altered (see ::gcert_pkcs8_decrypt).
+ *
+ * @param der The PrivateKeyInfo, such as ::gcert_key_to_pkcs8 writes. It
+ *   must be one ::gcert_pkcs8_parse reads, so that ::gcert_pkcs8_decrypt can
+ *   give it back. It may not overlap @p out.
+ * @param len Length of @p der.
+ * @param password The password's bytes, used as they are. NULL only when
+ *   @p password_len is 0.
+ * @param password_len Length of @p password.
+ * @param options NULL for the defaults.
+ * @param out Receives the DER. Wiped on any failure. NULL only when @p cap is
+ *   0.
+ * @param cap Its capacity. @p len + ::GCERT_PKCS8_ENCRYPT_OVERHEAD always
+ *   suffices.
+ * @param out_len Receives the length. Not NULL.
+ * @return ::GCERT_OK; ::GCERT_ERR_INVALID for a NULL argument;
+ *   ::GCERT_ERR_CORRUPT when @p der is not a PrivateKeyInfo;
+ *   ::GCERT_ERR_UNSUPPORTED for an unknown cipher or PRF, or a key
+ *   ::gcert_pkcs8_parse does not read;
+ *   ::GCERT_ERR_LIMIT for a @p cap too small, an input longer than
+ *   ::gcert_pkcs8_decrypt takes, or too many iterations; or ::GCERT_ERR_IO
+ *   when the kernel generator failed.
+ */
+GCERT_API GCERT_Result gcert_pkcs8_encrypt(const void * der, size_t len,
+    const void * password, size_t password_len,
+    const GCERT_Pkcs8Encryption * options, void * out, size_t cap,
+    size_t * out_len);
+
 #ifdef __cplusplus
 }
 #endif

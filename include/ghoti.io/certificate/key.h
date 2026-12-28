@@ -57,6 +57,11 @@
  * that lacks them, or gives one as zero, signs with the private exponent. The
  * private exponent is checked at load in either case.
  *
+ * A key also signs a digest the caller made (::gcert_key_sign_digest), for an
+ * RSA or elliptic-curve key, and can be written back as PKCS#8
+ * (::gcert_key_to_pkcs8, then ::gcert_pkcs8_encrypt to put it under a
+ * password).
+ *
  * A loaded key holds secret bytes. ::gcert_key_free wipes them. The key
  * object is not thread-safe to free while another thread signs; signing
  * with one key from several threads is.
@@ -68,7 +73,9 @@
 #include <ghoti.io/certificate/allocator.h>
 #include <ghoti.io/certificate/core.h>
 #include <ghoti.io/certificate/macros.h>
+#include <ghoti.io/certificate/pkcs8.h>
 #include <ghoti.io/certificate/x509.h>
+#include <ghoti.io/security/rsa.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -156,9 +163,9 @@ typedef struct GCERT_Key GCERT_Key;
  * set, and a key that disagrees, with its own root or with a public key
  * carried beside it, is ::GCERT_ERR_CORRUPT. A pure SLH-DSA key signs under
  * the one ::GCERT_SigScheme of its set, ::GCERT_SIG_SLHDSA_SHA2_128S and its
- * siblings. No scheme names HashSLH-DSA, so such a key is matched and
- * published and its object keeps only the public half. ::gcert_x509_issue
- * takes the private key bytes of either from ::gcert_pkcs8_parse.
+ * siblings. No scheme names HashSLH-DSA, so such a key signs under none: it is
+ * matched, published and written. ::gcert_x509_issue takes the private key
+ * bytes of either from ::gcert_pkcs8_parse.
  *
  * @param allocator NULL for cutil's default. Kept; it must outlive the key.
  *   The key object made for an RSA key with CRT values, which holds its
@@ -190,6 +197,130 @@ GCERT_API GCERT_Result gcert_key_from_pkcs8(const GCERT_Allocator * allocator,
 GCERT_API GCERT_Result gcert_key_from_pem(const GCERT_Allocator * allocator,
     const void * pem, size_t len, const void * password, size_t password_len,
     const GCERT_Limits * limits, GCERT_Key ** out);
+
+/**
+ * @brief Make a key from its numbers.
+ *
+ * @p parts is the view ::gcert_pkcs8_parse fills, filled here by the caller:
+ * set @c kind, set the fields that kind uses, and leave the rest NULL with a
+ * length of 0, which zeroing the structure first does.
+ * - ::GCERT_PKCS8_RSA: @c n, @c e and @c d, and either all five of @c p,
+ *   @c q, @c dp, @c dq and @c qinv or none of them. Numbers are big-endian;
+ *   leading zeros are allowed. A key without the five signs with @c d and
+ *   cannot be written with ::gcert_key_to_pkcs8, so give them when they are
+ *   known. @c pub, when set, is the DER RSAPublicKey and must be @c n's and
+ *   @c e's.
+ * - ::GCERT_PKCS8_P256, P384, P521: @c scalar, at the curve's full width.
+ * - ::GCERT_PKCS8_ED25519: @c scalar, the 32-byte seed.
+ * - ML-DSA: @c scalar, the 32-byte seed, or @c expanded, or both. A key made
+ *   from the seed is written with the seed.
+ * - SLH-DSA and HashSLH-DSA: @c scalar, the 4n bytes of FIPS 205.
+ * For every kind but RSA, @c pub, when set, is the public key's octets and
+ * must be the private key's.
+ *
+ * The numbers are checked exactly as ::gcert_key_from_pkcs8 checks a file's,
+ * and are copied, so the caller can wipe them on return.
+ *
+ * @param allocator As ::gcert_key_from_pkcs8 takes it.
+ * @param parts The numbers. Not NULL.
+ * @param out Receives the key. Not NULL.
+ * @return ::GCERT_OK; ::GCERT_ERR_INVALID for a NULL argument, a NULL field
+ *   with a length, or a field the kind needs that is absent;
+ *   ::GCERT_ERR_UNSUPPORTED for a kind that is not one of these or an RSA
+ *   number past the limits; ::GCERT_ERR_CORRUPT for numbers that are not a
+ *   key of the kind; ::GCERT_ERR_MISMATCH for RSA numbers that are not one
+ *   key; or ::GCERT_ERR_OOM.
+ */
+GCERT_API GCERT_Result gcert_key_from_parts(const GCERT_Allocator * allocator,
+    const GCERT_Pkcs8 * parts, GCERT_Key ** out);
+
+/**
+ * @brief Make a key from a `security` RSA key object, such as a generated one.
+ *
+ * The numbers are copied; @p rsa stays the caller's, who may free it at once.
+ *
+ * @param allocator As ::gcert_key_from_pkcs8 takes it.
+ * @param rsa The key. Not NULL.
+ * @param out Receives the key. Not NULL.
+ * @return ::GCERT_OK, ::GCERT_ERR_INVALID or ::GCERT_ERR_OOM.
+ */
+GCERT_API GCERT_Result gcert_key_from_rsa(const GCERT_Allocator * allocator,
+    const GSEC_RsaPrivateKey * rsa, GCERT_Key ** out);
+
+/** Room for the PKCS#8 form of any key ::gcert_key_to_pkcs8 writes: an
+ * ML-DSA-87 expanded key is the longest. */
+#define GCERT_PKCS8_DER_MAX 5120u
+
+/**
+ * @brief Write a key as an unencrypted PKCS#8 PrivateKeyInfo, in DER.
+ *
+ * Version 0, with no attributes and no publicKey (RFC 5208 section 5, and
+ * OneAsymmetricKey v1 of RFC 5958). The privateKey is:
+ * - RSA: a two-prime RSAPrivateKey (RFC 8017 appendix A.1.2). A key that was
+ *   loaded without its CRT values cannot be written
+ *   (::GCERT_ERR_UNSUPPORTED): the form has no place for d alone.
+ * - P-256, P-384, P-521: an ECPrivateKey with the curve and the uncompressed
+ *   public key (RFC 5915).
+ * - Ed25519: the seed in an OCTET STRING (RFC 8410 section 7). No public key
+ *   is added, which keeps the form every reader of version 0 takes.
+ * - ML-DSA: the seed, as RFC 9881 section 6 recommends, when the key was made
+ *   from one; otherwise the expanded key, from which a seed cannot be had.
+ * - SLH-DSA and HashSLH-DSA: the 4n bytes (RFC 9909 section 7).
+ *
+ * The output is a private key in the clear: wipe it with ::gsec_wipe when
+ * done, or give it to ::gcert_pkcs8_encrypt. ::gcert_pem_encode armours it
+ * under the label PRIVATE KEY, and ::gcert_key_from_pem reads that back.
+ *
+ * @param key The key.
+ * @param out Receives the DER. Wiped on any failure. NULL only when @p cap is
+ *   0.
+ * @param cap Its capacity. ::GCERT_PKCS8_DER_MAX always suffices.
+ * @param out_len Receives the length. Not NULL.
+ * @return ::GCERT_OK, ::GCERT_ERR_LIMIT when @p cap is too small,
+ *   ::GCERT_ERR_UNSUPPORTED as above, or ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_key_to_pkcs8(const GCERT_Key * key, void * out,
+    size_t cap, size_t * out_len);
+
+/**
+ * @brief Whether a key of @p kind signs a digest under @p scheme.
+ *
+ * True for an RSA key with an RSA scheme, and for a P-256, P-384 or P-521 key
+ * with an ECDSA scheme, which here names the hash only, as under TLS 1.2: a
+ * digest carries no curve. False for Ed25519, ML-DSA and SLH-DSA keys and
+ * schemes, which sign the message itself. Pure Ed25519 has no digest form
+ * (RFC 8032's Ed25519ph is another algorithm, whose signatures do not verify
+ * as Ed25519); the same holds of ML-DSA against HashML-DSA and SLH-DSA
+ * against HashSLH-DSA.
+ *
+ * @return 1 if so, 0 if not.
+ */
+GCERT_API int gcert_key_scheme_fits_digest(GCERT_SigScheme scheme, uint32_t kind);
+
+/**
+ * @brief Sign a digest the caller made.
+ *
+ * For a document hashed in pieces, or a format that hands over the hash. The
+ * signature is what ::gcert_key_sign gives for a message with this digest
+ * (for an elliptic curve, what ::gcert_key_sign_tls12 gives, which is the
+ * same where both are defined): equal byte for byte for PKCS#1 v1.5 and
+ * ECDSA, and a PSS signature with a fresh salt of the digest's length. It
+ * verifies with ::gcert_x509_verify_signature, or for an ECDSA scheme whose
+ * curve is not the key's with ::gcert_x509_verify_signature_tls12. The library
+ * cannot tell which hash made a digest, so @p scheme must name the one that
+ * did.
+ *
+ * Output, buffer and wipe rules are ::gcert_key_sign's.
+ *
+ * @param digest The digest. Not NULL.
+ * @param digest_len Its length, which must be that of @p scheme's hash.
+ * @return As ::gcert_key_sign; ::GCERT_ERR_UNSUPPORTED is
+ *   ::gcert_key_scheme_fits_digest being 0; a wrong @p digest_len is
+ *   ::GCERT_ERR_INVALID.
+ */
+GCERT_API GCERT_Result gcert_key_sign_digest(const GCERT_Key * key,
+    GCERT_SigScheme scheme, const void * digest, size_t digest_len, void * out,
+    size_t cap, size_t * out_len);
 
 /** @brief Wipe and free a key. NULL is allowed. */
 GCERT_API void gcert_key_free(GCERT_Key * key);

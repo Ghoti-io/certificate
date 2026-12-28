@@ -518,7 +518,7 @@ static GCERT_Result parse_tail(const unsigned char * cursor, size_t left, int ve
 /* An RSA publicKey is the DER of an RSAPublicKey, as in a certificate's
  * SubjectPublicKeyInfo (RFC 8017 appendix A.1.1). It must be the modulus and
  * public exponent of the private key. */
-static GCERT_Result check_rsa_public(const unsigned char * p, size_t n,
+GCERT_Result gcert_pkcs8_check_rsa_public(const unsigned char * p, size_t n,
     const GCERT_Pkcs8 * key) {
   GCERT_Der seq;
   GCERT_Der field;
@@ -589,7 +589,7 @@ static GCERT_Result check_public(const unsigned char * p, size_t n, const GCERT_
     return GCERT_OK;
   }
   if (out->kind == GCERT_PKCS8_RSA) {
-    result = check_rsa_public(p, n, out);
+    result = gcert_pkcs8_check_rsa_public(p, n, out);
   } else if (pq != NULL) {
     result = n == pq->pk_len ? GCERT_OK : GCERT_ERR_CORRUPT;
   } else if (out->kind == GCERT_PKCS8_ED25519) {

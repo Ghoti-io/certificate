@@ -105,6 +105,9 @@ includes every one of them.
 | I want to... | Header | Start with |
 | --- | --- | --- |
 | Load a private key and sign with it | [`key.h`](include/ghoti.io/certificate/key.h) | `gcert_key_from_pem()`, `gcert_key_sign()` |
+| Sign a digest made elsewhere (RSA, ECDSA) | [`key.h`](include/ghoti.io/certificate/key.h) | `gcert_key_sign_digest()` |
+| Store a private key, with or without a password | [`key.h`](include/ghoti.io/certificate/key.h), [`pkcs8.h`](include/ghoti.io/certificate/pkcs8.h) | `gcert_key_to_pkcs8()`, `gcert_pkcs8_encrypt()` |
+| Make a key from its numbers, or from a generated RSA key | [`key.h`](include/ghoti.io/certificate/key.h) | `gcert_key_from_parts()`, `gcert_key_from_rsa()` |
 | Check a signature with a certificate's key | [`key.h`](include/ghoti.io/certificate/key.h) | `gcert_x509_verify_signature()` |
 | Read one certificate | [`x509.h`](include/ghoti.io/certificate/x509.h) | `gcert_x509_parse()` |
 | Issue a certificate | [`x509.h`](include/ghoti.io/certificate/x509.h) | `gcert_x509_issue()` |

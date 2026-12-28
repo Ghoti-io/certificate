@@ -499,3 +499,25 @@ GCERT_Result gcert_der_time(const GCERT_Der * v, int64_t * unix_time) {
       second;
   return GCERT_OK;
 }
+
+size_t gcert_der_wrap(unsigned char * buf, size_t n, unsigned char tag) {
+  size_t octets = 0;
+  size_t head;
+  size_t i;
+
+  if (n > 127u) {
+    size_t left = n;
+    while (left != 0) {
+      octets++;
+      left >>= 8;
+    }
+  }
+  head = 2u + octets;
+  memmove(buf + head, buf, n);
+  buf[0] = tag;
+  buf[1] = (unsigned char)(octets == 0 ? n : 0x80u | octets);
+  for (i = 0; i < octets; i++) {
+    buf[2u + i] = (unsigned char)(n >> (8u * (octets - 1u - i)));
+  }
+  return head + n;
+}

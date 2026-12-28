@@ -22,17 +22,20 @@
  * @file
  *
  * PBES2 with PBKDF2 and AES-CBC or three-key Triple DES. The padding
- * check walks the whole last block and only then branches.
+ * check walks the whole last block and only then branches. Encryption writes
+ * AES only.
  */
 
 #include <ghoti.io/certificate/macros.h>
 #include "../core/sec_result.h"
 
 #include <ghoti.io/certificate/pkcs12.h>
+#include <ghoti.io/certificate/pkcs8.h>
 
 #include <ghoti.io/security/aes_cbc.h>
 #include <ghoti.io/security/des.h>
 #include <ghoti.io/security/pbkdf2.h>
+#include <ghoti.io/security/random.h>
 #include <ghoti.io/security/secret.h>
 
 #include "../der/der_int.h"
@@ -364,4 +367,221 @@ GCERT_Result gcert_pbes2_decrypt(uint32_t iter_max, const GCERT_Der * alg,
     return result;
   }
   return gcert_pkcs7_unpad(out, ct_len, block, out_len);
+}
+
+/* ---- writing ----------------------------------------------------------- */
+
+#define ENCRYPT_SALT_LEN 16u
+/* The AlgorithmIdentifier below is under 120 bytes; this is room for it. */
+#define ENCRYPT_ALG_MAX 128u
+
+static size_t put_value(unsigned char * out, unsigned char tag, const void * value,
+    size_t n) {
+  memcpy(out, value, n);
+  return gcert_der_wrap(out, n, tag);
+}
+
+/* The encryptionAlgorithm: PBES2 with its two parts (RFC 8018 appendix A.4).
+ * keyLength is left out, AES's identifiers fixing it; prf is written, its
+ * default being HMAC-SHA-1, which is never chosen here. */
+static size_t put_algorithm(unsigned char * out, const unsigned char * salt,
+    uint32_t iterations, const unsigned char * prf, size_t prf_len,
+    const unsigned char * cipher, size_t cipher_len, const unsigned char * iv) {
+  unsigned char count[4];
+  unsigned char * pbes2;
+  unsigned char * part;
+  unsigned char * inner;
+  size_t n = 0;
+  size_t m;
+  size_t k;
+  size_t first = 0;
+  size_t i;
+
+  n += put_value(out, 0x06, OID_PBES2, sizeof OID_PBES2);
+  pbes2 = out + n;
+
+  /* keyDerivationFunc: PBKDF2 { salt, iterationCount, prf }. */
+  part = pbes2;
+  m = put_value(part, 0x06, OID_PBKDF2, sizeof OID_PBKDF2);
+  inner = part + m;
+  k = put_value(inner, 0x04, salt, ENCRYPT_SALT_LEN);
+  for (i = 0; i < 4; i++) {
+    count[i] = (unsigned char)(iterations >> (24u - 8u * i));
+  }
+  while (first < 3 && count[first] == 0) {
+    first++;
+  }
+  {
+    unsigned char * integer = inner + k;
+    size_t zero = (count[first] & 0x80u) != 0 ? 1u : 0u;
+    integer[0] = 0;
+    memcpy(integer + zero, count + first, 4u - first);
+    k += gcert_der_wrap(integer, zero + 4u - first, 0x02);
+  }
+  {
+    unsigned char * alg = inner + k;
+    size_t a = put_value(alg, 0x06, prf, prf_len);
+    alg[a++] = 0x05; /* NULL parameters (RFC 8018 appendix B.1.2) */
+    alg[a++] = 0x00;
+    k += gcert_der_wrap(alg, a, 0x30);
+  }
+  m += gcert_der_wrap(inner, k, 0x30);
+  k = gcert_der_wrap(part, m, 0x30);
+
+  /* encryptionScheme: the cipher with its IV. */
+  part = pbes2 + k;
+  m = put_value(part, 0x06, cipher, cipher_len);
+  m += put_value(part + m, 0x04, iv, GSEC_AES_BLOCK_LEN);
+  k += gcert_der_wrap(part, m, 0x30);
+
+  n += gcert_der_wrap(pbes2, k, 0x30);
+  return gcert_der_wrap(out, n, 0x30);
+}
+
+/* The number of bytes a DER identifier and length take for @p n bytes. */
+static size_t head_len(size_t n) {
+  size_t head = 2;
+
+  if (n > 127u) {
+    while (n != 0) {
+      head++;
+      n >>= 8;
+    }
+  }
+  return head;
+}
+
+/* The identifier and length themselves. */
+static size_t put_head(unsigned char * out, unsigned char tag, size_t n) {
+  size_t head = head_len(n);
+  size_t i;
+
+  out[0] = tag;
+  if (head == 2) {
+    out[1] = (unsigned char)n;
+  } else {
+    out[1] = (unsigned char)(0x80u | (head - 2u));
+    for (i = 0; i < head - 2u; i++) {
+      out[2u + i] = (unsigned char)(n >> (8u * (head - 3u - i)));
+    }
+  }
+  return head;
+}
+
+GCERT_Result gcert_pkcs8_encrypt(const void * der, size_t len,
+    const void * password, size_t password_len,
+    const GCERT_Pkcs8Encryption * options, void * out, size_t cap,
+    size_t * out_len) {
+  uint32_t cipher_id = options != NULL ? options->cipher : 0;
+  uint32_t prf_id = options != NULL ? options->prf : 0;
+  uint32_t iterations = options != NULL ? options->iterations : 0;
+  const unsigned char * cipher = OID_AES256;
+  const unsigned char * prf = OID_HMAC_SHA256;
+  uint32_t hash = GSEC_PBKDF2_SHA256;
+  size_t key_len = 32;
+  unsigned char random[ENCRYPT_SALT_LEN + GSEC_AES_BLOCK_LEN];
+  unsigned char alg[ENCRYPT_ALG_MAX];
+  unsigned char key[32];
+  unsigned char * p = out;
+  GSEC_Limits limits;
+  GCERT_Pkcs8 parsed;
+  GCERT_Result result;
+  size_t alg_len;
+  size_t ct_len;
+  size_t body;
+  size_t total;
+  size_t n;
+
+  if (out_len == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  *out_len = 0;
+  if (der == NULL || (password == NULL && password_len != 0) ||
+      (out == NULL && cap != 0)) {
+    return GCERT_ERR_INVALID;
+  }
+  if (out != NULL) {
+    gsec_wipe(out, cap);
+  }
+  switch (cipher_id) {
+    case 0:
+    case GCERT_PKCS8_AES256_CBC:
+      break;
+    case GCERT_PKCS8_AES192_CBC:
+      cipher = OID_AES192;
+      key_len = 24;
+      break;
+    case GCERT_PKCS8_AES128_CBC:
+      cipher = OID_AES128;
+      key_len = 16;
+      break;
+    default:
+      return GCERT_ERR_UNSUPPORTED;
+  }
+  switch (prf_id) {
+    case 0:
+    case GCERT_PKCS8_PBKDF2_SHA256:
+      break;
+    case GCERT_PKCS8_PBKDF2_SHA384:
+      prf = OID_HMAC_SHA384;
+      hash = GSEC_PBKDF2_SHA384;
+      break;
+    case GCERT_PKCS8_PBKDF2_SHA512:
+      prf = OID_HMAC_SHA512;
+      hash = GSEC_PBKDF2_SHA512;
+      break;
+    default:
+      return GCERT_ERR_UNSUPPORTED;
+  }
+  if (iterations == 0) {
+    iterations = GCERT_PKCS8_ITERATIONS_DEFAULT;
+  }
+  /* The ciphertext is a whole block longer than a length that is a multiple
+   * of one, and gcert_pkcs8_decrypt takes no more than this. */
+  if (iterations > GCERT_PBE_ITERATIONS_DEFAULT ||
+      len >= GCERT_PKCS12_DER_MAX - GSEC_AES_BLOCK_LEN) {
+    return GCERT_ERR_LIMIT;
+  }
+  /* Only what gcert_pkcs8_decrypt would give back: it reports a plaintext it
+   * cannot parse as a wrong password. */
+  result = gcert_pkcs8_parse(der, len, &parsed);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  result = gcert_from_gsec(gsec_random_bytes(random, sizeof random, NULL));
+  if (result != GCERT_OK) {
+    return result;
+  }
+  /* The three OIDs of one family are one length each. */
+  alg_len = put_algorithm(alg, random, iterations, prf, sizeof OID_HMAC_SHA256,
+      cipher, sizeof OID_AES256, random + ENCRYPT_SALT_LEN);
+  ct_len = len - len % GSEC_AES_BLOCK_LEN + GSEC_AES_BLOCK_LEN;
+  body = alg_len + head_len(ct_len) + ct_len;
+  total = head_len(body) + body;
+  if (total > cap) {
+    return GCERT_ERR_LIMIT;
+  }
+  n = put_head(p, 0x30, body);
+  memcpy(p + n, alg, alg_len);
+  n += alg_len;
+  n += put_head(p + n, 0x04, ct_len);
+  /* Padded where the ciphertext goes, and encrypted there. */
+  memcpy(p + n, der, len);
+  memset(p + n + len, (int)(ct_len - len), ct_len - len);
+
+  gsec_limits_default(&limits);
+  limits.max_pbkdf2_iterations = UINT32_MAX;
+  result = gcert_from_gsec(gsec_pbkdf2(hash, password, password_len, random,
+      ENCRYPT_SALT_LEN, iterations, key, key_len, &limits));
+  if (result == GCERT_OK) {
+    result = gcert_from_gsec(gsec_aes_cbc_encrypt(key, key_len,
+        random + ENCRYPT_SALT_LEN, p + n, ct_len, p + n));
+  }
+  gsec_wipe(key, sizeof key);
+  if (result != GCERT_OK) {
+    gsec_wipe(out, cap);
+    return result;
+  }
+  *out_len = total;
+  return GCERT_OK;
 }
