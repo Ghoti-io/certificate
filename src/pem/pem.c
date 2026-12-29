@@ -21,8 +21,15 @@
 /**
  * @file
  *
- * PEM armour. Base64 is the standard alphabet. Whitespace between the
+ * PEM armor. Base64 is the standard alphabet. Whitespace between the
  * banners is ignored.
+ *
+ * A block may hold a private key, so neither direction branches on, or forms
+ * an address from, what a base64 character stands for. A character is turned
+ * into its class (whitespace, padding, a digit of the alphabet, or none of
+ * these) and its value by arithmetic alone, and only the class, which is the
+ * layout of the text, decides anything. The marks are compared whole. `make
+ * check-ct` asks memcheck whether this holds in the compiled code.
  */
 
 #include <ghoti.io/certificate/macros.h>
@@ -31,29 +38,48 @@
 
 #include "b64_int.h"
 
+#include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
 
-static int b64_digit(unsigned char c) {
-  if (c >= 'A' && c <= 'Z') {
-    return c - 'A';
-  }
-  if (c >= 'a' && c <= 'z') {
-    return c - 'a' + 26;
-  }
-  if (c >= '0' && c <= '9') {
-    return c - '0' + 52;
-  }
-  if (c == '+') {
-    return 62;
-  }
-  if (c == '/') {
-    return 63;
-  }
-  return -1;
+/* What the constant-time gate is told may be branched on. */
+#if defined(GCERT_CT_TEST)
+#include <valgrind/memcheck.h>
+#define PUBLIC_VALUE(x) (void)VALGRIND_MAKE_MEM_DEFINED(&(x), sizeof(x))
+#else
+#define PUBLIC_VALUE(x) (void)0
+#endif
+
+#define B64_SPACE 1u
+#define B64_PAD 2u
+#define B64_DIGIT 4u
+
+/* 1 if lo <= c <= hi, else 0, for values no larger than a byte: either
+ * difference wraps, and sets the top bit, exactly when c is outside. */
+static unsigned within(unsigned c, unsigned lo, unsigned hi) {
+  return 1u ^ (((c - lo) | (hi - c)) >> (sizeof(unsigned) * CHAR_BIT - 1u));
 }
 
-static int is_space(unsigned char c) {
-  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+/* The class of a character of a block's body, as one of the B64_ bits or 0,
+ * and in *value the six bits a digit stands for. */
+static unsigned b64_class(unsigned c, unsigned * value) {
+  unsigned upper = within(c, 'A', 'Z');
+  unsigned lower = within(c, 'a', 'z');
+  unsigned digit = within(c, '0', '9');
+  unsigned plus = within(c, '+', '+');
+  unsigned slash = within(c, '/', '/');
+  unsigned space = within(c, ' ', ' ') | within(c, '\t', '\t') |
+      within(c, '\r', '\r') | within(c, '\n', '\n');
+  unsigned pad = within(c, '=', '=');
+  unsigned kind;
+
+  *value = ((0u - upper) & (c - 'A')) | ((0u - lower) & (c - 'a' + 26u)) |
+      ((0u - digit) & (c - '0' + 52u)) | ((0u - plus) & 62u) |
+      ((0u - slash) & 63u);
+  kind = space * B64_SPACE | pad * B64_PAD |
+      (upper | lower | digit | plus | slash) * B64_DIGIT;
+  PUBLIC_VALUE(kind);
+  return kind;
 }
 
 static int label_eq(const unsigned char * a, size_t a_len,
@@ -86,7 +112,7 @@ static int label_char(unsigned char c) {
 
 static GCERT_Result b64_decode(const unsigned char * text, size_t n,
     unsigned char * out, size_t cap, size_t * out_len) {
-  int group[4];
+  unsigned group[4];
   int k;
   int pads;
   size_t i;
@@ -98,30 +124,26 @@ static GCERT_Result b64_decode(const unsigned char * text, size_t n,
   o = 0;
   finished = 0;
   for (i = 0; i < n; i++) {
-    unsigned char c = text[i];
-    int digit;
+    unsigned value = 0;
+    unsigned kind = b64_class(text[i], &value);
 
-    if (is_space(c)) {
+    if (kind == B64_SPACE) {
       continue;
     }
     if (finished) {
       return GCERT_ERR_CORRUPT;
     }
-    if (c == '=') {
+    if (kind == B64_PAD) {
       if (k < 2) {
         return GCERT_ERR_CORRUPT;
       }
       group[k++] = 0;
       pads++;
     } else {
-      if (pads != 0) {
+      if (pads != 0 || kind != B64_DIGIT) {
         return GCERT_ERR_CORRUPT;
       }
-      digit = b64_digit(c);
-      if (digit < 0) {
-        return GCERT_ERR_CORRUPT;
-      }
-      group[k++] = digit;
+      group[k++] = value;
     }
     if (k != 4) {
       continue;
@@ -183,20 +205,24 @@ static const char END_MARK[] = "-----END ";
 #define BEGIN_MARK_LEN (sizeof BEGIN_MARK - 1u)
 #define END_MARK_LEN (sizeof END_MARK - 1u)
 
-/* Whether the `n` bytes of `mark` are at offset `i` of the text. */
+/* Whether the `n` bytes of `mark` are at offset `i` of the text. The search
+ * for the END line runs over the body, so every byte is compared before the
+ * one answer, which says only where a line is, is looked at. */
 static int mark_at(const unsigned char * p, size_t len, size_t i, const char * mark,
     size_t n) {
   size_t k;
+  unsigned differ = 0;
+  unsigned same;
 
   if (i > len || n > len - i) {
     return 0;
   }
   for (k = 0; k < n; k++) {
-    if (p[i + k] != (unsigned char)mark[k]) {
-      return 0;
-    }
+    differ |= (unsigned)(p[i + k] ^ (unsigned char)mark[k]);
   }
-  return 1;
+  same = within(differ, 0, 0);
+  PUBLIC_VALUE(same);
+  return (int)same;
 }
 
 /* The offset of the first BEGIN mark at or after `i`, or `len`. */
@@ -337,18 +363,14 @@ GCERT_Result gcert_pem_next(const void * text, size_t text_len, size_t * pos,
   return result;
 }
 
-static GCERT_Result emit(unsigned char * out, size_t cap, size_t * used,
-    const char * bytes, size_t n) {
+/* The caller has already measured the whole block against the capacity. */
+static void emit(unsigned char * out, size_t * used, const char * bytes, size_t n) {
   size_t i;
 
-  if (*used > cap || n > cap - *used) {
-    return GCERT_ERR_LIMIT;
-  }
   for (i = 0; i < n; i++) {
     out[*used + i] = (unsigned char)bytes[i];
   }
   *used += n;
-  return GCERT_OK;
 }
 
 GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_len,
@@ -359,7 +381,7 @@ GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_l
   size_t i;
   size_t used;
   size_t col;
-  GCERT_Result result;
+  size_t body;
 
   if (label == NULL || out_len == NULL || (der == NULL && der_len != 0) ||
       (out == NULL && cap != 0)) {
@@ -375,56 +397,38 @@ GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_l
   if (label_len == 0) {
     return GCERT_ERR_INVALID;
   }
+  /* Nothing is written unless all of it fits, so that a short buffer never
+   * holds the start of a private key. */
+  if (der_len > SIZE_MAX / 2u) {
+    return GCERT_ERR_LIMIT;
+  }
+  body = (der_len + 2u) / 3u * 4u;
+  if (body + (body + 63u) / 64u + 2u * label_len + 32u > cap) {
+    return GCERT_ERR_LIMIT;
+  }
   dest = (unsigned char *)out;
   used = 0;
-  result = emit(dest, cap, &used, "-----BEGIN ", 11);
-  if (result != GCERT_OK) {
-    return result;
-  }
-  result = emit(dest, cap, &used, label, label_len);
-  if (result != GCERT_OK) {
-    return result;
-  }
-  result = emit(dest, cap, &used, "-----\n", 6);
-  if (result != GCERT_OK) {
-    return result;
-  }
+  emit(dest, &used, "-----BEGIN ", 11);
+  emit(dest, &used, label, label_len);
+  emit(dest, &used, "-----\n", 6);
   raw = (const unsigned char *)der;
   col = 0;
   for (i = 0; i < der_len; i += 3) {
     char chunk[4];
     gcert_b64_group(raw + i, der_len - i < 3 ? der_len - i : 3, chunk);
-    result = emit(dest, cap, &used, chunk, 4);
-    if (result != GCERT_OK) {
-      return result;
-    }
+    emit(dest, &used, chunk, 4);
     col += 4;
     if (col == 64) {
-      result = emit(dest, cap, &used, "\n", 1);
-      if (result != GCERT_OK) {
-        return result;
-      }
+      emit(dest, &used, "\n", 1);
       col = 0;
     }
   }
   if (col != 0) {
-    result = emit(dest, cap, &used, "\n", 1);
-    if (result != GCERT_OK) {
-      return result;
-    }
+    emit(dest, &used, "\n", 1);
   }
-  result = emit(dest, cap, &used, "-----END ", 9);
-  if (result != GCERT_OK) {
-    return result;
-  }
-  result = emit(dest, cap, &used, label, label_len);
-  if (result != GCERT_OK) {
-    return result;
-  }
-  result = emit(dest, cap, &used, "-----\n", 6);
-  if (result != GCERT_OK) {
-    return result;
-  }
+  emit(dest, &used, "-----END ", 9);
+  emit(dest, &used, label, label_len);
+  emit(dest, &used, "-----\n", 6);
   *out_len = used;
   return GCERT_OK;
 }

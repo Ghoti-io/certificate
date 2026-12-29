@@ -1,7 +1,7 @@
 /**
  * @file
  *
- * PEM armour round trip.
+ * PEM armor round trip.
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -282,5 +282,163 @@ TEST(Pem, TheWalkIsLinearInTheText) {
       EXPECT_EQ(failed, n) << line;
     };
     EXPECT_LT(work_ratio(walk, 1000), kLinearRatio) << line;
+  }
+}
+
+namespace {
+
+/* The body decoder as it was before it was made to run in constant time,
+ * with its table of digits and its early answers: what is accepted, what is
+ * refused and with which result has to be the same. */
+int old_digit(unsigned char c) {
+  static const char alphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const char * at = c != 0 ? std::strchr(alphabet, c) : nullptr;
+  return at != nullptr ? static_cast<int>(at - alphabet) : -1;
+}
+
+GCERT_Result old_decode(const std::string & body, size_t cap,
+    std::string & out) {
+  int group[4];
+  int k = 0;
+  int pads = 0;
+  bool finished = false;
+  out.clear();
+  for (char ch : body) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      continue;
+    }
+    if (finished) {
+      return GCERT_ERR_CORRUPT;
+    }
+    if (c == '=') {
+      if (k < 2) {
+        return GCERT_ERR_CORRUPT;
+      }
+      group[k++] = 0;
+      pads++;
+    }
+    else {
+      if (pads != 0 || old_digit(c) < 0) {
+        return GCERT_ERR_CORRUPT;
+      }
+      group[k++] = old_digit(c);
+    }
+    if (k != 4) {
+      continue;
+    }
+    if (out.size() + static_cast<size_t>(3 - pads) > cap) {
+      return GCERT_ERR_LIMIT;
+    }
+    out += static_cast<char>((group[0] << 2) | (group[1] >> 4));
+    if (pads < 2) {
+      out += static_cast<char>(((group[1] & 0x0f) << 4) | (group[2] >> 2));
+    }
+    if (pads == 0) {
+      out += static_cast<char>(((group[2] & 0x03) << 6) | group[3]);
+    }
+    finished = pads != 0;
+    k = 0;
+    pads = 0;
+  }
+  return k != 0 ? GCERT_ERR_CORRUPT : GCERT_OK;
+}
+
+void same_as_before(const std::string & body, size_t cap) {
+  /* The END line has to start a line of its own only for a reader's eye: the
+   * decoder takes the mark wherever it is. */
+  const std::string text =
+      "-----BEGIN X-----\n" + body + "-----END X-----\n";
+  unsigned char out[64];
+  size_t n = 0;
+  std::string want;
+  const GCERT_Result expected = old_decode(body, cap, want);
+  const GCERT_Result got = gcert_pem_decode(text.data(), text.size(), out,
+      cap, &n, nullptr, 0);
+  ASSERT_EQ(got, expected) << testing::PrintToString(body) << " cap " << cap;
+  if (got == GCERT_OK) {
+    ASSERT_EQ(std::string(reinterpret_cast<const char *>(out), n), want)
+        << testing::PrintToString(body);
+  }
+}
+
+}  // namespace
+
+/* All 256 byte values at every place of bodies with and without padding. */
+TEST(Pem, EveryByteAtEveryPlaceDecodesAsBefore) {
+  const std::vector<std::string> bodies = {"AQIDBAUG\n", "AQIDBA==\n",
+      "AQIDBAU=\n", "Az+/90aZ\n", "AQ ID\r\n\tBA==\n"};
+  size_t accepted = 0;
+  size_t cases = 0;
+  for (const std::string & body : bodies) {
+    for (size_t at = 0; at <= body.size(); at++) {
+      for (int c = 0; c < 256; c++) {
+        std::string changed = body;
+        if (at < body.size()) {
+          changed[at] = static_cast<char>(c);
+        }
+        else {
+          changed.insert(changed.begin(), static_cast<char>(c));
+        }
+        same_as_before(changed, 64);
+        std::string unused;
+        cases++;
+        accepted += old_decode(changed, 64, unused) == GCERT_OK;
+        if (HasFatalFailure()) {
+          return;
+        }
+      }
+    }
+  }
+  /* One case for each byte at each place, and one for it put in front. */
+  EXPECT_EQ(cases, 256u * (10u + 10u + 10u + 10u + 14u));
+  EXPECT_GT(accepted, 1000u);
+}
+
+/* Every body of up to six of these characters, at every capacity that can
+ * tell them apart. */
+TEST(Pem, ShortBodiesDecodeAsBeforeAtEveryCapacity) {
+  const char pieces[] = {'A', 'Q', 'z', '7', '+', '/', '=', ' ', '\n', '!'};
+  size_t total = 1;
+  for (int len = 0; len <= 5; len++) {
+    for (size_t n = 0; n < total; n++) {
+      std::string body;
+      size_t v = n;
+      for (int i = 0; i < len; i++) {
+        body += pieces[v % sizeof pieces];
+        v /= sizeof pieces;
+      }
+      for (size_t cap = 0; cap <= 4; cap++) {
+        same_as_before(body, cap);
+        if (HasFatalFailure()) {
+          return;
+        }
+      }
+    }
+    total *= sizeof pieces;
+  }
+}
+
+/* A buffer one byte too small for a block is not given the start of it. */
+TEST(Pem, TheEncoderWritesNothingThatDoesNotFit) {
+  for (size_t len : {0u, 1u, 3u, 47u, 48u, 49u, 96u, 200u}) {
+    const std::vector<unsigned char> der(len, 0x5a);
+    unsigned char out[400];
+    size_t need = 0;
+    ASSERT_EQ(gcert_pem_encode("PRIVATE KEY", der.data(), len, out, sizeof out,
+        &need), GCERT_OK);
+    size_t n = 0;
+    ASSERT_EQ(gcert_pem_encode("PRIVATE KEY", der.data(), len, out, need, &n),
+        GCERT_OK);
+    EXPECT_EQ(n, need);
+    for (size_t cap = 0; cap < need; cap++) {
+      std::memset(out, 0xaa, sizeof out);
+      ASSERT_EQ(gcert_pem_encode("PRIVATE KEY", der.data(), len, out, cap, &n),
+          GCERT_ERR_LIMIT) << len << " " << cap;
+      for (size_t i = 0; i < sizeof out; i++) {
+        ASSERT_EQ(out[i], 0xaa) << len << " " << cap;
+      }
+    }
   }
 }

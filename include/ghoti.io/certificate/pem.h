@@ -26,8 +26,14 @@
  * The textual
  * headers are not encrypted. A file that holds several blocks yields the
  * first one; ::gcert_pem_next walks them all. Password-encrypted blocks are still PEM; the bytes inside
- * are whatever the armour carried, and PKCS#8 decides whether it can
+ * are whatever the armor carried, and PKCS#8 decides whether it can
  * read them.
+ *
+ * A block may hold a private key. Neither decoding nor encoding branches on,
+ * or forms an address from, what a base64 character stands for, so the time
+ * taken does not depend on the key. It does depend on what is not secret: the
+ * length of the text, where its whitespace, padding and lines are, the label,
+ * and whether and where a character that does not belong stands.
  */
 
 #ifndef GHOTI_IO_GCERT_PEM_H
@@ -55,7 +61,7 @@ extern "C" {
  * written only on ::GCERT_OK. @p label_cap of 0 skips that copy. The decoded
  * bytes are not a string.
  *
- * @param text The armour, not necessarily NUL-terminated.
+ * @param text The armor, not necessarily NUL-terminated.
  * @param text_len Length of @p text.
  * @param out Decoded bytes. NULL only when @p cap is 0.
  * @param cap Capacity of @p out.
@@ -103,12 +109,13 @@ GCERT_API GCERT_Result gcert_pem_next(const void * text, size_t text_len,
  * a newline.
  *
  * @param label Label. Not NULL. Empty is rejected.
- * @param der Bytes to armour. NULL only when @p der_len is 0.
+ * @param der Bytes to armor. NULL only when @p der_len is 0.
  * @param der_len Length of @p der.
- * @param out Armour. NULL only when @p cap is 0.
+ * @param out Armor. NULL only when @p cap is 0.
  * @param cap Capacity of @p out.
- * @param out_len Receives the armour length. Not NULL.
- * @return ::GCERT_OK, ::GCERT_ERR_LIMIT, or ::GCERT_ERR_INVALID.
+ * @param out_len Receives the armor length. Not NULL.
+ * @return ::GCERT_OK, ::GCERT_ERR_LIMIT, or ::GCERT_ERR_INVALID. Nothing is
+ *   written to @p out unless the whole block fits.
  */
 GCERT_API GCERT_Result gcert_pem_encode(const char * label, const void * der,
     size_t der_len, void * out, size_t cap, size_t * out_len);

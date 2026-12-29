@@ -296,7 +296,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-symbols is right to reject in a shipping library.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-secret check-harden \
 	check-depfiles check-analyzer check-foundation check-fixture-options check-lifetime-anchors check-fuzz-ub check-sanitizer-build \
-	examples
+	check-ct examples
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1 --suppressions=tests/valgrind.supp
 
@@ -428,7 +428,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(CERTLIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing
-.PHONY: check-lifetime-anchors check-container-lifetime check-secret check-foundation check-fixture-options check-fuzz-ub check-harden check-depfiles check-sanitizer-build test-tsan
+.PHONY: check-lifetime-anchors check-container-lifetime check-ct check-secret check-foundation check-fixture-options check-fuzz-ub check-harden check-depfiles check-sanitizer-build test-tsan
 .PHONY: check-analyzer analyze
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -605,6 +605,37 @@ check-fuzz-ub-run:
 
 check-secret: ## Fail if src/, include/ or examples/ call a variable-time compare, a userspace generator or an output function
 	@python3 tools/check-secret.py
+
+# PEM carries private keys, so neither direction may branch on, or index by,
+# what a character stands for. The source is compiled again, with the library's
+# own flags and the marks memcheck reads. The control branches on a secret byte
+# and has to be reported.
+CT_PEM := $(APP_DIR)/ct-pem$(EXE_EXTENSION)
+
+$(CT_PEM): tools/ct/pem.c src/pem/pem.c src/pem/b64_int.h \
+		include/ghoti.io/certificate/pem.h $(FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(LIB_CFLAGS) -DGCERT_CT_TEST -DGCERT_STATIC -Wno-pedantic $(INCLUDE) \
+		-o $@ tools/ct/pem.c src/pem/pem.c $(LDFLAGS)
+
+ifeq ($(OS_NAME), Linux)
+check-ct: $(CT_PEM)
+endif
+
+check-ct: ## Fail if PEM coding branches on what it carries, or memcheck cannot tell
+ifeq ($(OS_NAME), Linux)
+	@out=$$(valgrind --error-exitcode=1 --leak-check=no $(CT_PEM) 2>&1) || { \
+		printf 'check-ct: a branch or an address depends on a secret:\n%s\n' "$$out" >&2; exit 1; }; \
+	printf '%s\n' "$$out" | grep -q '^ct-pem: checked$$' || { \
+		printf 'check-ct: the PEM cases did not run:\n%s\n' "$$out" >&2; exit 1; }
+	@if valgrind --error-exitcode=1 --leak-check=no $(CT_PEM) leak >/dev/null 2>&1; then \
+		printf 'check-ct: a planted secret branch was not reported, so this gate is measuring nothing\n' >&2; \
+		exit 1; \
+	fi
+	@printf 'check-ct: PEM coding is clean, and a planted secret branch is reported\n'
+else
+	@printf 'check-ct: SKIPPED (Linux only)\n'
+endif
 
 check-foundation: ## Fail if the registry, the manifest, or the oracle pins disagree
 	@python3 tools/check_foundation.py
