@@ -27,6 +27,7 @@
  */
 
 #include <ghoti.io/certificate/macros.h>
+#include "../core/out_of_line.h"
 #include "../core/sec_result.h"
 
 #include <ghoti.io/security/hmac.h>
@@ -496,7 +497,8 @@ static GCERT_Result take_content(Work * work, const GCERT_Der * info,
   return GCERT_ERR_UNSUPPORTED;
 }
 
-GCERT_Result gcert_pkcs12_open(const void * der, size_t len, const void * password,
+GCERT_OUT_OF_LINE
+static GCERT_Result pkcs12_open_body(const void * der, size_t len, const void * password,
     size_t password_len, void * scratch, size_t scratch_cap, GCERT_Pkcs12 * out,
     const GCERT_Limits * limits) {
   GCERT_Limits caps;
@@ -770,4 +772,15 @@ GCERT_Result gcert_pkcs12_open(const void * der, size_t len, const void * passwo
   }
   gsec_wipe(bmp, sizeof bmp);
   return GCERT_OK;
+}
+
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_pkcs12_open(const void * der, size_t len, const void * password,
+    size_t password_len, void * scratch, size_t scratch_cap, GCERT_Pkcs12 * out,
+    const GCERT_Limits * limits) {
+  GCERT_Result result = pkcs12_open_body(
+      der, len, password, password_len, scratch, scratch_cap, out, limits);
+
+  (void)gsec_registers_clear();
+  return result;
 }

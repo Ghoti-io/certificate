@@ -27,6 +27,7 @@
  */
 
 #include <ghoti.io/certificate/macros.h>
+#include "../core/out_of_line.h"
 #include "../core/sec_result.h"
 
 #include <ghoti.io/certificate/pkcs12.h>
@@ -468,7 +469,8 @@ static size_t put_head(unsigned char * out, unsigned char tag, size_t n) {
   return head;
 }
 
-GCERT_Result gcert_pkcs8_encrypt(const void * der, size_t len,
+GCERT_OUT_OF_LINE
+static GCERT_Result pkcs8_encrypt_body(const void * der, size_t len,
     const void * password, size_t password_len,
     const GCERT_Pkcs8Encryption * options, void * out, size_t cap,
     size_t * out_len) {
@@ -492,6 +494,9 @@ GCERT_Result gcert_pkcs8_encrypt(const void * der, size_t len,
   size_t total;
   size_t n;
 
+  if (out != NULL) {
+    gsec_wipe(out, cap);
+  }
   if (out_len == NULL) {
     return GCERT_ERR_INVALID;
   }
@@ -499,9 +504,6 @@ GCERT_Result gcert_pkcs8_encrypt(const void * der, size_t len,
   if (der == NULL || (password == NULL && password_len != 0) ||
       (out == NULL && cap != 0)) {
     return GCERT_ERR_INVALID;
-  }
-  if (out != NULL) {
-    gsec_wipe(out, cap);
   }
   switch (cipher_id) {
     case 0:
@@ -584,4 +586,16 @@ GCERT_Result gcert_pkcs8_encrypt(const void * der, size_t len,
   }
   *out_len = total;
   return GCERT_OK;
+}
+
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_pkcs8_encrypt(const void * der, size_t len,
+    const void * password, size_t password_len,
+    const GCERT_Pkcs8Encryption * options, void * out, size_t cap,
+    size_t * out_len) {
+  GCERT_Result result = pkcs8_encrypt_body(
+      der, len, password, password_len, options, out, cap, out_len);
+
+  (void)gsec_registers_clear();
+  return result;
 }

@@ -292,7 +292,7 @@ typedef struct GCERT_Pkcs8Encryption {
  * The result is a DER EncryptedPrivateKeyInfo (RFC 5958 section 3) with
  * PBES2 (RFC 8018 section 6.2): PBKDF2 over a fresh 16-byte salt, and AES in
  * CBC with the padding of RFC 8018 section 6.1.1 under a fresh 16-byte IV.
- * ::gcert_pkcs8_decrypt opens it, ::gcert_pem_encode armours it under the
+ * ::gcert_pkcs8_decrypt opens it, ::gcert_pem_encode armors it under the
  * label ENCRYPTED PRIVATE KEY, and ::gcert_key_from_pem reads that.
  *
  * The form carries no MAC, so it hides the key and does not show whether it

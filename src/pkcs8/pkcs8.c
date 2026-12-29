@@ -31,6 +31,7 @@
 #include <ghoti.io/certificate/pkcs8.h>
 #include <ghoti.io/security/secret.h>
 
+#include "../core/out_of_line.h"
 #include "../der/der_int.h"
 #include "../pqsig/pqsig_int.h"
 #include "pbes2.h"
@@ -766,7 +767,8 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
   return result;
 }
 
-GCERT_Result gcert_pkcs8_decrypt(const void * der, size_t len,
+GCERT_OUT_OF_LINE
+static GCERT_Result pkcs8_decrypt_body(const void * der, size_t len,
     const void * password, size_t password_len, void * out, size_t out_cap,
     size_t * out_len, const GCERT_Limits * limits) {
   GCERT_Limits caps;
@@ -826,4 +828,18 @@ GCERT_Result gcert_pkcs8_decrypt(const void * der, size_t len,
     return result == GCERT_ERR_INVALID ? result : GCERT_ERR_MISMATCH;
   }
   return GCERT_OK;
+}
+
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_pkcs8_decrypt(const void * der, size_t len,
+    const void * password, size_t password_len, void * out, size_t out_cap,
+    size_t * out_len, const GCERT_Limits * limits) {
+  GCERT_Result result = pkcs8_decrypt_body(
+      der, len, password, password_len, out, out_cap, out_len, limits);
+
+  if (result != GCERT_OK && out != NULL) {
+    (void)gsec_wipe(out, out_cap);
+  }
+  (void)gsec_registers_clear();
+  return result;
 }

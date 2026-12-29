@@ -304,6 +304,125 @@ TEST(KeyParts, FreshNumbersRoundTrip) {
   ASSERT_NO_FATAL_FAILURE(round_trip(expanded.k));
 }
 
+/* A field of another kind does not stand in for the one the kind needs. */
+TEST(KeyParts, AFieldTheKindNeedsThatIsAbsentIsInvalid) {
+  const unsigned char some[64] = {1};
+  for (uint32_t kind : {GCERT_PKCS8_P256, GCERT_PKCS8_P384, GCERT_PKCS8_P521,
+           GCERT_PKCS8_ED25519, GCERT_PKCS8_SLHDSA_SHA2_128S}) {
+    SCOPED_TRACE(kind);
+    GCERT_Pkcs8 v;
+    std::memset(&v, 0, sizeof v);
+    v.kind = kind;
+    v.expanded = some;
+    v.expanded_len = sizeof some;
+    GCERT_Key * k = nullptr;
+    EXPECT_EQ(gcert_key_from_parts(nullptr, &v, &k), GCERT_ERR_INVALID);
+    EXPECT_EQ(k, nullptr);
+  }
+}
+
+/* Leading zeros are allowed, however many, and a number that is too large is
+ * not one with leading zeros. */
+TEST(KeyParts, RsaNumbersTakeLeadingZeros) {
+  const Bytes der = pem_der(read_file("keys/rsa.pk8.pem"));
+  GCERT_Pkcs8 rsa;
+  ASSERT_EQ(gcert_pkcs8_parse(der.data(), der.size(), &rsa), GCERT_OK);
+  Key plain;
+  ASSERT_EQ(gcert_key_from_parts(nullptr, &rsa, &plain.k), GCERT_OK);
+
+  std::vector<Bytes> held;
+  held.reserve(8);
+  GCERT_Pkcs8 padded = rsa;
+  auto pad = [&held](const unsigned char ** p, size_t * n) {
+    Bytes b(600, 0);
+    b.insert(b.end(), *p, *p + *n);
+    held.push_back(b);
+    *p = held.back().data();
+    *n = held.back().size();
+  };
+  pad(&padded.n, &padded.n_len);
+  pad(&padded.e, &padded.e_len);
+  pad(&padded.d, &padded.d_len);
+  pad(&padded.p, &padded.p_len);
+  pad(&padded.q, &padded.q_len);
+  pad(&padded.dp, &padded.dp_len);
+  pad(&padded.dq, &padded.dq_len);
+  pad(&padded.qinv, &padded.qinv_len);
+  Key from_padded;
+  ASSERT_EQ(gcert_key_from_parts(nullptr, &padded, &from_padded.k), GCERT_OK);
+  EXPECT_EQ(written(from_padded.k), written(plain.k));
+
+  struct Field {
+    const unsigned char * GCERT_Pkcs8::* at;
+    size_t GCERT_Pkcs8::* len;
+  };
+  const Field fields[] = {{&GCERT_Pkcs8::d, &GCERT_Pkcs8::d_len},
+      {&GCERT_Pkcs8::p, &GCERT_Pkcs8::p_len},
+      {&GCERT_Pkcs8::q, &GCERT_Pkcs8::q_len},
+      {&GCERT_Pkcs8::dp, &GCERT_Pkcs8::dp_len},
+      {&GCERT_Pkcs8::dq, &GCERT_Pkcs8::dq_len},
+      {&GCERT_Pkcs8::qinv, &GCERT_Pkcs8::qinv_len}};
+  /* One byte longer than the modulus is not this key's number; longer than
+   * any modulus taken is not supported. */
+  const Bytes past_this(rsa.n_len + 1u, 0x5b);
+  const Bytes past_all(600, 0x5b);
+  for (const Field & field : fields) {
+    for (const Bytes * large : {&past_this, &past_all}) {
+      GCERT_Pkcs8 v = rsa;
+      v.*field.at = large->data();
+      v.*field.len = large->size();
+      GCERT_Key * k = nullptr;
+      EXPECT_EQ(gcert_key_from_parts(nullptr, &v, &k),
+          large == &past_all ? GCERT_ERR_UNSUPPORTED : GCERT_ERR_MISMATCH);
+      EXPECT_EQ(k, nullptr);
+    }
+  }
+
+  /* Without the CRT values, d is all there is to judge. */
+  GCERT_Pkcs8 alone = rsa;
+  alone.p = alone.q = alone.dp = alone.dq = alone.qinv = nullptr;
+  alone.p_len = alone.q_len = alone.dp_len = alone.dq_len = alone.qinv_len = 0;
+  alone.d = past_this.data();
+  alone.d_len = past_this.size();
+  GCERT_Key * k = nullptr;
+  EXPECT_EQ(gcert_key_from_parts(nullptr, &alone, &k), GCERT_ERR_MISMATCH);
+  EXPECT_EQ(k, nullptr);
+}
+
+/* "Wiped on any failure" includes a call that was wrong to make. */
+TEST(KeyWrite, ARefusedCallWipesTheOutput) {
+  const Bytes der = pem_der(read_file("keys/ed25519.pk8.pem"));
+  Bytes out(256);
+  size_t n = 1;
+  auto dirty = [&out] { std::fill(out.begin(), out.end(), 0xa5); };
+  const Bytes zeros(out.size(), 0);
+
+  dirty();
+  EXPECT_EQ(gcert_key_to_pkcs8(nullptr, out.data(), out.size(), &n),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(out, zeros);
+  dirty();
+  EXPECT_EQ(gcert_key_to_pkcs8(nullptr, out.data(), out.size(), nullptr),
+      GCERT_ERR_INVALID);
+  EXPECT_EQ(out, zeros);
+  dirty();
+  EXPECT_EQ(gcert_pkcs8_encrypt(nullptr, 0, "x", 1, nullptr, out.data(),
+      out.size(), &n), GCERT_ERR_INVALID);
+  EXPECT_EQ(out, zeros);
+  dirty();
+  EXPECT_EQ(gcert_pkcs8_encrypt(der.data(), der.size(), "x", 1, nullptr,
+      out.data(), out.size(), nullptr), GCERT_ERR_INVALID);
+  EXPECT_EQ(out, zeros);
+  dirty();
+  EXPECT_EQ(gcert_pkcs8_decrypt(nullptr, 1, "x", 1, out.data(), out.size(),
+      &n, nullptr), GCERT_ERR_INVALID);
+  EXPECT_EQ(out, zeros);
+  dirty();
+  EXPECT_EQ(gcert_pkcs8_decrypt(der.data(), 0, "x", 1, out.data(), out.size(),
+      &n, nullptr), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(out, zeros);
+}
+
 TEST(KeyWrite, BufferAndArguments) {
   Key l;
   ASSERT_NO_FATAL_FAILURE(load_fixture("keys/p256.pk8.pem", &l));
@@ -364,12 +483,40 @@ TEST(KeyEncrypt, EveryCipherAndPrfOpensAgain) {
   }
 }
 
+/* The contents of the OCTET STRING that stands @p skip bytes after @p oid. */
+static Bytes octets_after(const Bytes & der, const Bytes & oid, size_t skip) {
+  auto at = std::search(der.begin(), der.end(), oid.begin(), oid.end());
+  size_t i = static_cast<size_t>(at - der.begin()) + oid.size() + skip;
+  if (at == der.end() || i + 2 > der.size() || der[i] != 0x04 ||
+      i + 2 + der[i + 1] > der.size()) {
+    ADD_FAILURE() << "no OCTET STRING there";
+    return Bytes();
+  }
+  return Bytes(der.begin() + static_cast<long>(i + 2),
+      der.begin() + static_cast<long>(i + 2 + der[i + 1]));
+}
+
 TEST(KeyEncrypt, TheDefaultsAndFreshSaltAndIv) {
   const Bytes der = pem_der(read_file("keys/ed25519.pk8.pem"));
   const Bytes a = encrypted(der, "secret", nullptr);
   const GCERT_Pkcs8Encryption zero = {0, 0, 0};
   const Bytes b = encrypted(der, "secret", &zero);
-  EXPECT_NE(a, b);
+  /* Each of the two alone: a fixed salt or a fixed IV would leave the whole
+   * outputs different all the same. */
+  const Bytes salt_oid = {0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01,
+      0x05, 0x0c};
+  const Bytes iv_oid = {0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+      0x01, 0x2a};
+  /* The salt follows the SEQUENCE header of PBKDF2's parameters; the IV
+   * follows the cipher. */
+  const Bytes salt_a = octets_after(a, salt_oid, 2);
+  const Bytes iv_a = octets_after(a, iv_oid, 0);
+  EXPECT_EQ(salt_a.size(), 16u);
+  EXPECT_EQ(iv_a.size(), 16u);
+  EXPECT_NE(salt_a, octets_after(b, salt_oid, 2));
+  EXPECT_NE(iv_a, octets_after(b, iv_oid, 0));
+  EXPECT_NE(salt_a, Bytes(16, 0));
+  EXPECT_NE(iv_a, Bytes(16, 0));
   EXPECT_EQ(decrypted(a, "secret"), der);
   EXPECT_EQ(decrypted(b, "secret"), der);
   /* 600000 as an INTEGER, the OIDs of HMAC-SHA-256 and AES-256-CBC. */

@@ -36,6 +36,9 @@
 
 #include <ghoti.io/certificate/pem.h>
 
+#include <ghoti.io/security/secret.h>
+
+#include "../core/out_of_line.h"
 #include "b64_int.h"
 
 #include <limits.h>
@@ -164,6 +167,8 @@ static GCERT_Result b64_decode(const unsigned char * text, size_t n,
     k = 0;
     pads = 0;
   }
+  /* The last group of a key is still here. */
+  (void)gsec_wipe(group, sizeof group);
   if (k != 0) {
     return GCERT_ERR_CORRUPT;
   }
@@ -335,13 +340,25 @@ static GCERT_Result decode_from(const void * text, size_t text_len, size_t start
   }
 }
 
-GCERT_Result gcert_pem_decode(const void * text, size_t text_len, void * out,
+GCERT_OUT_OF_LINE
+static GCERT_Result pem_decode_body(const void * text, size_t text_len, void * out,
     size_t cap, size_t * out_len, char * label, size_t label_cap) {
   return decode_from(text, text_len, 0, out, cap, out_len, label, label_cap, NULL,
       GCERT_ERR_CORRUPT);
 }
 
-GCERT_Result gcert_pem_next(const void * text, size_t text_len, size_t * pos,
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_pem_decode(const void * text, size_t text_len, void * out,
+    size_t cap, size_t * out_len, char * label, size_t label_cap) {
+  GCERT_Result result = pem_decode_body(
+      text, text_len, out, cap, out_len, label, label_cap);
+
+  (void)gsec_registers_clear();
+  return result;
+}
+
+GCERT_OUT_OF_LINE
+static GCERT_Result pem_next_body(const void * text, size_t text_len, size_t * pos,
     void * out, size_t cap, size_t * out_len, char * label, size_t label_cap) {
   size_t end = 0;
   GCERT_Result result;
@@ -363,6 +380,16 @@ GCERT_Result gcert_pem_next(const void * text, size_t text_len, size_t * pos,
   return result;
 }
 
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_pem_next(const void * text, size_t text_len, size_t * pos,
+    void * out, size_t cap, size_t * out_len, char * label, size_t label_cap) {
+  GCERT_Result result = pem_next_body(
+      text, text_len, pos, out, cap, out_len, label, label_cap);
+
+  (void)gsec_registers_clear();
+  return result;
+}
+
 /* The caller has already measured the whole block against the capacity. */
 static void emit(unsigned char * out, size_t * used, const char * bytes, size_t n) {
   size_t i;
@@ -373,7 +400,8 @@ static void emit(unsigned char * out, size_t * used, const char * bytes, size_t 
   *used += n;
 }
 
-GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_len,
+GCERT_OUT_OF_LINE
+static GCERT_Result pem_encode_body(const char * label, const void * der, size_t der_len,
     void * out, size_t cap, size_t * out_len) {
   const unsigned char * raw;
   unsigned char * dest;
@@ -417,6 +445,7 @@ GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_l
     char chunk[4];
     gcert_b64_group(raw + i, der_len - i < 3 ? der_len - i : 3, chunk);
     emit(dest, &used, chunk, 4);
+    (void)gsec_wipe(chunk, sizeof chunk);
     col += 4;
     if (col == 64) {
       emit(dest, &used, "\n", 1);
@@ -431,4 +460,13 @@ GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_l
   emit(dest, &used, "-----\n", 6);
   *out_len = used;
   return GCERT_OK;
+}
+
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_pem_encode(const char * label, const void * der, size_t der_len,
+    void * out, size_t cap, size_t * out_len) {
+  GCERT_Result result = pem_encode_body(label, der, der_len, out, cap, out_len);
+
+  (void)gsec_registers_clear();
+  return result;
 }

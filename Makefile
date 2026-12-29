@@ -296,7 +296,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-symbols is right to reject in a shipping library.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-secret check-harden \
 	check-depfiles check-analyzer check-foundation check-fixture-options check-lifetime-anchors check-fuzz-ub check-sanitizer-build \
-	check-ct examples
+	check-ct examples check-example-pkcs8
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1 --suppressions=tests/valgrind.supp
 
@@ -428,7 +428,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(CERTLIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing
-.PHONY: check-lifetime-anchors check-container-lifetime check-ct check-secret check-foundation check-fixture-options check-fuzz-ub check-harden check-depfiles check-sanitizer-build test-tsan
+.PHONY: check-lifetime-anchors check-container-lifetime check-ct check-example-pkcs8 check-secret check-foundation check-fixture-options check-fuzz-ub check-harden check-depfiles check-sanitizer-build test-tsan
 .PHONY: check-analyzer analyze
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -603,6 +603,34 @@ check-fuzz-ub-run:
 	fi
 	@printf 'check-fuzz-ub: planted undefined behaviour fails the run, and the control does not\n'
 
+# What the pkcs8 example promises about the files and the arguments it is
+# given: a private key only its owner can read, also over a file that others
+# could, and a digest that is not hexadecimal refused.
+EXAMPLE_PKCS8 := $(APP_DIR)/examples/pkcs8$(EXE_EXTENSION)
+
+check-example-pkcs8: $(EXAMPLE_PKCS8)
+ifeq ($(OS_NAME), Linux)
+	@dir=$(BUILD_DIR)/example-pkcs8; mkdir -p $$dir; \
+	run() { LD_LIBRARY_PATH="$(TEST_LD_PATH)" $(EXAMPLE_PKCS8) "$$@"; }; \
+	key=tests/data/keys/p256.pk8.pem; \
+	: > $$dir/old.der; chmod 644 $$dir/old.der; rm -f $$dir/new.der; \
+	for out in $$dir/old.der $$dir/new.der; do \
+		(umask 022; run write $$key - $$out) && [ "$$(stat -c %a $$out)" = 600 ] && [ -s $$out ] || { \
+			printf 'check-example-pkcs8: %s is not a key its owner alone can read\n' $$out >&2; exit 1; }; \
+	done; \
+	good=$$(printf '%064d' 7); \
+	run sign-digest $$key - 0x0403 $$good >/dev/null || { \
+		printf 'check-example-pkcs8: a good digest was not signed\n' >&2; exit 1; }; \
+	for bad in "$${good}0" "$$(printf '%063d' 7)g" "$${good%??}0x" "$$good$$good$$good"; do \
+		if run sign-digest $$key - 0x0403 "$$bad" >/dev/null 2>&1; then \
+			printf 'check-example-pkcs8: signed for the digest %s\n' "$$bad" >&2; exit 1; \
+		fi; \
+	done; \
+	printf 'check-example-pkcs8: keys are written for their owner, and bad hex is refused\n'
+else
+	@printf 'check-example-pkcs8: SKIPPED (Linux only)\n'
+endif
+
 check-secret: ## Fail if src/, include/ or examples/ call a variable-time compare, a userspace generator or an output function
 	@python3 tools/check-secret.py
 
@@ -613,10 +641,10 @@ check-secret: ## Fail if src/, include/ or examples/ call a variable-time compar
 CT_PEM := $(APP_DIR)/ct-pem$(EXE_EXTENSION)
 
 $(CT_PEM): tools/ct/pem.c src/pem/pem.c src/pem/b64_int.h \
-		include/ghoti.io/certificate/pem.h $(FLAGS_STAMP) | $(LIBVER_GEN)
+		src/core/out_of_line.h include/ghoti.io/certificate/pem.h $(FLAGS_STAMP) | $(LIBVER_GEN)
 	@mkdir -p $(@D)
 	$(CC) $(LIB_CFLAGS) -DGCERT_CT_TEST -DGCERT_STATIC -Wno-pedantic $(INCLUDE) \
-		-o $@ tools/ct/pem.c src/pem/pem.c $(LDFLAGS)
+		-o $@ tools/ct/pem.c src/pem/pem.c $(LDFLAGS) $(DEP_LIBS)
 
 ifeq ($(OS_NAME), Linux)
 check-ct: $(CT_PEM)
@@ -624,11 +652,11 @@ endif
 
 check-ct: ## Fail if PEM coding branches on what it carries, or memcheck cannot tell
 ifeq ($(OS_NAME), Linux)
-	@out=$$(valgrind --error-exitcode=1 --leak-check=no $(CT_PEM) 2>&1) || { \
+	@out=$$(LD_LIBRARY_PATH="$(TEST_LD_PATH)" valgrind --error-exitcode=1 --leak-check=no $(CT_PEM) 2>&1) || { \
 		printf 'check-ct: a branch or an address depends on a secret:\n%s\n' "$$out" >&2; exit 1; }; \
 	printf '%s\n' "$$out" | grep -q '^ct-pem: checked$$' || { \
 		printf 'check-ct: the PEM cases did not run:\n%s\n' "$$out" >&2; exit 1; }
-	@if valgrind --error-exitcode=1 --leak-check=no $(CT_PEM) leak >/dev/null 2>&1; then \
+	@if LD_LIBRARY_PATH="$(TEST_LD_PATH)" valgrind --error-exitcode=1 --leak-check=no $(CT_PEM) leak >/dev/null 2>&1; then \
 		printf 'check-ct: a planted secret branch was not reported, so this gate is measuring nothing\n' >&2; \
 		exit 1; \
 	fi

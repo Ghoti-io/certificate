@@ -41,8 +41,14 @@
  *   digest under a TLS SignatureScheme code point and prints the signature in
  *   hex.
  *
- * Every file written holds a private key.
+ * Every file written holds a private key, so on POSIX it is made readable and
+ * writable by its owner alone, also when it was there before. Windows has no
+ * mode bits: a new file takes the access list of its folder.
  */
+
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* fchmod, fdopen, ftruncate */
+#endif
 
 #include <ghoti.io/certificate/macros.h>
 
@@ -55,6 +61,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define KEY_MAX 8192u
 /* A PEM file of the longest key, with room to spare. */
@@ -84,8 +96,36 @@ static GCERT_Key * load(const char * path, const char * password) {
   return key;
 }
 
+/* @p path, empty and open for writing, with nobody but the owner let in before
+ * the first byte is written. NULL if that cannot be had. */
+static FILE * create_private(const char * path) {
+#if defined(_WIN32)
+  return fopen(path, "wb");
+#else
+  struct stat st;
+  FILE * out;
+  int fd = open(path, O_WRONLY | O_CREAT, S_IRUSR | S_IWUSR);
+
+  if (fd < 0) {
+    return NULL;
+  }
+  /* A file that was there keeps its mode unless it is changed. A pipe or a
+   * device has no mode of ours to set. */
+  if (fstat(fd, &st) != 0 || (S_ISREG(st.st_mode) &&
+          (fchmod(fd, S_IRUSR | S_IWUSR) != 0 || ftruncate(fd, 0) != 0))) {
+    close(fd);
+    return NULL;
+  }
+  out = fdopen(fd, "wb");
+  if (out == NULL) {
+    close(fd);
+  }
+  return out;
+#endif
+}
+
 static int store(const char * path, const void * p, size_t n) {
-  FILE * out = fopen(path, "wb");
+  FILE * out = create_private(path);
   int ok;
 
   if (out == NULL) {
@@ -116,6 +156,40 @@ static int seal(const GCERT_Key * key, const char * path, const char * password,
   }
   gsec_wipe(der, sizeof der);
   return status;
+}
+
+/* The value of one hexadecimal digit, or -1. */
+static int hex_value(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  return -1;
+}
+
+/* All of @p text as at most @p cap bytes, or 0 if it is anything else. */
+static int from_hex(const char * text, unsigned char * out, size_t cap, size_t * len) {
+  size_t digits = strlen(text);
+  size_t i;
+
+  if (digits % 2u != 0 || digits / 2u > cap) {
+    return 0;
+  }
+  for (i = 0; i < digits / 2u; i++) {
+    int high = hex_value(text[2u * i]);
+    int low = hex_value(text[2u * i + 1u]);
+    if (high < 0 || low < 0) {
+      return 0;
+    }
+    out[i] = (unsigned char)(high * 16 + low);
+  }
+  *len = digits / 2u;
+  return 1;
 }
 
 static int write_keys(int argc, char ** argv) {
@@ -158,19 +232,18 @@ static int write_keys(int argc, char ** argv) {
   } else if (argc == 6 && strcmp(argv[1], "sign-digest") == 0) {
     unsigned char digest[64];
     unsigned char sig[512];
-    size_t digits = strlen(argv[5]);
+    size_t digest_len = 0;
     size_t n = 0;
     size_t i;
-    unsigned byte = 0;
 
-    for (i = 0; i + 1u < digits && i / 2u < sizeof digest; i += 2u) {
-      char two[3] = {argv[5][i], argv[5][i + 1u], '\0'};
-      byte = (unsigned)strtoul(two, NULL, 16);
-      digest[i / 2u] = (unsigned char)byte;
+    if (!from_hex(argv[5], digest, sizeof digest, &digest_len)) {
+      /* check-secret: allow printf -- says only that the argument is not hex */
+      fprintf(stderr, "pkcs8: the digest is not hexadecimal, or is too long\n");
+      return 2;
     }
     key = load(argv[2], argv[3]);
     if (gcert_key_sign_digest(key, (GCERT_SigScheme)strtoul(argv[4], NULL, 0), digest,
-            digits / 2u, sig, sizeof sig, &n) == GCERT_OK) {
+            digest_len, sig, sizeof sig, &n) == GCERT_OK) {
       for (i = 0; i < n; i++) {
         /* check-secret: allow printf -- a signature, which is published */
         printf("%02x", sig[i]);

@@ -226,10 +226,11 @@ GCERT_API GCERT_Result gcert_key_from_pem(const GCERT_Allocator * allocator,
  * @param out Receives the key. Not NULL.
  * @return ::GCERT_OK; ::GCERT_ERR_INVALID for a NULL argument, a NULL field
  *   with a length, or a field the kind needs that is absent;
- *   ::GCERT_ERR_UNSUPPORTED for a kind that is not one of these or an RSA
- *   number past the limits; ::GCERT_ERR_CORRUPT for numbers that are not a
- *   key of the kind; ::GCERT_ERR_MISMATCH for RSA numbers that are not one
- *   key; or ::GCERT_ERR_OOM.
+ *   ::GCERT_ERR_UNSUPPORTED for a kind that is not one of these, or an RSA
+ *   number longer than the largest modulus or exponent taken;
+ *   ::GCERT_ERR_CORRUPT for numbers that are not a key of the kind;
+ *   ::GCERT_ERR_MISMATCH for RSA numbers that are not one key, which includes
+ *   one too large for the modulus; or ::GCERT_ERR_OOM.
  */
 GCERT_API GCERT_Result gcert_key_from_parts(const GCERT_Allocator * allocator,
     const GCERT_Pkcs8 * parts, GCERT_Key ** out);
@@ -268,7 +269,7 @@ GCERT_API GCERT_Result gcert_key_from_rsa(const GCERT_Allocator * allocator,
  * - SLH-DSA and HashSLH-DSA: the 4n bytes (RFC 9909 section 7).
  *
  * The output is a private key in the clear: wipe it with ::gsec_wipe when
- * done, or give it to ::gcert_pkcs8_encrypt. ::gcert_pem_encode armours it
+ * done, or give it to ::gcert_pkcs8_encrypt. ::gcert_pem_encode armors it
  * under the label PRIVATE KEY, and ::gcert_key_from_pem reads that back.
  *
  * @param key The key.

@@ -1349,6 +1349,12 @@ held to what the default limits open. The form has no MAC, so it keeps a key
 secret from someone who reads the file and does not show that the file is the
 one written.
 
+A call that loads, writes, encrypts, decrypts or PEM-codes a private key ends
+by clearing the registers (`gsec_registers_clear`), and the buffers it used on
+the stack are wiped. `tests/unit/test_key_residue.cpp` reads both after each
+call: the stack by running the call on a thread whose stack the test owns, the
+registers the moment the call returns.
+
 ### After the private key
 
 A PKCS#8 file (RFC 5958's OneAsymmetricKey) may carry, after `privateKey`,

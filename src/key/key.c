@@ -41,6 +41,7 @@
 #include <ghoti.io/security/sha384.h>
 #include <ghoti.io/security/sha512.h>
 
+#include "../core/out_of_line.h"
 #include "../core/sec_result.h"
 #include "../der/der_int.h"
 #include "../pqsig/pqsig_int.h"
@@ -353,18 +354,25 @@ static GCERT_Result load_rsa_crt(GCERT_Key * k, const GCERT_Pkcs8 * v) {
   parts.n_len = k->n_len;
   parts.e = k->e;
   parts.e_len = k->e_len;
-  parts.d = v->d;
+  /* Leading zeros are not part of a number's size. */
   parts.d_len = v->d_len;
-  parts.p = v->p;
+  parts.d = strip(v->d, &parts.d_len);
   parts.p_len = v->p_len;
-  parts.q = v->q;
+  parts.p = strip(v->p, &parts.p_len);
   parts.q_len = v->q_len;
-  parts.dp = v->dp;
+  parts.q = strip(v->q, &parts.q_len);
   parts.dp_len = v->dp_len;
-  parts.dq = v->dq;
+  parts.dp = strip(v->dp, &parts.dp_len);
   parts.dq_len = v->dq_len;
-  parts.qinv = v->qinv;
+  parts.dq = strip(v->dq, &parts.dq_len);
   parts.qinv_len = v->qinv_len;
+  parts.qinv = strip(v->qinv, &parts.qinv_len);
+  /* As for n and d: no number of a key taken here is longer than this. */
+  if (parts.d_len > RSA_MAX || parts.p_len > RSA_MAX || parts.q_len > RSA_MAX ||
+      parts.dp_len > RSA_MAX || parts.dq_len > RSA_MAX ||
+      parts.qinv_len > RSA_MAX) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
   made = gsec_rsa_private_key_new(&parts, &k->rsa);
   return made == GSEC_ERR_INVALID ? GCERT_ERR_MISMATCH : gcert_from_gsec(made);
 }
@@ -484,7 +492,8 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
   return GCERT_OK;
 }
 
-GCERT_Result gcert_key_from_pkcs8(const GCERT_Allocator * allocator, const void * der,
+GCERT_OUT_OF_LINE
+static GCERT_Result key_from_pkcs8_body(const GCERT_Allocator * allocator, const void * der,
     size_t len, GCERT_Key ** out) {
   GCERT_Pkcs8 view;
   GCERT_Result result;
@@ -503,12 +512,22 @@ GCERT_Result gcert_key_from_pkcs8(const GCERT_Allocator * allocator, const void 
   return gcert_key_from_pkcs8_view(allocator, &view, out);
 }
 
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_key_from_pkcs8(const GCERT_Allocator * allocator, const void * der,
+    size_t len, GCERT_Key ** out) {
+  GCERT_Result result = key_from_pkcs8_body(allocator, der, len, out);
+
+  (void)gsec_registers_clear();
+  return result;
+}
+
 /* Whether @p p and @p n are a field that may be read. */
 static int field_ok(const unsigned char * p, size_t n) {
   return p != NULL || n == 0;
 }
 
-GCERT_Result gcert_key_from_parts(const GCERT_Allocator * allocator,
+GCERT_OUT_OF_LINE
+static GCERT_Result key_from_parts_body(const GCERT_Allocator * allocator,
     const GCERT_Pkcs8 * v, GCERT_Key ** out) {
   int crt;
 
@@ -530,13 +549,30 @@ GCERT_Result gcert_key_from_parts(const GCERT_Allocator * allocator,
     if (v->n == NULL || v->e == NULL || v->d == NULL || (crt != 0 && crt != 5)) {
       return GCERT_ERR_INVALID;
     }
-  } else if (v->scalar == NULL && v->expanded == NULL) {
-    return GCERT_ERR_INVALID;
+  } else {
+    /* Only an ML-DSA key can be given as its expanded form alone. */
+    const GCERT_PqSig * m = gcert_pqsig_by_pkcs8(v->kind);
+    if (v->scalar == NULL &&
+        (v->expanded == NULL || (m != NULL && m->mldsa == NULL) ||
+            v->kind == GCERT_PKCS8_P256 || v->kind == GCERT_PKCS8_P384 ||
+            v->kind == GCERT_PKCS8_P521 || v->kind == GCERT_PKCS8_ED25519)) {
+      return GCERT_ERR_INVALID;
+    }
   }
   return gcert_key_from_pkcs8_view(allocator, v, out);
 }
 
-GCERT_Result gcert_key_from_rsa(const GCERT_Allocator * allocator,
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_key_from_parts(const GCERT_Allocator * allocator,
+    const GCERT_Pkcs8 * v, GCERT_Key ** out) {
+  GCERT_Result result = key_from_parts_body(allocator, v, out);
+
+  (void)gsec_registers_clear();
+  return result;
+}
+
+GCERT_OUT_OF_LINE
+static GCERT_Result key_from_rsa_body(const GCERT_Allocator * allocator,
     const GSEC_RsaPrivateKey * rsa, GCERT_Key ** out) {
   unsigned char numbers[GSEC_RSA_PRIVATE_KEY_EXPORT_MAX];
   GSEC_RsaPrivateParts parts;
@@ -573,6 +609,15 @@ GCERT_Result gcert_key_from_rsa(const GCERT_Allocator * allocator,
     result = gcert_key_from_pkcs8_view(allocator, &v, out);
   }
   (void)gsec_wipe(numbers, sizeof numbers);
+  return result;
+}
+
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_key_from_rsa(const GCERT_Allocator * allocator,
+    const GSEC_RsaPrivateKey * rsa, GCERT_Key ** out) {
+  GCERT_Result result = key_from_rsa_body(allocator, rsa, out);
+
+  (void)gsec_registers_clear();
   return result;
 }
 
@@ -614,7 +659,10 @@ static size_t put_unsigned(unsigned char * out, const unsigned char * v, size_t 
   return gcert_der_wrap(out, n + zero, 0x02);
 }
 
-/* RSAPrivateKey (RFC 8017 appendix A.1.2), version 0, two primes. */
+/* RSAPrivateKey (RFC 8017 appendix A.1.2), version 0, two primes. Out of line,
+ * so that the exported numbers have a place of their own on the stack, which
+ * only their wipe clears. */
+GCERT_OUT_OF_LINE
 static GCERT_Result put_rsa(const GCERT_Key * k, unsigned char * out, size_t * len) {
   unsigned char numbers[GSEC_RSA_PRIVATE_KEY_EXPORT_MAX];
   GSEC_RsaPrivateParts parts;
@@ -720,7 +768,8 @@ static GCERT_Result put_private(const GCERT_Key * k, unsigned char * out, size_t
   return GCERT_OK;
 }
 
-GCERT_Result gcert_key_to_pkcs8(const GCERT_Key * k, void * out, size_t cap,
+GCERT_OUT_OF_LINE
+static GCERT_Result key_to_pkcs8_body(const GCERT_Key * k, void * out, size_t cap,
     size_t * out_len) {
   unsigned char der[GCERT_PKCS8_DER_MAX];
   unsigned char body[GCERT_PKCS8_DER_MAX];
@@ -730,6 +779,9 @@ GCERT_Result gcert_key_to_pkcs8(const GCERT_Key * k, void * out, size_t cap,
   size_t n = 0;
   GCERT_Result result;
 
+  if (out != NULL) {
+    (void)gsec_wipe(out, cap);
+  }
   if (out_len == NULL) {
     return GCERT_ERR_INVALID;
   }
@@ -756,9 +808,15 @@ GCERT_Result gcert_key_to_pkcs8(const GCERT_Key * k, void * out, size_t cap,
   }
   (void)gsec_wipe(body, sizeof body);
   (void)gsec_wipe(der, sizeof der);
-  if (result != GCERT_OK && out != NULL) {
-    (void)gsec_wipe(out, cap);
-  }
+  return result;
+}
+
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_key_to_pkcs8(const GCERT_Key * k, void * out, size_t cap,
+    size_t * out_len) {
+  GCERT_Result result = key_to_pkcs8_body(k, out, cap, out_len);
+
+  (void)gsec_registers_clear();
   return result;
 }
 
@@ -858,7 +916,8 @@ static int label_is(const char * label, const char * want) {
       n, (const unsigned char *)want, n);
 }
 
-GCERT_Result gcert_key_from_pem(const GCERT_Allocator * allocator, const void * pem,
+GCERT_OUT_OF_LINE
+static GCERT_Result key_from_pem_body(const GCERT_Allocator * allocator, const void * pem,
     size_t len, const void * password, size_t password_len, const GCERT_Limits * limits,
     GCERT_Key ** out) {
   const GCERT_Allocator * a = allocator != NULL ? allocator : gcert_allocator_default();
@@ -920,6 +979,17 @@ GCERT_Result gcert_key_from_pem(const GCERT_Allocator * allocator, const void * 
   }
   (void)gsec_wipe(buf, len + 1u);
   a->free_fn(a->ctx, buf);
+  return result;
+}
+
+/* What was copied or decoded may still be in registers. */
+GCERT_Result gcert_key_from_pem(const GCERT_Allocator * allocator, const void * pem,
+    size_t len, const void * password, size_t password_len, const GCERT_Limits * limits,
+    GCERT_Key ** out) {
+  GCERT_Result result = key_from_pem_body(
+      allocator, pem, len, password, password_len, limits, out);
+
+  (void)gsec_registers_clear();
   return result;
 }
 
