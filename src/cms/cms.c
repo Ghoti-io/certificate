@@ -52,6 +52,14 @@ static const unsigned char kSigningTime[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05};
 static const unsigned char kCountersignature[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x06};
+/* id-aa-signingCertificate and V2 (RFC 5035), id-aa-CMSAlgorithmProtection
+ * (RFC 6211). */
+static const unsigned char kSigningCertificate[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x02, 0x0c};
+static const unsigned char kSigningCertificateV2[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x02, 0x2f};
+static const unsigned char kAlgorithmProtection[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x34};
 /* id-ri-ocsp-response, 1.3.6.1.5.5.7.16.2 (RFC 5940). */
 static const unsigned char kOcspResponse[] = {
     0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x10, 0x02};
@@ -273,9 +281,10 @@ static GCERT_Result algorithm_read(Parse * p, const GCERT_Ber * v,
   if (result == GCERT_OK && c.left != 0) {
     result = gcert_ber_next(&p->ber, &c, &item);
     if (result == GCERT_OK) {
-      out->parameters = item.start;
-      out->parameters_len = item.total_len;
       result = end(&c);
+      if (result == GCERT_OK) {
+        result = der_of(p, &item, 0, &out->parameters, &out->parameters_len);
+      }
     }
   }
   return result;
@@ -356,9 +365,9 @@ static GCERT_Result attributes_read(Parse * p, const GCERT_Ber * set,
   return GCERT_OK;
 }
 
-/* What the attribute of this type holds, from the DER of the signed
- * attributes. `seen` counts the instances; `value` is the one value of the
- * first, when it has exactly one. */
+/* What the signed attributes of one of these types hold, from their DER.
+ * `seen` counts the instances, and `bad` is set when one of them does not have
+ * exactly one value. `value` is meaningful only for a single, good one. */
 typedef struct {
   unsigned seen;
   int bad;
@@ -386,18 +395,50 @@ static GCERT_Result known_read(Parse * p, GCERT_BerCursor * inner, Known * k) {
   return result;
 }
 
-/* content-type, message-digest and signing-time, read from signed_input. */
+/* The attribute types that RFC 5652 11, RFC 5035 and RFC 6211 allow a signer
+ * once, and only signed. The first three are those this reads the value of;
+ * the rest have a SEQUENCE for theirs. */
+typedef struct {
+  const unsigned char * oid;
+  size_t oid_len;
+} AttributeType;
+
+enum { TYPE_CONTENT, TYPE_DIGEST, TYPE_TIME, TYPE_SEQUENCES };
+
+static const AttributeType kSingle[] = {
+    {kContentType, sizeof kContentType},
+    {kMessageDigest, sizeof kMessageDigest},
+    {kSigningTime, sizeof kSigningTime},
+    {kSigningCertificate, sizeof kSigningCertificate},
+    {kSigningCertificateV2, sizeof kSigningCertificateV2},
+    {kAlgorithmProtection, sizeof kAlgorithmProtection},
+};
+
+#define SINGLE_COUNT (sizeof kSingle / sizeof kSingle[0])
+
+/* The index of this type in kSingle, or SINGLE_COUNT. */
+static size_t single_type(const unsigned char * oid, size_t oid_len) {
+  size_t i;
+
+  for (i = 0; i < SINGLE_COUNT; i++) {
+    if (oid_is(oid, oid_len, kSingle[i].oid, kSingle[i].oid_len)) {
+      break;
+    }
+  }
+  return i;
+}
+
+/* What the signed attributes are required to be, and the values of
+ * content-type, message-digest and signing-time. A repeated attribute gives no
+ * value: there is none to prefer. */
 static GCERT_Result known_attributes(Parse * p, GCERT_CmsSigner * s) {
-  Known type;
-  Known digest;
-  Known time;
+  Known known[SINGLE_COUNT];
   GCERT_Ber set;
   GCERT_BerCursor c;
   GCERT_Result result;
+  size_t i;
 
-  memset(&type, 0, sizeof type);
-  memset(&digest, 0, sizeof digest);
-  memset(&time, 0, sizeof time);
+  memset(known, 0, sizeof known);
   result = gcert_ber_read(&p->ber, s->signed_input, s->signed_input_len, 1, &set);
   if (result != GCERT_OK) {
     return result;
@@ -409,7 +450,6 @@ static GCERT_Result known_attributes(Parse * p, GCERT_CmsSigner * s) {
     GCERT_BerCursor inner;
     const unsigned char * oid = NULL;
     size_t oid_len = 0;
-    Known * k = NULL;
 
     result = expect(p, &c, SEQUENCE, &attribute);
     if (result != GCERT_OK) {
@@ -423,50 +463,55 @@ static GCERT_Result known_attributes(Parse * p, GCERT_CmsSigner * s) {
     if (result != GCERT_OK) {
       return result;
     }
-    if (oid_is(oid, oid_len, kContentType, sizeof kContentType)) {
-      k = &type;
-    } else if (oid_is(oid, oid_len, kMessageDigest, sizeof kMessageDigest)) {
-      k = &digest;
-    } else if (oid_is(oid, oid_len, kSigningTime, sizeof kSigningTime)) {
-      k = &time;
-    } else if (oid_is(oid, oid_len, kCountersignature,
-                   sizeof kCountersignature)) {
+    if (oid_is(oid, oid_len, kCountersignature, sizeof kCountersignature)) {
       s->faults |= GCERT_CMS_FAULT_MISPLACED_ATTRIBUTE;
     }
-    if (k != NULL) {
-      result = known_read(p, &inner, k);
+    i = single_type(oid, oid_len);
+    if (i < SINGLE_COUNT) {
+      result = known_read(p, &inner, &known[i]);
       if (result != GCERT_OK) {
         return result;
       }
     }
   }
-  if (type.seen > 1 || digest.seen > 1 || time.seen > 1) {
-    s->faults |= GCERT_CMS_FAULT_REPEATED_ATTRIBUTE;
+  for (i = 0; i < SINGLE_COUNT; i++) {
+    const Known * k = &known[i];
+    if (k->seen > 1) {
+      s->faults |= GCERT_CMS_FAULT_REPEATED_ATTRIBUTE;
+    }
+    if (k->bad || (i >= TYPE_SEQUENCES && k->seen == 1 &&
+            !is(&k->value, GCERT_DER_UNIVERSAL, 1, SEQUENCE))) {
+      s->faults |= GCERT_CMS_FAULT_BAD_ATTRIBUTE_VALUE;
+    }
   }
-  if (type.seen == 0) {
+  if (known[TYPE_CONTENT].seen == 0) {
     s->faults |= GCERT_CMS_FAULT_NO_CONTENT_TYPE;
-  } else if (type.bad ||
-      oid_read(&type.value, &s->content_type, &s->content_type_len) != GCERT_OK) {
+  } else if (known[TYPE_CONTENT].seen == 1 && !known[TYPE_CONTENT].bad &&
+      oid_read(&known[TYPE_CONTENT].value, &s->content_type,
+          &s->content_type_len) != GCERT_OK) {
     s->faults |= GCERT_CMS_FAULT_BAD_ATTRIBUTE_VALUE;
   }
-  if (digest.seen == 0) {
+  if (known[TYPE_DIGEST].seen == 0) {
     s->faults |= GCERT_CMS_FAULT_NO_MESSAGE_DIGEST;
-  } else if (digest.bad ||
-      !is(&digest.value, GCERT_DER_UNIVERSAL, 0, OCTET_STRING)) {
-    s->faults |= GCERT_CMS_FAULT_BAD_ATTRIBUTE_VALUE;
-  } else {
-    s->message_digest = digest.value.value;
-    s->message_digest_len = digest.value.value_len;
+  } else if (known[TYPE_DIGEST].seen == 1 && !known[TYPE_DIGEST].bad) {
+    const GCERT_Ber * v = &known[TYPE_DIGEST].value;
+    if (!is(v, GCERT_DER_UNIVERSAL, 0, OCTET_STRING)) {
+      s->faults |= GCERT_CMS_FAULT_BAD_ATTRIBUTE_VALUE;
+    } else {
+      s->message_digest = v->value;
+      s->message_digest_len = v->value_len;
+    }
   }
-  if (time.seen != 0) {
+  if (known[TYPE_TIME].seen == 1 && !known[TYPE_TIME].bad) {
+    const GCERT_Ber * v = &known[TYPE_TIME].value;
     GCERT_Der view;
     memset(&view, 0, sizeof view);
-    view.tag_class = time.value.tag_class;
-    view.constructed = time.value.constructed;
-    view.number = time.value.number;
-    view.value = time.value.value;
-    view.value_len = time.value.value_len;
-    if (time.bad || gcert_der_time(&view, &s->signing_time) != GCERT_OK) {
+    view.tag_class = v->tag_class;
+    view.constructed = v->constructed;
+    view.number = v->number;
+    view.value = v->value;
+    view.value_len = v->value_len;
+    if (gcert_der_time(&view, &s->signing_time) != GCERT_OK) {
       s->faults |= GCERT_CMS_FAULT_BAD_ATTRIBUTE_VALUE;
     } else {
       s->has_signing_time = 1;
@@ -561,7 +606,17 @@ static GCERT_Result signer_body(Parse * p, GCERT_BerCursor * c,
     s->serial = item.value;
     s->serial_len = n;
     s->serial_negative = (item.value[0] & 0x80u) != 0;
-    if (n > 1 && item.value[0] == 0x00) {
+    if (s->serial_negative) {
+      /* A leading zero, which no magnitude longer than one octet has, so that
+       * -128 and 128 are not the same octets. */
+      unsigned char * marked = (unsigned char *)arena(p, n + 1u, 1);
+      if (marked == NULL) {
+        return GCERT_ERR_OOM;
+      }
+      memcpy(marked + 1, item.value, n);
+      s->serial = marked;
+      s->serial_len = n + 1u;
+    } else if (n > 1 && item.value[0] == 0x00) {
       s->serial++;
       s->serial_len--;
     }
@@ -571,8 +626,18 @@ static GCERT_Result signer_body(Parse * p, GCERT_BerCursor * c,
     if (result != GCERT_OK) {
       return result;
     }
+    /* A certificate without the extension has an identifier of no octets
+     * too, and must not be taken for the signer's. */
+    if (s->key_id_len == 0) {
+      return GCERT_ERR_CORRUPT;
+    }
   } else {
     return GCERT_ERR_CORRUPT;
+  }
+  /* 5.3: the version says which way the signer is named. */
+  if (s->version !=
+      (s->id_kind == GCERT_CMS_SIGNER_ISSUER_AND_SERIAL ? 1u : 3u)) {
+    s->faults |= GCERT_CMS_FAULT_VERSION_MISMATCH;
   }
   result = next(p, c, &v);
   if (result == GCERT_OK) {
@@ -649,9 +714,7 @@ static GCERT_Result signer_read(Parse * p, const GCERT_Ber * v,
   }
   for (i = 0; i < s->unsigned_attribute_count; i++) {
     const GCERT_CmsAttribute * a = &s->unsigned_attributes[i];
-    if (oid_is(a->type, a->type_len, kContentType, sizeof kContentType) ||
-        oid_is(a->type, a->type_len, kMessageDigest, sizeof kMessageDigest) ||
-        oid_is(a->type, a->type_len, kSigningTime, sizeof kSigningTime)) {
+    if (single_type(a->type, a->type_len) < SINGLE_COUNT) {
       s->faults |= GCERT_CMS_FAULT_MISPLACED_ATTRIBUTE;
     }
   }
@@ -955,6 +1018,9 @@ static GCERT_Result signed_data_read(Parse * p, const GCERT_Ber * signed_data) {
     return result;
   }
   data->version_expected = version_expected(data);
+  for (i = 0; i < data->signer_count; i++) {
+    data->signers_not_understood += !data->signers[i].understood;
+  }
   /* 5.3: signed attributes MUST be present when the content is not id-data. */
   if (!oid_is(data->content_type, data->content_type_len, kData,
           sizeof kData)) {
@@ -1072,6 +1138,13 @@ GCERT_Result gcert_cms_parse(const GCERT_Allocator * allocator,
     if ((flags & GCERT_CMS_ZERO_PADDED) == 0 || bytes[i] != 0) {
       return GCERT_ERR_CORRUPT;
     }
+  }
+  /* The whole message is BER, also what is handed over without being taken
+   * apart: zero octets standing where a value should be are refused, which a
+   * message cut short and filled out with them mostly has. */
+  result = gcert_ber_check(&p.ber, &root);
+  if (result != GCERT_OK) {
+    return result;
   }
   cms = (GCERT_Cms *)gcert_wiped_calloc(allocator, 1, sizeof *cms);
   if (cms == NULL) {

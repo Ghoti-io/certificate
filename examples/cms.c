@@ -125,6 +125,9 @@ static int report(const GCERT_CmsSignedData * data, const char * dir) {
         r->value_len);
     ok &= write_part(dir, "crl", i, "", r->value, r->value_len);
   }
+  /* check-secret: allow printf -- parts of a public message, never a private key */
+  printf("signers %zu not-understood %zu\n", data->signer_count,
+      data->signers_not_understood);
   for (i = 0; i < data->signer_count; i++) {
     const GCERT_CmsSigner * s = &data->signers[i];
     size_t k;

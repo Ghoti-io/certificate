@@ -29,18 +29,44 @@
  * **BER.** RFC 5652 permits BER, and signatures in PDF files use it: lengths
  * may be indefinite and strings may come in segments. Both are read, within
  * the bounds of ::GCERT_Limits. der.h stays strict and does not read them.
- * What a definite length encloses and this view does not take apart (a
- * certificate, a CRL, an attribute value) is handed over as the octets that
- * were received and is not looked into: whether it is well formed is for
- * whoever reads it, with ::gcert_x509_parse or ::gcert_crl_parse for example.
+ * The whole message is checked to be BER, down to every primitive value, but
+ * what this view does not take apart (a certificate, a CRL, an attribute
+ * value) is handed over as the octets that were received: whether it means
+ * anything is for whoever reads it, with ::gcert_x509_parse or
+ * ::gcert_crl_parse for example.
+ *
+ * **What arrives as BER.** Attribute values, certificates, CRLs and the other
+ * whole values are as received, so der.h may refuse one. The signed attributes
+ * are also given in DER, in ::GCERT_CmsSigner::signed_input, and that is where
+ * their values are to be read. Algorithm parameters are rewritten as DER.
  *
  * **Bytes after the message.** A signature in a PDF file sits in a space of
  * fixed size, padded with zero octets. ::GCERT_CMS_ZERO_PADDED accepts that,
  * and only that: any other octet after the message is refused, as every octet
  * after it is without the flag. ::GCERT_CmsSignedData::encoded_len says where
- * the message ended. Two zero octets are also how an indefinite length ends,
- * so zero padding can complete a message that lost its end-of-contents
- * octets; the parts read are the same as those of the whole message.
+ * the message ended.
+ *
+ * **What padding can hide.** A message that was cut short and then filled out
+ * with zeros cannot always be told from a whole one, so with this flag a
+ * message that parses is not known to be complete:
+ *
+ * - In a DER message, a cut inside the last primitive value leaves that value
+ *   with zeros where its end was, at the same length: normally the last
+ *   signer's signature, or the last of its unsigned attributes. A cut anywhere
+ *   before it is refused.
+ * - Where lengths are indefinite, two zero octets are how a value ends, so
+ *   the padding closes whatever was open: everything that had not arrived is
+ *   simply absent. Signers, unsigned attributes, certificates and CRLs can
+ *   all be missing, from a message that then has fewer signers or none. A
+ *   primitive value cut inside such a message may also read with zeros at its
+ *   end.
+ *
+ * No signature covers which signers a message has, so this gives an attacker
+ * nothing that writing the octets would not. But **a verifier must refuse a
+ * message with ::GCERT_CmsSignedData::signer_count 0 or
+ * ::GCERT_CmsSignedData::signers_not_understood not 0**, never take it as
+ * having nothing to check, and must not read meaning into an unsigned
+ * attribute, certificate or CRL that is absent.
  *
  * **What a signature covers.** With signed attributes, the signature is over
  * their DER encoding as a SET OF (RFC 5652 5.4), also when the rest of the
@@ -88,7 +114,7 @@ typedef struct GCERT_Cms GCERT_Cms;
 typedef struct GCERT_CmsAlgorithm {
   const unsigned char * oid;        ///< The algorithm.
   size_t oid_len;                   ///< Length of @p oid.
-  const unsigned char * parameters; ///< The parameters, one whole value as received (it may be BER), or NULL when there are none.
+  const unsigned char * parameters; ///< The parameters, one whole value in DER, or NULL when there are none.
   size_t parameters_len;            ///< Length of @p parameters.
 } GCERT_CmsAlgorithm;
 
@@ -159,26 +185,32 @@ typedef enum GCERT_CmsSignerIdKind {
 #define GCERT_CMS_FAULT_CONTENT_TYPE_MISMATCH 0x04u
 /** Signed attributes without a message-digest attribute (11.2). */
 #define GCERT_CMS_FAULT_NO_MESSAGE_DIGEST 0x08u
-/** content-type, message-digest or signing-time more than once (11.1 to 11.3). */
+/**
+ * A signed attribute that is allowed once is there more than once:
+ * content-type, message-digest, signing-time (11.1 to 11.3), signingCertificate,
+ * signingCertificateV2 (RFC 5035) or CMSAlgorithmProtection (RFC 6211).
+ */
 #define GCERT_CMS_FAULT_REPEATED_ATTRIBUTE 0x10u
-/** One of those three without exactly one value of its type. */
+/** One of those without exactly one value of its type. */
 #define GCERT_CMS_FAULT_BAD_ATTRIBUTE_VALUE 0x20u
-/** content-type, message-digest or signing-time unsigned, or countersignature signed (11). */
+/** One of those unsigned, or a countersignature signed (11). */
 #define GCERT_CMS_FAULT_MISPLACED_ATTRIBUTE 0x40u
+/** A version that is not 1 with issuerAndSerialNumber or 3 with subjectKeyIdentifier (5.3). */
+#define GCERT_CMS_FAULT_VERSION_MISMATCH 0x80u
 
 /** One SignerInfo. */
 typedef struct GCERT_CmsSigner {
   const unsigned char * encoding; ///< The SignerInfo as received.
   size_t encoding_len;            ///< Length of @p encoding.
-  uint32_t version;               ///< 1 with issuerAndSerialNumber and 3 with subjectKeyIdentifier, when it follows 5.3.
+  uint32_t version;               ///< 1 with issuerAndSerialNumber and 3 with subjectKeyIdentifier; anything else is in @p faults.
   int understood;                 ///< 0 for a version that is neither 1 nor 3 and a layout that is not this one: then every member below is zero.
   GCERT_CmsSignerIdKind id_kind;  ///< How the signer is named.
   const unsigned char * issuer;   ///< The issuer Name, in DER, to compare with ::gcert_x509_name_equal; NULL unless named by issuer and serial.
   size_t issuer_len;              ///< Length of @p issuer.
-  const unsigned char * serial;   ///< The serial number without a leading zero octet, as ::GCERT_X509::serial holds it; NULL unless named by issuer and serial.
+  const unsigned char * serial;   ///< The serial number; NULL unless named by issuer and serial. A positive one is its magnitude without leading zeros, as ::GCERT_X509::serial holds it. A negative one, which no certificate that ::gcert_x509_parse reads has, is a zero octet and then its two's complement octets, so different numbers are always different octets.
   size_t serial_len;              ///< Length of @p serial.
-  int serial_negative;            ///< 1 when the INTEGER is negative: @p serial is then its two's complement octets.
-  const unsigned char * key_id;   ///< The subject key identifier; NULL unless named by one.
+  int serial_negative;            ///< 1 when the INTEGER is negative.
+  const unsigned char * key_id;   ///< The subject key identifier, never empty; NULL unless named by one.
   size_t key_id_len;              ///< Length of @p key_id.
   GCERT_CmsAlgorithm digest_algorithm;    ///< digestAlgorithm.
   GCERT_CmsAlgorithm signature_algorithm; ///< signatureAlgorithm.
@@ -191,9 +223,9 @@ typedef struct GCERT_CmsSigner {
   const unsigned char * signed_received; ///< The signed attributes as received under a SET OF tag and a definite length. NULL without them.
   size_t signed_received_len;      ///< Length of @p signed_received.
   int signed_attributes_der;       ///< 1 when signedAttrs arrived as DER, so that only its tag differs from @p signed_input.
-  const unsigned char * content_type; ///< The content-type attribute's value, or NULL.
+  const unsigned char * content_type; ///< The content-type attribute's value; NULL when there is not exactly one good one.
   size_t content_type_len;         ///< Length of @p content_type.
-  const unsigned char * message_digest; ///< The message-digest attribute's value, or NULL.
+  const unsigned char * message_digest; ///< The message-digest attribute's value; NULL when there is not exactly one good one.
   size_t message_digest_len;       ///< Length of @p message_digest.
   int has_signing_time;            ///< 1 when @p signing_time was read.
   int64_t signing_time;            ///< The signing-time attribute, seconds since 1970-01-01 UTC. It is the signer's claim and proves nothing.
@@ -219,7 +251,8 @@ typedef struct GCERT_CmsSignedData {
   const GCERT_CmsRevocation * revocations; ///< The crls field.
   size_t revocation_count;   ///< How many.
   const GCERT_CmsSigner * signers; ///< The signerInfos, in the order received.
-  size_t signer_count;       ///< How many; 0 in a message that only carries certificates or CRLs.
+  size_t signer_count;       ///< How many; 0 in a message that only carries certificates or CRLs. A verifier must treat 0 as nothing verified.
+  size_t signers_not_understood; ///< How many of them have @p understood 0. A verifier must not pass over them.
   size_t encoded_len;        ///< How many octets of the input the message took; the rest was padding.
 } GCERT_CmsSignedData;
 

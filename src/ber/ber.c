@@ -54,11 +54,13 @@ typedef struct {
 /* Whether a universal type may be encoded in this form (X.690 8). */
 static int form_allowed(unsigned number, unsigned constructed) {
   switch (number) {
-    case 0: /* end-of-contents, which is never a value */
+    case 0:  /* end-of-contents, which is never a value */
+    case 15: /* reserved */
       return 0;
-    case 1: case 2: case 5: case 6: case 9: case 10: case 13:
+    case 1: case 2: case 5: case 6: case 9: case 10: case 13: case 14:
+    case 31: case 32: case 33: case 34: case 35: case 36:
       return !constructed;
-    case 8: case 11: case 16: case 17:
+    case 8: case 11: case 16: case 17: case 29:
       return constructed != 0;
     default:
       return 1;
@@ -188,6 +190,27 @@ GCERT_Result gcert_ber_read(GCERT_BerContext * context, const unsigned char * p,
   }
   out->value_len = at - h.header_len - 2u;
   out->total_len = at;
+  return GCERT_OK;
+}
+
+GCERT_Result gcert_ber_check(GCERT_BerContext * context,
+    const GCERT_Ber * value) {
+  GCERT_BerCursor cursor;
+
+  if (!value->constructed) {
+    return GCERT_OK;
+  }
+  gcert_ber_enter(value, &cursor);
+  while (cursor.left != 0) {
+    GCERT_Ber member;
+    GCERT_Result result = gcert_ber_next(context, &cursor, &member);
+    if (result == GCERT_OK) {
+      result = gcert_ber_check(context, &member);
+    }
+    if (result != GCERT_OK) {
+      return result;
+    }
+  }
   return GCERT_OK;
 }
 

@@ -1532,7 +1532,7 @@ they are not required to agree.
 reader behind the parser (internal, X.690) is bounded: `max_cms_bytes`,
 `max_cms_depth`, `max_cms_elements` (every header read counts, the ones read
 again to find the end of an indefinite length included, so the bound is on
-work) and `max_cms_entries`. An indefinite length's end is found with a
+work; the whole message is walked once, what is handed over unread too) and `max_cms_entries`. An indefinite length's end is found with a
 counter, not by recursion. `gcert_der_tlv` is not involved and stays strict.
 
 **What a signature covers.** With signed attributes it is their DER encoding
@@ -1549,14 +1549,33 @@ Without signed attributes the signature is over the content's octets.
 **Padding.** A signature in a PDF file is a field of fixed size, filled out
 with zero bytes. `GCERT_CMS_ZERO_PADDED` accepts them, and only zeros;
 without the flag any byte after the message is `GCERT_ERR_CORRUPT`.
-`encoded_len` is the message's own length. A message whose final
-end-of-contents octets were cut off is completed by the padding, with the same
-bytes it would have had.
+`encoded_len` is the message's own length.
+
+A message cut short and then filled with zeros cannot always be told from a
+whole one. The whole message is walked as BER, so zeros standing where a value
+should begin are refused; what is left is this. In a DER message only the tail
+of the last primitive value can be lost (normally the last signer's signature,
+or its last unsigned attribute), and it reads as zeros. Where lengths are
+indefinite the zeros are end-of-contents octets and close whatever was open,
+so signers, unsigned attributes, certificates and CRLs that had not arrived
+are absent, down to a message with no signer; a primitive value cut there may
+read with zeros at its end too. No signature covers the set of signers, so an
+attacker gains nothing by it, but a verifier must refuse `signer_count` 0 and
+`signers_not_understood` other than 0 rather than find nothing to check, and
+must not read meaning into an absent unsigned attribute.
+
+**What arrives as BER.** Attribute values are as received. A value of a signed
+attribute is to be read from `signed_input`, which is DER; a countersignature
+or time-stamp token among the unsigned ones may be BER and needs a BER reader
+(`gcert_cms_parse` for a token). Algorithm parameters are rewritten as DER, so
+that `gcert_der_tlv` reads them. Rewriting fails, with the whole message, on
+contents that DER cannot say (a needlessly long INTEGER, say).
 
 **What is judged, and what is left.** The signed attributes are checked
-against RFC 5652 11 and what is wrong is reported in `faults` (no content type
-or message digest, a mismatch, a repeat, a value of the wrong shape, an
-attribute in the wrong one of the two sets) rather than refusing the message,
+against RFC 5652 11, RFC 5035 and RFC 6211 and what is wrong is reported in
+`faults` (no content type or message digest, a mismatch, a repeat of an
+attribute allowed once, a value of the wrong shape, an attribute in the wrong
+one of the two sets, a version that does not match the signer identifier) rather than refusing the message,
 so that a verifier can say why it refuses one signer and go on to the next.
 Certificates and CRLs are handed over as encoded and are not parsed here.
 Verifying a signature, matching a signer to a certificate, and building a path

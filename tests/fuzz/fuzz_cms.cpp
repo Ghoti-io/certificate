@@ -65,6 +65,11 @@ static void touch_attributes(const GCERT_CmsAttribute * a, size_t n) {
 }
 
 static void touch_message(const GCERT_CmsSignedData * d) {
+  size_t unread = 0;
+  for (size_t i = 0; i < d->signer_count; i++) {
+    unread += !d->signers[i].understood;
+  }
+  REQUIRE(unread == d->signers_not_understood);
   touch(d->content_type, d->content_type_len);
   touch(d->content, d->content_len);
   for (size_t i = 0; i < d->digest_algorithm_count; i++) {

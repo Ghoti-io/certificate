@@ -128,7 +128,7 @@ GCERT_API const char * gcert_result_string(GCERT_Result result);
 #define GCERT_CMS_DEPTH_MAX 128u
 
 /** Default for ::GCERT_Limits::max_cms_elements. */
-#define GCERT_CMS_ELEMENTS_DEFAULT 4000000u
+#define GCERT_CMS_ELEMENTS_DEFAULT 16000000u
 
 /** Default for ::GCERT_Limits::max_cms_entries. */
 #define GCERT_CMS_ENTRIES_DEFAULT 16384u
@@ -270,8 +270,8 @@ typedef struct GCERT_Limits {
   uint32_t max_cms_depth;
   /**
    * Most value headers ::gcert_cms_parse reads, counting each time one is
-   * read: an indefinite length is found by walking what it holds, so nested
-   * ones are walked more than once. This is what bounds the time a hostile
+   * read: the whole message is walked once, and an indefinite length is found
+   * by walking what it holds, so nested ones are walked more than once. This is what bounds the time a hostile
    * message can take. Default ::GCERT_CMS_ELEMENTS_DEFAULT; 0 means the
    * default. More is ::GCERT_ERR_LIMIT.
    */

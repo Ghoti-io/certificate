@@ -86,6 +86,12 @@ typedef struct GCERT_BerCursor {
 GCERT_Result gcert_ber_read(GCERT_BerContext * context, const unsigned char * p,
     size_t len, uint32_t depth, GCERT_Ber * out);
 
+/**
+ * Check that everything inside a value is BER, down to its primitive values:
+ * each header is read, against the bounds of @p context.
+ */
+GCERT_Result gcert_ber_check(GCERT_BerContext * context, const GCERT_Ber * value);
+
 /** A cursor over the values inside @p value, which must be constructed. */
 void gcert_ber_enter(const GCERT_Ber * value, GCERT_BerCursor * cursor);
 

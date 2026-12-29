@@ -112,12 +112,35 @@ TEST(Ber, RefusesWhatIsNotBer) {
       {"constructed boolean", {0x21, 0x00}},
       {"constructed object identifier", {0x26, 0x00}},
       {"long tag for a short number", {0x1f, 0x01, 0x00}},
+      {"reserved universal type", {0x0f, 0x00}},
+      {"reserved universal type, constructed", {0x2f, 0x00}},
+      {"constructed TIME", {0x2e, 0x00}},
+      {"primitive CHARACTER STRING", {0x1d, 0x00}},
+      {"constructed DATE", {0x3f, 0x1f, 0x00}},
+      {"constructed RELATIVE-OID-IRI", {0x3f, 0x24, 0x00}},
       {"inner value past the end", {0x30, 0x80, 0x04, 0x05, 0x00, 0x00}},
   };
   for (const auto & c : bad) {
     GCERT_Ber v;
     EXPECT_EQ(read(c.second, &v), GCERT_ERR_CORRUPT) << c.first;
   }
+}
+
+TEST(Ber, AcceptsTheFormsX690Gives) {
+  for (const Bytes & in : {Bytes{0x0e, 0x00}, Bytes{0x3d, 0x00},
+           Bytes{0x1f, 0x1f, 0x00}, Bytes{0x1f, 0x24, 0x00}}) {
+    GCERT_Ber v;
+    EXPECT_EQ(read(in, &v), GCERT_OK) << (int)in[0];
+  }
+}
+
+/* Each end-of-contents is a header read, and is counted. */
+TEST(Ber, EndOfContentsCountsAsAnElement) {
+  /* Two values, the integer and two ends: five. */
+  Bytes in = open_tlv(0x30, open_tlv(0x30, integer(1)));
+  GCERT_Ber v;
+  EXPECT_EQ(read(in, &v, 5), GCERT_OK);
+  EXPECT_EQ(read(in, &v, 4), GCERT_ERR_LIMIT);
 }
 
 TEST(Ber, TheDepthBoundIsExact) {
@@ -180,6 +203,18 @@ TEST(Ber, SortsSets) {
   becomes(set({octets({0, 0}), octets({0})}), set({octets({0}), octets({0, 0})}));
 }
 
+/* An empty constructed BIT STRING is the one value that grows: three octets
+ * for two. */
+TEST(Ber, TheDerCanBeLongerThanWhatItCameFrom) {
+  Bytes in;
+  Bytes want;
+  for (int i = 0; i < 200; i++) {
+    in = cat({in, Bytes{0x23, 0x00}});
+    want = cat({want, Bytes{0x03, 0x01, 0x00}});
+  }
+  becomes(tlv(0x30, in), tlv(0x30, want));
+}
+
 TEST(Ber, AsSetTakesAnImplicitlyTaggedSet) {
   Bytes out;
   ASSERT_EQ(der(open_tlv(0xa0, cat({integer(2), integer(1)})), &out,
@@ -198,6 +233,7 @@ TEST(Ber, RefusesToWriteWhatNoDerCanSay) {
       {"unused bits of nothing", {0x03, 0x01, 0x01}},
       {"bit string without its octet", {0x03, 0x00}},
       {"long integer", {0x02, 0x02, 0x00, 0x01}},
+      {"long negative integer", {0x02, 0x02, 0xff, 0x80}},
       {"empty integer", {0x02, 0x00}},
       {"two-octet boolean", {0x01, 0x02, 0x00, 0x00}},
       {"null with contents", {0x05, 0x01, 0x00}},

@@ -464,6 +464,11 @@ const Bytes kDigest = attribute(kDigestOid, {octets({1, 2, 3})});
 const Bytes kTime = attribute(kTimeOid,
     {tlv(0x17, {'2', '6', '0', '1', '0', '2', '0', '3', '0', '4', '0', '5', 'Z'})});
 
+const std::vector<Bytes> kSequenceTypes = {
+    {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x02, 0x0c},
+    {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x02, 0x2f},
+    {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x34}};
+
 unsigned faults_of(const Bytes & signed_attrs, const Bytes & unsigned_attrs = {},
     const Bytes * encap = nullptr) {
   Parts p;
@@ -488,6 +493,31 @@ TEST(Cms, ReportsWhatTheSignedAttributesLack) {
       GCERT_CMS_FAULT_REPEATED_ATTRIBUTE);
   EXPECT_EQ(faults_of(ctx(0, {kType, kDigest, kTime, kTime})),
       GCERT_CMS_FAULT_REPEATED_ATTRIBUTE);
+  /* The same of RFC 5035's two and RFC 6211's, each of which may be there
+   * once, signed, with one value that is a SEQUENCE. */
+  for (const Bytes & type : kSequenceTypes) {
+    const Bytes one = attribute(type, {seq({})});
+    EXPECT_EQ(faults_of(ctx(0, {kType, kDigest, one})), 0u);
+    EXPECT_EQ(faults_of(ctx(0, {kType, kDigest, one, one})),
+        GCERT_CMS_FAULT_REPEATED_ATTRIBUTE);
+    for (const Bytes & wrong : {attribute(type, {}),
+             attribute(type, {seq({}), seq({})}),
+             attribute(type, {integer(1)})}) {
+      EXPECT_EQ(faults_of(ctx(0, {kType, kDigest, wrong})),
+          GCERT_CMS_FAULT_BAD_ATTRIBUTE_VALUE);
+    }
+  }
+  /* Both versions of the signing certificate may be there together. */
+  EXPECT_EQ(faults_of(ctx(0, {kType, kDigest,
+      attribute(kSequenceTypes[0], {seq({})}),
+      attribute(kSequenceTypes[1], {seq({})})})), 0u);
+  /* Every one of them is misplaced unsigned. */
+  for (const Bytes & type : {kTypeOid, kDigestOid, kTimeOid, kSequenceTypes[0],
+           kSequenceTypes[1], kSequenceTypes[2]}) {
+    EXPECT_EQ(faults_of(ctx(0, {kType, kDigest}),
+        ctx(1, {attribute(type, {seq({})})})),
+        GCERT_CMS_FAULT_MISPLACED_ATTRIBUTE);
+  }
   for (const Bytes & wrong : {attribute(kDigestOid, {}),
            attribute(kDigestOid, {octets({1}), octets({2})}),
            attribute(kDigestOid, {integer(1)})}) {
@@ -510,6 +540,242 @@ TEST(Cms, ReportsWhatTheSignedAttributesLack) {
   EXPECT_EQ(faults_of(ctx(0, {kType, kDigest, counter})),
       GCERT_CMS_FAULT_MISPLACED_ATTRIBUTE);
   EXPECT_EQ(faults_of(ctx(0, {kType, kDigest}), ctx(1, {counter})), 0u);
+}
+
+/* A repeated attribute leaves no value to take by mistake. */
+TEST(Cms, ARepeatedAttributeGivesNoValue) {
+  const Bytes other = attribute(kDigestOid, {octets({4, 5, 6})});
+  const Bytes time = attribute(kTimeOid,
+      {tlv(0x17, {'2', '5', '0', '1', '0', '2', '0', '3', '0', '4', '0', '5', 'Z'})});
+  for (const Bytes & attrs : {ctx(0, {kType, kType, kDigest, other, kTime, time}),
+           ctx(0, {other, kDigest, kType, kType, time, kTime})}) {
+    Parts p;
+    p.signers = {signer(attrs)};
+    Cms cms;
+    ASSERT_EQ(parse(p.message(), &cms), GCERT_OK);
+    const GCERT_CmsSigner & s = data_of(cms)->signers[0];
+    EXPECT_EQ(s.faults, GCERT_CMS_FAULT_REPEATED_ATTRIBUTE);
+    EXPECT_EQ(s.content_type, nullptr);
+    EXPECT_EQ(s.message_digest, nullptr);
+    EXPECT_EQ(s.has_signing_time, 0);
+  }
+}
+
+TEST(Cms, TheVersionMustBeTheIdentifiers) {
+  Parts p;
+  p.signers = {signer({}, 1, tlv(0x80, {1})),
+      signer({}, 3, issuer_and_serial()), signer({}, 3, tlv(0x80, {1})),
+      signer({}, 1), signer({}, 4)};
+  Cms cms;
+  ASSERT_EQ(parse(p.message(), &cms), GCERT_OK);
+  const GCERT_CmsSigner * s = data_of(cms)->signers;
+  EXPECT_EQ(s[0].faults, GCERT_CMS_FAULT_VERSION_MISMATCH);
+  EXPECT_EQ(s[1].faults, GCERT_CMS_FAULT_VERSION_MISMATCH);
+  EXPECT_EQ(s[2].faults, 0u);
+  EXPECT_EQ(s[3].faults, 0u);
+  EXPECT_EQ(s[4].faults, GCERT_CMS_FAULT_VERSION_MISMATCH);
+}
+
+TEST(Cms, AnEmptyKeyIdentifierIsRefused) {
+  for (const Bytes & sid : {tlv(0x80, {}), tlv(0xa0, {}),
+           tlv(0xa0, octets({}))}) {
+    Parts p;
+    p.signers = {signer({}, 3, sid)};
+    EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT);
+  }
+}
+
+TEST(Cms, AlgorithmParametersAreGivenInDer) {
+  Parts p;
+  const Bytes alg = seq({oid(kSha256Oid), open_tlv(0x30, open_tlv(0x31,
+      cat({integer(2), integer(1)})))});
+  p.signers = {seq({integer(1), issuer_and_serial(), alg, alg, octets({1})})};
+  Cms cms;
+  ASSERT_EQ(parse(p.message(), &cms), GCERT_OK);
+  const GCERT_CmsSigner & s = data_of(cms)->signers[0];
+  const Bytes want = seq({set({integer(1), integer(2)})});
+  EXPECT_EQ(bytes(s.digest_algorithm.parameters,
+      s.digest_algorithm.parameters_len), want);
+  EXPECT_EQ(bytes(s.signature_algorithm.parameters,
+      s.signature_algorithm.parameters_len), want);
+}
+
+TEST(Cms, RefusesAMemberTooManyInEveryStructure) {
+  const Bytes extra = tlv(0x05, {});
+  Parts p;
+  p.signers = {seq({integer(1), issuer_and_serial(),
+      seq({oid(kSha256Oid), extra, extra}), sha256_alg(), octets({1})})};
+  EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT) << "algorithm";
+  p.signers = {signer(ctx(0, {seq({oid(kTypeOid), set({oid(kDataOid)}), extra}),
+      kDigest}))};
+  EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT) << "attribute";
+  p.signers = {signer({}, 1, seq({seq({}), integer(5), extra}))};
+  EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT) << "issuerAndSerial";
+  p.signers.clear();
+  p.crls = ctx(1, {ctx(1, {oid(kDataOid), integer(1), extra})});
+  EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT) << "revocation";
+  p.crls.clear();
+  const Bytes body = seq({integer(1), set({}), p.encap, set({})});
+  ASSERT_EQ(parse(content_info(body), nullptr), GCERT_OK);
+  EXPECT_EQ(parse(seq({oid(kSignedDataOid), ctx(0, {body, extra})}), nullptr),
+      GCERT_ERR_CORRUPT) << "ContentInfo";
+}
+
+/* One budget for the members of every list of a message. */
+TEST(Cms, TheListMembersAreCountedTogether) {
+  Parts p;
+  p.certificates = ctx(0, {seq({}), seq({}), seq({})});
+  p.crls = ctx(1, {seq({}), seq({}), seq({})});
+  p.signers = {signer({}), signer({}), signer({})};
+  /* One digest algorithm, and three of each. */
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.max_cms_entries = 10;
+  EXPECT_EQ(parse(p.message(), nullptr, 0, &limits), GCERT_OK);
+  limits.max_cms_entries = 9;
+  EXPECT_EQ(parse(p.message(), nullptr, 0, &limits), GCERT_ERR_LIMIT);
+}
+
+TEST(Cms, TheByteBoundIsExact) {
+  const Bytes in = fixture("detached.der");
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.max_cms_bytes = (uint32_t)in.size();
+  EXPECT_EQ(parse(in, nullptr, 0, &limits), GCERT_OK);
+  limits.max_cms_bytes--;
+  EXPECT_EQ(parse(in, nullptr, 0, &limits), GCERT_ERR_LIMIT);
+}
+
+/* The depth a caller asks for is clamped: the reader recurses to it. */
+TEST(Cms, TheDepthHasAMaximumNoLimitRaises) {
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.max_cms_depth = UINT32_MAX;
+  for (int nest : {100, 200}) {
+    Bytes value = integer(1);
+    for (int i = 0; i < nest; i++) {
+      value = tlv(0x30, value);
+    }
+    Parts p;
+    p.certificates = ctx(0, {value});
+    EXPECT_EQ(parse(p.message(), nullptr, 0, &limits),
+        nest < (int)GCERT_CMS_DEPTH_MAX ? GCERT_OK : GCERT_ERR_LIMIT) << nest;
+  }
+}
+
+/* What is handed over unread is BER all the same. */
+TEST(Cms, ZeroOctetsAreNoValueAnywhere) {
+  const Bytes zeros = {0x30, 0x02, 0x00, 0x00};
+  Parts p;
+  p.certificates = ctx(0, {zeros});
+  EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT) << "certificate";
+  p.certificates.clear();
+  p.crls = ctx(1, {zeros});
+  EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT) << "CRL";
+  p.crls.clear();
+  p.signers = {seq({integer(0), zeros})};
+  EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT) << "unknown signer";
+  p.signers = {signer({}, 1, issuer_and_serial(),
+      ctx(1, {attribute(kDataOid, {zeros})}))};
+  EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT) << "attribute value";
+}
+
+/* What a DER message cut short and filled out with zeros can lose: nothing but
+ * the end of its last value, which here is the last signature. */
+TEST(Cms, ACutDerMessageLosesOnlyTheTailOfItsLastValue) {
+  for (const char * name : {"detached.der", "two.der", "keyid.der"}) {
+    SCOPED_TRACE(name);
+    const Bytes whole = fixture(name);
+    Cms full;
+    ASSERT_EQ(parse(whole, &full), GCERT_OK);
+    const GCERT_CmsSignedData * d = data_of(full);
+    const GCERT_CmsSigner & last = d->signers[d->signer_count - 1];
+    size_t accepted = 0;
+    for (size_t n = 1; n < whole.size(); n++) {
+      Bytes cut(whole.begin(), whole.begin() + n);
+      cut.resize(whole.size() + 16, 0);
+      Cms cms;
+      if (parse(cut, &cms, GCERT_CMS_ZERO_PADDED) != GCERT_OK) {
+        continue;
+      }
+      accepted++;
+      const GCERT_CmsSignedData * e = data_of(cms);
+      /* Every octet that was lost and was not zero anyway is the last
+       * signature's. */
+      for (size_t i = n; i < whole.size(); i++) {
+        if (whole[i] != 0) {
+          ASSERT_GE(i, whole.size() - last.signature_len) << n;
+        }
+      }
+      ASSERT_EQ(e->signer_count, d->signer_count);
+      ASSERT_EQ(e->signers_not_understood, 0u);
+      ASSERT_EQ(e->encoded_len, d->encoded_len);
+    }
+    EXPECT_GT(accepted, 0u);
+  }
+}
+
+/* Where lengths are indefinite, the padding closes what was open and members
+ * go missing: the hazard cms.h describes, which a verifier has to meet. */
+TEST(Cms, ACutIndefiniteMessageCanLoseSigners) {
+  const Bytes der = fixture("two.der");
+  const Bytes whole = indefinite(der.data(), der.size(), 4);
+  size_t fewest = 2;
+  for (size_t n = 1; n < whole.size(); n++) {
+    Bytes cut(whole.begin(), whole.begin() + n);
+    cut.resize(whole.size() + 16, 0);
+    Cms cms;
+    if (parse(cut, &cms, GCERT_CMS_ZERO_PADDED) != GCERT_OK) {
+      continue;
+    }
+    ASSERT_EQ(data_of(cms)->signers_not_understood, 0u) << n;
+    fewest = std::min(fewest, data_of(cms)->signer_count);
+  }
+  EXPECT_EQ(fewest, 0u);
+}
+
+/* Every block is all zeros when it is given back. */
+struct Wiping {
+  std::vector<std::pair<void *, size_t>> held;
+  size_t dirty = 0;
+  size_t freed = 0;
+  static void * calloc_fn(void * ctx, size_t n, size_t size) {
+    void * p = std::calloc(n, size);
+    static_cast<Wiping *>(ctx)->held.push_back({p, n * size});
+    return p;
+  }
+  static void free_fn(void * ctx, void * p) {
+    Wiping * w = static_cast<Wiping *>(ctx);
+    for (auto it = w->held.begin(); p != nullptr && it != w->held.end(); ++it) {
+      if (it->first == p) {
+        const unsigned char * b = static_cast<const unsigned char *>(p);
+        for (size_t i = 0; i < it->second; i++) {
+          if (b[i] != 0) {
+            w->dirty++;
+            break;
+          }
+        }
+        w->freed++;
+        w->held.erase(it);
+        break;
+      }
+    }
+    std::free(p);
+  }
+};
+
+TEST(Cms, EverythingIsWipedWhenItIsFreed) {
+  Wiping state;
+  GCERT_Allocator alloc = *gcert_allocator_default();
+  alloc.ctx = &state;
+  alloc.calloc_fn = Wiping::calloc_fn;
+  alloc.free_fn = Wiping::free_fn;
+  Cms cms;
+  ASSERT_EQ(parse(fixture("two.ber"), &cms, 0, nullptr, &alloc), GCERT_OK);
+  cms.reset();
+  EXPECT_GT(state.freed, 3u);
+  EXPECT_EQ(state.dirty, 0u);
+  EXPECT_TRUE(state.held.empty());
 }
 
 TEST(Cms, ReadsTheSigningTime) {
@@ -614,8 +880,9 @@ TEST(Cms, ReadsEverySignerIdentifierForm) {
   EXPECT_EQ(bytes(s[0].issuer, s[0].issuer_len), seq({}));
   EXPECT_EQ(bytes(s[0].serial, s[0].serial_len), Bytes{0x80});
   EXPECT_EQ(s[0].serial_negative, 0);
-  EXPECT_EQ(bytes(s[1].serial, s[1].serial_len), Bytes{0x80});
+  EXPECT_EQ(bytes(s[1].serial, s[1].serial_len), (Bytes{0x00, 0x80}));
   EXPECT_EQ(s[1].serial_negative, 1);
+  EXPECT_EQ(s[0].serial_negative, 0);
   for (int i : {2, 3}) {
     EXPECT_EQ(s[i].id_kind, GCERT_CMS_SIGNER_SUBJECT_KEY_ID);
     EXPECT_EQ(bytes(s[i].key_id, s[i].key_id_len), (Bytes{7, 8, 9}));
@@ -638,7 +905,9 @@ TEST(Cms, AnUnknownSignerVersionDoesNotHideTheOthers) {
   EXPECT_EQ(bytes(d->signers[0].encoding, d->signers[0].encoding_len), strange);
   EXPECT_EQ(d->signers[1].understood, 1);
   EXPECT_EQ(d->signers[1].version, 2u);
+  EXPECT_EQ(d->signers[1].faults, GCERT_CMS_FAULT_VERSION_MISMATCH);
   EXPECT_EQ(d->signers[2].understood, 1);
+  EXPECT_EQ(d->signers_not_understood, 1u);
   /* A version this reads must have its layout. */
   p.signers = {seq({integer(1), octets({1, 2, 3})})};
   EXPECT_EQ(parse(p.message(), nullptr), GCERT_ERR_CORRUPT);
