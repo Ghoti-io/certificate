@@ -1313,7 +1313,11 @@ One table (`src/x509/signed.c`) reads them: RSASSA-PKCS1-v1_5 with MD5,
 SHA-1, SHA-224 to SHA-512 (RFC 4055) and SHA3-224 to SHA3-512 (RFC 9688), the
 NULL parameters required; ECDSA with SHA-224 to SHA-512, SHA-3, SHAKE128 and
 SHAKE256; id-RSASSA-PSS-SHAKE128 and -SHAKE256 (RFC 8692), without
-parameters; Ed25519, ML-DSA and SLH-DSA. ECDSA with SHA-1 and RSASSA-PSS with
+parameters; Ed25519, ML-DSA and SLH-DSA. The two PSS-SHAKE identifiers are
+read as a signature's algorithm only, under an rsaEncryption key: a public or
+private key that is itself under id-RSASSA-PSS-SHAKE128 or -SHAKE256 (RFC
+8692 4.2) is not read, and a certificate or key file holding one is
+`GCERT_ERR_UNSUPPORTED`. ECDSA with SHA-1 and RSASSA-PSS with
 parameters (id-RSASSA-PSS) are not read in these structures. A chain refuses
 MD5 and SHA-1 and no other. What this library itself signs, issuing and TLS,
 is the narrower set of the sections around this one, and an OCSP CertID is
@@ -1358,8 +1362,10 @@ to what a key read from disk is.
 `gcert_pkcs8_encrypt` writes PBES2 (RFC 8018 section 6.2) and nothing older:
 PBKDF2 with HMAC-SHA-256, -384 or -512 and AES-CBC, with a fresh 16-byte salt
 and IV. Reading takes more PRFs: HMAC with SHA-1, SHA-224 to SHA-512 and
-SHA3-224 to SHA3-512 (RFC 9688 4). The default is SHA-256 at 600,000 iterations and AES-256. The count is
-held to what the default limits open. The form has no MAC, so it keeps a key
+SHA3-224 to SHA3-512. A PRF identifier may carry NULL or no
+parameters; for SHA-3 that is more lenient than RFC 9688 4, which requires
+none, because OpenSSL 3.5 writes NULL. The default is SHA-256 at 600,000
+iterations and AES-256. The count is held to what the default limits open. The form has no MAC, so it keeps a key
 secret from someone who reads the file and does not show that the file is the
 one written.
 
@@ -1697,7 +1703,9 @@ NULL or no parameters and a SHA-3 or SHAKE one carries none. A SHAKE has no
 RSASSA-PKCS1-v1_5 form and no place in RSASSA-PSS-params, being a mask
 function of its own: under RSA it is id-RSASSA-PSS-SHAKE128 or -SHAKE256,
 which fix the mask function and a salt of the digest's length, and either of
-those anywhere else is `unsupported`. ML-DSA and SLH-DSA sign the attributes
+those anywhere else is `unsupported`; keys under them are not read either.
+The RSASSA-PKCS1-v1_5 identifiers with SHA-3 take NULL parameters and nothing
+else (RFC 9688 3.1); rsaEncryption and the SHA-2 ones take NULL or none. ML-DSA and SLH-DSA sign the attributes
 themselves, so any of the hashes can be their digestAlgorithm.
 
 The default digest is the one of the key's own strength: SHA-256 for RSA and
@@ -1705,8 +1713,10 @@ P-256, SHA-384 for P-384, SHA-512 for P-521, Ed25519 and ML-DSA (RFC 9882
 3.3 requires every verifier to have it), and for SLH-DSA the hash its trees
 are built with, as RFC 9814 4 recommends: SHA-256 or SHA-512 for the SHA-2
 sets, SHAKE128 or SHAKE256 for the SHAKE sets. The signingCertificateV2 hash
-is the signer's digest where that is SHA-256, -384 or -512, and otherwise the
-SHA-2 of the same strength, so that a reader needs no more for it than every
+is the signer's digest where that is SHA-256, -384 or -512. Otherwise it is
+SHA-256 for a digest of up to 32 octets (SHA-224, SHA3-224, SHA3-256,
+SHAKE128) and SHA-512 for a longer one (SHA3-384, SHA3-512, SHAKE256), never
+weaker than the signer's, so that a reader needs no more for it than every
 reader has.
 
 ### Building

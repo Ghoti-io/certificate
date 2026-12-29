@@ -30,6 +30,11 @@
 
 #include "../ber_build.h"
 #include "../../src/cms/cms_int.h"
+extern "C" {
+#include "../../src/core/digest_int.h"
+#include "../../src/der/der_int.h"
+#include "../../src/key/key_int.h"
+}
 
 #include <ghoti.io/certificate/cms.h>
 #include <ghoti.io/certificate/der.h>
@@ -476,8 +481,9 @@ TEST(CmsSign, TheSigningCertificateHash) {
   const struct {
     uint32_t hash;
     ptrdiff_t named; /* how often id-sha512 stands in the message */
-  } cases[] = {{GSEC_RSA_SHA3_256, 0}, {GSEC_RSA_SHA3_512, 1},
-      {GSEC_RSA_SHAKE256, 1}};
+  } cases[] = {{GSEC_RSA_SHA224, 0}, {GSEC_RSA_SHA3_224, 0},
+      {GSEC_RSA_SHA3_256, 0}, {GSEC_RSA_SHAKE128, 0}, {GSEC_RSA_SHA3_384, 1},
+      {GSEC_RSA_SHA3_512, 1}, {GSEC_RSA_SHAKE256, 1}};
   for (const auto & c : cases) {
     SCOPED_TRACE(c.hash);
     GCERT_CmsNewSigner s = signer_of(id);
@@ -1562,6 +1568,98 @@ TEST(CmsHand, TheOtherHashes) {
     h.signature_algorithm = both;
     expect(verify(h.make()), GCERT_CMS_SIGNATURE_UNSUPPORTED,
         GCERT_CMS_PROBLEM_ALGORITHM_UNSUPPORTED);
+  }
+}
+
+/* The RSA identifiers that name a hash, which neither this library nor
+ * OpenSSL writes into a SignerInfo: each is checked under its own hash. The
+ * SHA-3 ones take NULL parameters only (RFC 9688 3.1). */
+TEST(CmsHand, RsaIdentifiersThatNameTheHash) {
+  const struct {
+    uint32_t hash;
+    Bytes digest, signature;
+    bool sha3;
+  } cases[] = {
+      {GSEC_RSA_SHA224, {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04},
+          {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0e}, false},
+      {GSEC_RSA_SHA3_224, {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x07},
+          {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0d}, true},
+      {GSEC_RSA_SHA3_256, {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08},
+          {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0e}, true},
+      {GSEC_RSA_SHA3_384, {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x09},
+          {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0f}, true},
+      {GSEC_RSA_SHA3_512, {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0a},
+          {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x10}, true}};
+  for (const auto & c : cases) {
+    SCOPED_TRACE(c.hash);
+    Hand h;
+    h.signed_attributes = false;
+    h.digest_algorithm = algorithm(c.digest);
+    unsigned char digest[GCERT_DIGEST_MAX];
+    ASSERT_EQ(gcert_digest(c.hash, h.content.data(), h.content.size(), digest),
+        GCERT_OK);
+    h.signature.resize(512);
+    size_t n = 0;
+    ASSERT_EQ(gcert_key_sign_hashed(h.id.key.get(), c.hash, 0, digest,
+                  gcert_digest_len(c.hash), h.signature.data(),
+                  h.signature.size(), &n), GCERT_OK);
+    h.signature.resize(n);
+    h.signature_algorithm = algorithm(c.signature, true);
+    GCERT_CmsSignerReport r = verify(h.make());
+    EXPECT_GOOD(r);
+    EXPECT_EQ(r.hash, c.hash);
+    h.signature_algorithm = algorithm(c.signature);
+    r = verify(h.make());
+    if (c.sha3) {
+      expect(r, GCERT_CMS_SIGNATURE_UNSUPPORTED,
+          GCERT_CMS_PROBLEM_ALGORITHM_UNSUPPORTED);
+    }
+    else {
+      EXPECT_GOOD(r);
+    }
+  }
+}
+
+/* RFC 8692 4.2 also names keys by the PSS-SHAKE identifiers; those are not
+ * read. */
+TEST(CmsHand, AKeyUnderPssShakeIsNotRead) {
+  const Id id = plain("rsa");
+  const auto members = [](const Bytes & der) {
+    const unsigned char * p = der.data();
+    size_t left = der.size();
+    GCERT_Der outer, inner;
+    std::vector<Bytes> out;
+    EXPECT_EQ(gcert_der_next(&p, &left, &outer), GCERT_OK);
+    p = outer.value;
+    left = outer.value_len;
+    while (left != 0) {
+      const unsigned char * from = p;
+      if (gcert_der_next(&p, &left, &inner) != GCERT_OK) {
+        ADD_FAILURE();
+        break;
+      }
+      out.emplace_back(from, p);
+    }
+    return out;
+  };
+  const auto joined = [](const std::vector<Bytes> & parts) {
+    Bytes body;
+    for (const Bytes & part : parts) {
+      body.insert(body.end(), part.begin(), part.end());
+    }
+    return tlv(0x30, body);
+  };
+  std::vector<Bytes> certificate = members(id.cert);
+  std::vector<Bytes> tbs = members(certificate.at(0));
+  std::vector<Bytes> spki = members(tbs.at(6));
+  GCERT_X509 view;
+  for (unsigned char last : {0x1e, 0x1f}) {
+    spki.at(0) = seq({oid(Bytes{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, last})});
+    tbs.at(6) = joined(spki);
+    certificate.at(0) = joined(tbs);
+    const Bytes der = joined(certificate);
+    EXPECT_EQ(gcert_x509_parse(der.data(), der.size(), &view),
+        GCERT_ERR_UNSUPPORTED);
   }
 }
 

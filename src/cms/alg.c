@@ -237,8 +237,15 @@ static const unsigned char kEcdsaShake256[] = {
     0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x21};
 static const unsigned char kEd25519[] = {0x2b, 0x65, 0x70};
 
-/* The identifiers that are a whole algorithm. The RSA ones take NULL or
- * absent parameters (RFC 5754 3.2); the others only absent (RFC 5754 3.3,
+static int is_sha3(uint32_t hash) {
+  return hash == GSEC_RSA_SHA3_224 || hash == GSEC_RSA_SHA3_256 ||
+      hash == GSEC_RSA_SHA3_384 || hash == GSEC_RSA_SHA3_512;
+}
+
+/* The identifiers that are a whole algorithm. rsaEncryption and the RSA ones
+ * with MD5, SHA-1 and SHA-2 take NULL or absent parameters (RFC 5754 3.2), the
+ * RSA ones with SHA-3 only NULL (RFC 9688 3.1), and the others only absent
+ * (RFC 5754 3.3,
  * RFC 8702 2, RFC 8419 3, RFC 9688 3, RFC 9882 3.3, RFC 9814 4). The two
  * RSASSA-PSS ones with a SHAKE fix everything: that SHAKE as the hash and the
  * mask function, and a salt of the digest's length (RFC 8702 3.2.1). */
@@ -440,7 +447,9 @@ GCERT_Result gcert_cms_sig_alg(const GCERT_CmsAlgorithm * a,
     /* A SHAKE under RSA is one of the PSS identifiers. */
     out->pss = SIGNATURES[i].key == GCERT_X509_RSA &&
         gcert_digest_is_shake(SIGNATURES[i].hash);
-    if (SIGNATURES[i].key == GCERT_X509_RSA && !out->pss ? !no_parameters(a)
+    if (SIGNATURES[i].key == GCERT_X509_RSA && !out->pss
+            ? !no_parameters(a) ||
+                (is_sha3(SIGNATURES[i].hash) && a->parameters_len == 0)
             : a->parameters_len != 0) {
       return GCERT_ERR_UNSUPPORTED;
     }

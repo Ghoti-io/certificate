@@ -532,7 +532,8 @@ static GCERT_Result build_attributes(const GCERT_CmsNewContent * content,
   if ((in->flags & GCERT_CMS_SIGN_NO_SIGNING_CERTIFICATE) == 0) {
     unsigned char digest[GCERT_CMS_DIGEST_MAX];
     /* The signer's digest where it is one of SHA-2's three, which every
-     * reader of the attribute computes, and else the SHA-2 of its strength. */
+     * reader of the attribute computes, and else SHA-256 for a digest of up
+     * to 32 octets and SHA-512 for a longer one, never a weaker one. */
     uint32_t ess = s->hash == GSEC_RSA_SHA256 || s->hash == GSEC_RSA_SHA384 ||
             s->hash == GSEC_RSA_SHA512
         ? s->hash
