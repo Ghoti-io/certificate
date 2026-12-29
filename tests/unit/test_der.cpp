@@ -80,6 +80,31 @@ TEST(Der, AFailedReadLeavesTheViewZeroed) {
   }
 }
 
+/* X.690 8.1.2.4: a tag number of 31 or more follows the first octet in base
+ * 128, the top bit set on every octet but the last, which for 31 to 127 is the
+ * only one. */
+TEST(Der, ReadsEveryLongTagNumber) {
+  const struct {
+    unsigned char der[8];
+    size_t len;
+    unsigned number;
+  } cases[] = {
+      {{0x1f, 0x1f, 0x00}, 3, 31u},
+      {{0x1f, 0x7f, 0x00}, 3, 127u},
+      {{0x1f, 0x81, 0x00, 0x00}, 4, 128u},
+  };
+  for (const auto & c : cases) {
+    GCERT_Der view;
+    ASSERT_EQ(gcert_der_tlv(c.der, c.len, &view), GCERT_OK) << c.number;
+    EXPECT_EQ(view.number, c.number);
+    EXPECT_EQ(view.total_len, c.len);
+  }
+  /* A first octet that says more follow, and none do. */
+  const unsigned char cut[] = {0x1f, 0x81};
+  GCERT_Der view;
+  EXPECT_EQ(gcert_der_tlv(cut, sizeof cut, &view), GCERT_ERR_CORRUPT);
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

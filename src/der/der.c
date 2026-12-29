@@ -75,7 +75,7 @@ GCERT_Result gcert_der_read_tag(const unsigned char * p, size_t n, unsigned * us
     *used = 1;
     return GCERT_OK;
   }
-  if (n < 2 || (p[1] & 0x80u) == 0) {
+  if (n < 2) {
     return GCERT_ERR_CORRUPT;
   }
   /* A leading 0x80 is a base-128 zero, which the short form already covers. */
