@@ -1093,6 +1093,7 @@ $(eval $(call fuzz-rule,fuzz_der,der))
 $(eval $(call fuzz-rule,fuzz_pem,pem))
 $(eval $(call fuzz-rule,fuzz_pkcs8,pkcs8))
 $(eval $(call fuzz-rule,fuzz_pkcs12,pkcs12))
+$(eval $(call fuzz-rule,fuzz_pss,pss))
 $(eval $(call fuzz-rule,fuzz_crl,crl))
 $(eval $(call fuzz-rule,fuzz_ocsp,ocsp))
 $(eval $(call fuzz-rule,fuzz_x509,x509))
@@ -1107,7 +1108,7 @@ $(eval $(call fuzz-rule,fuzz_constraints,constraints))
 $(eval $(call fuzz-rule,fuzz_revocation_signed,revocation_signed))
 
 FUZZERS := chain cms constraints crl der dn identity key names ocsp pem pkcs12 pkcs8 \
-    revocation_signed trust x509
+    pss revocation_signed trust x509
 
 fuzz: $(addprefix fuzz-run-,$(FUZZERS)) ## Build and run every fuzzer
 

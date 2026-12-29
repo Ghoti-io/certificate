@@ -114,6 +114,8 @@ int main(int argc, char ** argv) {
   }
   if (key.kind == GCERT_PKCS8_RSA) {
     name = "rsa";
+  } else if (key.kind == GCERT_PKCS8_RSA_PSS) {
+    name = "rsa-pss";
   } else if (key.kind == GCERT_PKCS8_P256) {
     name = "p256";
   } else if (key.kind == GCERT_PKCS8_P384) {

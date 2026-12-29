@@ -47,6 +47,7 @@
 #include "../pqsig/pqsig_int.h"
 #include "../pkcs8/pkcs8_int.h"
 #include "../core/digest_int.h"
+#include "../core/pss_int.h"
 #include "../x509/signed.h"
 #include "key_int.h"
 
@@ -77,6 +78,9 @@ struct GCERT_Key {
   unsigned char pub[GSEC_MLDSA87_PK_LEN];  /* x then y, or the Ed25519, ML-DSA or SLH-DSA public key */
   size_t pub_len;
   unsigned char pq_sk[GSEC_MLDSA87_SK_LEN];  /* the expanded ML-DSA private key, or SLH-DSA's 4n bytes */
+  GCERT_PssParams pss;  /* what an id-RSASSA-PSS key is limited to */
+  unsigned char pss_alg[GCERT_PSS_ALGORITHM_MAX];  /* and its AlgorithmIdentifier */
+  size_t pss_alg_len;
 };
 
 static const unsigned char * strip(const unsigned char * p, size_t * n) {
@@ -93,8 +97,9 @@ static const unsigned char * strip(const unsigned char * p, size_t * n) {
  * TLS 1.3 ties the code point to the curve in `kind`, and TLS 1.2 reads only
  * the hash in `ec_hash` and takes either curve. A row whose `kind` is 0 has
  * no TLS 1.3 meaning here. A code point that is not in the table is refused
- * by both readings, which is how MD5, SHA-1, rsa_pss_pss and Ed448 are
- * refused. */
+ * by both readings, which is how MD5, SHA-1 and Ed448 are refused. An
+ * rsa_pss_rsae row is for an rsaEncryption key and an rsa_pss_pss one for an
+ * id-RSASSA-PSS key (RFC 8446 section 4.2.3), which has no PKCS#1 row. */
 typedef struct SchemeInfo {
   GCERT_SigScheme scheme;
   uint32_t kind;      /* the key kind under TLS 1.3; 0 for none */
@@ -111,6 +116,9 @@ static const SchemeInfo SCHEMES[] = {
   {GCERT_SIG_RSA_PSS_SHA256, GCERT_X509_RSA, GSEC_RSA_SHA256, 0, 1, 32},
   {GCERT_SIG_RSA_PSS_SHA384, GCERT_X509_RSA, GSEC_RSA_SHA384, 0, 1, 48},
   {GCERT_SIG_RSA_PSS_SHA512, GCERT_X509_RSA, GSEC_RSA_SHA512, 0, 1, 64},
+  {GCERT_SIG_RSA_PSS_PSS_SHA256, GCERT_X509_RSA_PSS, GSEC_RSA_SHA256, 0, 1, 32},
+  {GCERT_SIG_RSA_PSS_PSS_SHA384, GCERT_X509_RSA_PSS, GSEC_RSA_SHA384, 0, 1, 48},
+  {GCERT_SIG_RSA_PSS_PSS_SHA512, GCERT_X509_RSA_PSS, GSEC_RSA_SHA512, 0, 1, 64},
   {GCERT_SIG_ECDSA_P256_SHA256, GCERT_X509_P256, 0, GSEC_HMAC_SHA256, 0, 32},
   {GCERT_SIG_ECDSA_P384_SHA384, GCERT_X509_P384, 0, GSEC_HMAC_SHA384, 0, 48},
   {GCERT_SIG_ECDSA_P521_SHA512, GCERT_X509_P521, 0, GSEC_HMAC_SHA512, 0, 64},
@@ -392,7 +400,8 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
   }
   k->alloc = a;
   switch (v->kind) {
-    case GCERT_PKCS8_RSA: {
+    case GCERT_PKCS8_RSA:
+    case GCERT_PKCS8_RSA_PSS: {
       size_t nl = v->n_len;
       size_t el = v->e_len;
       size_t dl = v->d_len;
@@ -417,6 +426,15 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
         }
       }
       k->kind = GCERT_X509_RSA;
+      if (v->kind == GCERT_PKCS8_RSA_PSS) {
+        k->kind = GCERT_X509_RSA_PSS;
+        k->pss = v->pss;
+        k->pss_alg_len = gcert_pss_algorithm_write(&k->pss, k->pss_alg);
+        if (k->pss_alg_len == 0) {
+          result = GCERT_ERR_INVALID;
+          break;
+        }
+      }
       memcpy(k->n, n, nl);
       k->n_len = nl;
       memcpy(k->e, e, el);
@@ -545,7 +563,12 @@ static GCERT_Result key_from_parts_body(const GCERT_Allocator * allocator,
       !field_ok(v->qinv, v->qinv_len)) {
     return GCERT_ERR_INVALID;
   }
-  if (v->kind == GCERT_PKCS8_RSA) {
+  /* A limit no other kind has, or one not done here. */
+  if (v->pss.hash != 0 &&
+      (v->kind != GCERT_PKCS8_RSA_PSS || !gcert_pss_params_ok(&v->pss))) {
+    return GCERT_ERR_INVALID;
+  }
+  if (v->kind == GCERT_PKCS8_RSA || v->kind == GCERT_PKCS8_RSA_PSS) {
     crt = (v->p != NULL) + (v->q != NULL) + (v->dp != NULL) + (v->dq != NULL) +
         (v->qinv != NULL);
     if (v->n == NULL || v->e == NULL || v->d == NULL || (crt != 0 && crt != 5)) {
@@ -730,6 +753,10 @@ static GCERT_Result put_private(const GCERT_Key * k, unsigned char * out, size_t
     case GCERT_X509_RSA:
       *alg = ALG_RSA;
       *alg_len = sizeof ALG_RSA;
+      return put_rsa(k, out, len);
+    case GCERT_X509_RSA_PSS:
+      *alg = k->pss_alg;
+      *alg_len = k->pss_alg_len;
       return put_rsa(k, out, len);
     case GCERT_X509_P256:
     case GCERT_X509_P384:
@@ -1018,7 +1045,8 @@ GCERT_Result gcert_key_public(const GCERT_Key * k, GCERT_KeyPublic * out) {
     return GCERT_ERR_INVALID;
   }
   out->kind = k->kind;
-  if (k->kind == GCERT_X509_RSA) {
+  if (gcert_key_is_rsa(k->kind)) {
+    out->pss = k->pss;
     out->n = k->n;
     out->n_len = k->n_len;
     out->e = k->e;
@@ -1037,7 +1065,7 @@ GCERT_Result gcert_key_matches(const GCERT_Key * k, const GCERT_X509 * cert) {
   if (k->kind != cert->key) {
     return GCERT_ERR_MISMATCH;
   }
-  if (k->kind == GCERT_X509_RSA) {
+  if (gcert_key_is_rsa(k->kind)) {
     size_t cn = cert->n_len;
     size_t ce = cert->e_len;
     const unsigned char * n = strip(cert->n, &cn);
@@ -1109,23 +1137,23 @@ static GCERT_Result rsa_pkcs1(const GCERT_Key * k, const SchemeInfo * s, int has
   return gcert_from_gsec(made);
 }
 
-/* As rsa_pkcs1, for PSS with a salt of the digest's length. */
-static GCERT_Result rsa_pss(const GCERT_Key * k, const SchemeInfo * s, int hashed,
+/* As rsa_pkcs1, for PSS under @p p with its salt. */
+static GCERT_Result rsa_pss(const GCERT_Key * k, const GCERT_PssParams * p, int hashed,
     const void * msg, size_t msg_len, void * out, size_t sl, const unsigned char * salt) {
   GSEC_Result made;
 
   if (k->rsa != NULL) {
     made = hashed
-        ? gsec_rsa_private_key_pss_sign_digest(k->rsa, s->hash, s->hash, msg, msg_len, out,
-              sl, salt, s->digest)
-        : gsec_rsa_private_key_pss_sign(k->rsa, s->hash, s->hash, msg, msg_len, out, sl,
-              salt, s->digest);
+        ? gsec_rsa_private_key_pss_sign_digest(k->rsa, p->hash, p->mgf_hash, msg, msg_len, out,
+              sl, salt, p->salt_len)
+        : gsec_rsa_private_key_pss_sign(k->rsa, p->hash, p->mgf_hash, msg, msg_len, out, sl,
+              salt, p->salt_len);
   } else {
     made = hashed
-        ? gsec_rsa_private_pss_sign_digest(s->hash, s->hash, k->n, k->n_len, k->e, k->e_len,
-              k->d, k->d_len, msg, msg_len, out, sl, salt, s->digest)
-        : gsec_rsa_private_pss_sign(s->hash, s->hash, k->n, k->n_len, k->e, k->e_len, k->d,
-              k->d_len, msg, msg_len, out, sl, salt, s->digest);
+        ? gsec_rsa_private_pss_sign_digest(p->hash, p->mgf_hash, k->n, k->n_len, k->e, k->e_len,
+              k->d, k->d_len, msg, msg_len, out, sl, salt, p->salt_len)
+        : gsec_rsa_private_pss_sign(p->hash, p->mgf_hash, k->n, k->n_len, k->e, k->e_len, k->d,
+              k->d_len, msg, msg_len, out, sl, salt, p->salt_len);
   }
   return gcert_from_gsec(made);
 }
@@ -1138,7 +1166,8 @@ typedef enum { SIGN_TLS13, SIGN_TLS12, SIGN_DIGEST } SignAs;
  * curve's own hash, and under TLS 1.2 with the hash its code point names. A
  * digest is signed where that hashing would have put it. */
 static GCERT_Result sign_row(const GCERT_Key * k, const SchemeInfo * s, SignAs as,
-    const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len) {
+    const GCERT_PssParams * given, const void * msg, size_t msg_len, void * out,
+    size_t cap, size_t * out_len) {
   unsigned char raw[132];
   GCERT_Result result;
   size_t n;
@@ -1205,17 +1234,34 @@ static GCERT_Result sign_row(const GCERT_Key * k, const SchemeInfo * s, SignAs a
       *out_len = n;
       break;
     }
-    case GCERT_X509_RSA: {
+    case GCERT_X509_RSA:
+    case GCERT_X509_RSA_PSS: {
       size_t sl = k->n_len;
-      unsigned char salt[64];
+      unsigned char salt[GCERT_PSS_SALT_MAX];
       if (sl > cap) {
         result = GCERT_ERR_LIMIT;
         break;
       }
       if (s->pss) {
-        result = gcert_from_gsec(gsec_random_bytes(salt, s->digest, NULL));
+        GCERT_PssParams p;
+        if (given != NULL) {
+          p = *given;
+          result = gcert_pss_allows(&k->pss, &p) ? GCERT_OK : GCERT_ERR_UNSUPPORTED;
+        } else {
+          /* A code point fixes the mask's digest and the salt's length (RFC
+           * 8446 section 4.2.3): a key limited otherwise does not sign it. */
+          result = gcert_pss_choose(&k->pss, s->hash, &p) && p.mgf_hash == s->hash &&
+                  p.salt_len == s->digest
+              ? GCERT_OK : GCERT_ERR_UNSUPPORTED;
+        }
+        if (result == GCERT_OK && p.salt_len > sizeof salt) {
+          result = GCERT_ERR_INVALID;
+        }
+        if (result == GCERT_OK && p.salt_len != 0) {
+          result = gcert_from_gsec(gsec_random_bytes(salt, p.salt_len, NULL));
+        }
         if (result == GCERT_OK) {
-          result = rsa_pss(k, s, as == SIGN_DIGEST, msg, msg_len, out, sl, salt);
+          result = rsa_pss(k, &p, as == SIGN_DIGEST, msg, msg_len, out, sl, salt);
         }
         (void)gsec_wipe(salt, sizeof salt);
       } else {
@@ -1256,28 +1302,34 @@ static GCERT_Result sign_row(const GCERT_Key * k, const SchemeInfo * s, SignAs a
 
 static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, SignAs as,
     const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len) {
-  return sign_row(k, scheme_info(scheme), as, msg, msg_len, out, cap, out_len);
+  return sign_row(k, scheme_info(scheme), as, NULL, msg, msg_len, out, cap,
+      out_len);
 }
 
-GCERT_Result gcert_key_sign_hashed(const GCERT_Key * k, uint32_t hash, int pss,
-    const void * digest, size_t digest_len, void * out, size_t cap,
-    size_t * out_len) {
+GCERT_Result gcert_key_sign_hashed(const GCERT_Key * k, uint32_t hash,
+    const GCERT_PssParams * pss, const void * digest, size_t digest_len,
+    void * out, size_t cap, size_t * out_len) {
   SchemeInfo row;
 
   memset(&row, 0, sizeof row);
   row.digest = gcert_digest_len(hash);
   if (k != NULL && row.digest != 0 &&
-      (k->kind == GCERT_X509_RSA || is_ec(k->kind))) {
-    /* A row of the table's shape, for a signature it has no code point for. */
+      (gcert_key_is_rsa(k->kind) || is_ec(k->kind))) {
+    /* A row of the table's shape, for a signature it has no code point for.
+     * An RSASSA-PSS key has no PKCS#1 one. */
     row.kind = k->kind;
-    row.pss = pss;
-    if (k->kind == GCERT_X509_RSA) {
+    row.pss = pss != NULL;
+    if (gcert_key_is_rsa(k->kind)) {
       row.hash = hash;
+      if (pss != NULL ? pss->hash != hash : k->kind == GCERT_X509_RSA_PSS) {
+        row.kind = 0;
+      }
     } else {
       row.ec_hash = gcert_digest_nonce_hmac(hash);
     }
   }
-  return sign_row(k, &row, SIGN_DIGEST, digest, digest_len, out, cap, out_len);
+  return sign_row(k, &row, SIGN_DIGEST, pss, digest, digest_len, out, cap,
+      out_len);
 }
 
 size_t gcert_key_signature_max(const GCERT_Key * k) {
@@ -1296,6 +1348,7 @@ size_t gcert_key_signature_max(const GCERT_Key * k) {
     case GCERT_X509_P521:
       return ECDSA_DER_MAX; /* ... of at most 66, the top byte being 0 or 1 */
     case GCERT_X509_RSA:
+    case GCERT_X509_RSA_PSS:
       return k->n_len;
     default:
       m = gcert_pqsig_by_kind(k->kind);
@@ -1361,7 +1414,12 @@ static GCERT_Result verify_by(const GCERT_X509 * cert, GCERT_SigScheme scheme, i
       return gcert_from_gsec(c->verify(cert->point, msg, msg_len, raw));
     }
     case GCERT_X509_RSA:
+    case GCERT_X509_RSA_PSS:
       if (s->pss) {
+        GCERT_PssParams p = {s->hash, s->hash, s->digest};
+        if (cert->key == GCERT_X509_RSA_PSS && !gcert_pss_allows(&cert->key_pss, &p)) {
+          return GCERT_ERR_MISMATCH;
+        }
         return gcert_from_gsec(gsec_rsa_pss_verify(s->hash, s->hash, cert->n, cert->n_len,
             cert->e, cert->e_len, msg, msg_len, sig, sig_len, s->digest));
       }

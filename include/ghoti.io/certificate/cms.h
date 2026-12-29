@@ -463,7 +463,9 @@ typedef struct GCERT_CmsSignerReport {
  * SHAKE256. MD5, SHA-1 and short RSA keys verify and are
  * reported in GCERT_CmsSignerReport::weaknesses. A signer without signed
  * attributes under Ed25519, ML-DSA or SLH-DSA signs the content itself, which
- * a digest cannot stand in for.
+ * a digest cannot stand in for. A certificate whose key is under
+ * id-RSASSA-PSS (::GCERT_X509_RSA_PSS) verifies only an RSASSA-PSS signature
+ * within what that key is limited to.
  *
  * **A message's signers are independent**: each is asked about separately, and
  * a caller that requires all of them, or any of them, says so by what it does
@@ -544,11 +546,13 @@ typedef struct GCERT_CmsNewAttribute {
 typedef struct GCERT_CmsSignRequest {
   uint32_t key;                  ///< The certificate's key kind, ::GCERT_X509_RSA or another.
   uint32_t hash;                 ///< The digest algorithm, a ::GSEC_RSA_SHA256 or other id.
-  int pss;                       ///< 1 to sign with RSASSA-PSS, MGF1 over @p hash and a salt as long as the digest.
+  int pss;                       ///< 1 to sign with RSASSA-PSS, with @p mgf_hash and @p salt_len.
   const unsigned char * digest;  ///< The digest of @p message under @p hash: what an RSA or ECDSA signer signs.
   size_t digest_len;             ///< Length of @p digest.
   const unsigned char * message; ///< What an Ed25519, ML-DSA or SLH-DSA signer signs: the signed attributes, or the content without them.
   size_t message_len;            ///< Length of @p message.
+  uint32_t mgf_hash;             ///< With @p pss, the digest MGF1 is built on (a SHAKE is its own mask function): @p hash, unless the certificate's ::GCERT_X509_RSA_PSS key names another.
+  size_t salt_len;               ///< With @p pss, the salt's length: the digest's, or the longer one such a key asks for.
 } GCERT_CmsSignRequest;
 
 /**
@@ -648,6 +652,11 @@ typedef struct GCERT_CmsNewMessage {
  * given a digest under any of these. Under ML-DSA and SLH-DSA a digest too
  * short for the key is refused, and ML-DSA without signed attributes takes
  * SHA-512 only (RFC 9882 3.3).
+ *
+ * A key under id-RSASSA-PSS signs with RSASSA-PSS, with or without
+ * ::GCERT_CMS_SIGN_PSS. One limited by parameters signs under their digest,
+ * which is its default, with their mask digest and no shorter a salt than
+ * they ask; another digest is refused, and so is a SHAKE.
  *
  * Every certificate, CRL and OCSPResponse given is read as
  * ::gcert_x509_parse, gcert_crl_parse (under the default limits) and

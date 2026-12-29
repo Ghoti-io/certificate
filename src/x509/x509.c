@@ -43,6 +43,7 @@
 #include "extensions_int.h"
 #include "policy_int.h"
 #include "signed.h"
+#include "../core/pss_int.h"
 
 #include <string.h>
 
@@ -189,13 +190,22 @@ static GCERT_Result parse_spki(const GCERT_Der * spki, GCERT_X509 * out) {
     }
     out->key_bits = bits;
     out->key_bits_len = bits_len;
-    if (gcert_der_oid_is(&oid, OID_RSA, sizeof OID_RSA)) {
+    int pss = gcert_der_oid_is(&oid, gcert_oid_rsa_pss,
+        sizeof gcert_oid_rsa_pss);
+    if (pss || gcert_der_oid_is(&oid, OID_RSA, sizeof OID_RSA)) {
       GCERT_Der key;
       GCERT_Der n;
       GCERT_Der e;
       const unsigned char * kp;
       size_t kleft;
-      result = null_param(&alg, &alg_left);
+      /* RFC 4055 1.2: rsaEncryption takes NULL, id-RSASSA-PSS nothing or the
+       * parameters the key is limited to. */
+      if (!pss) {
+        result = null_param(&alg, &alg_left);
+      } else {
+        result = alg_left == 0 ? GCERT_OK
+            : gcert_pss_params_read(alg, alg_left, &out->key_pss);
+      }
       if (result != GCERT_OK) {
         return result;
       }
@@ -221,7 +231,7 @@ static GCERT_Result parse_spki(const GCERT_Der * spki, GCERT_X509 * out) {
       if (result != GCERT_OK || out->e_len == 0) {
         return GCERT_ERR_CORRUPT;
       }
-      out->key = GCERT_X509_RSA;
+      out->key = pss ? GCERT_X509_RSA_PSS : GCERT_X509_RSA;
       return GCERT_OK;
     }
     if (gcert_der_oid_is(&oid, OID_EC, sizeof OID_EC)) {
@@ -281,7 +291,7 @@ static GCERT_Result parse_spki(const GCERT_Der * spki, GCERT_X509 * out) {
 }
 
 static GCERT_Result parse_sig_alg(const GCERT_Der * alg, GCERT_X509 * out) {
-  return x509_sig_alg(alg, &out->sig_key, &out->sig_hash);
+  return x509_sig_alg(alg, &out->sig_key, &out->sig_hash, &out->sig_pss);
 }
 
 /* The one test of an extendedKeyUsage value's shape, shared by the parser
@@ -715,7 +725,8 @@ static GCERT_Result parse_extensions(const unsigned char * p, size_t n,
 }
 
 static GCERT_Result parse_tbs(const GCERT_Der * tbs, const unsigned char * tbs_bytes,
-    size_t tbs_len, GCERT_X509 * out) {
+    size_t tbs_len, GCERT_X509 * out, const unsigned char ** algorithm,
+    size_t * algorithm_len) {
   const unsigned char * p;
   size_t left;
   GCERT_Der field;
@@ -766,6 +777,8 @@ static GCERT_Result parse_tbs(const GCERT_Der * tbs, const unsigned char * tbs_b
   }
   alg_bytes = p - field.total_len;
   alg_len = field.total_len;
+  *algorithm = alg_bytes;
+  *algorithm_len = alg_len;
   result = parse_sig_alg(&field, out);
   if (result != GCERT_OK) {
     return result;
@@ -905,6 +918,9 @@ GCERT_Result gcert_x509_parse(const void * der, size_t len, GCERT_X509 * out) {
   size_t bits_len;
   uint32_t inner_key;
   uint32_t inner_hash;
+  const unsigned char * inner_alg = NULL;
+  size_t inner_alg_len = 0;
+  const unsigned char * outer_alg;
 
   if (out == NULL || (der == NULL && len != 0)) {
     return GCERT_ERR_INVALID;
@@ -928,6 +944,7 @@ GCERT_Result gcert_x509_parse(const void * der, size_t len, GCERT_X509 * out) {
   if (result != GCERT_OK) {
     return result;
   }
+  outer_alg = p - alg.total_len;
   result = gcert_der_next(&p, &left, &sig);
   if (result != GCERT_OK || left != 0) {
     return GCERT_ERR_CORRUPT;
@@ -936,7 +953,8 @@ GCERT_Result gcert_x509_parse(const void * der, size_t len, GCERT_X509 * out) {
   if (result != GCERT_OK) {
     return result;
   }
-  result = parse_tbs(&tbs, tbs_bytes, tbs.total_len, out);
+  result = parse_tbs(&tbs, tbs_bytes, tbs.total_len, out, &inner_alg,
+      &inner_alg_len);
   if (result != GCERT_OK) {
     clear_cert(out);
     return result;
@@ -950,8 +968,12 @@ GCERT_Result gcert_x509_parse(const void * der, size_t len, GCERT_X509 * out) {
   out->sig_key = 0;
   out->sig_hash = 0;
   result = parse_sig_alg(&alg, out);
+  /* RFC 5280 4.1.1.2: the same identifier. With parameters to differ in, that
+   * is compared byte for byte. */
   if (result != GCERT_OK || out->sig_key != inner_key ||
-      out->sig_hash != inner_hash) {
+      out->sig_hash != inner_hash ||
+      (inner_key == GCERT_X509_RSA_PSS &&
+          !gcert_der_eq(outer_alg, alg.total_len, inner_alg, inner_alg_len))) {
     clear_cert(out);
     return result != GCERT_OK ? result : GCERT_ERR_CORRUPT;
   }
@@ -983,8 +1005,8 @@ GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert, const GCERT_X509 * is
    * issuer's curve that is used, with the hash the certificate names.
    * parse_tbs separately requires the inner and outer AlgorithmIdentifiers to
    * agree. */
-  return x509_sig_verify(cert->sig_key, cert->sig_hash, cert->sig, cert->sig_len,
-      cert->tbs, cert->tbs_len, issuer);
+  return x509_sig_verify(cert->sig_key, cert->sig_hash, &cert->sig_pss,
+      cert->sig, cert->sig_len, cert->tbs, cert->tbs_len, issuer);
 }
 
 static int names_eq(const GCERT_X509 * a_subject, const GCERT_X509 * b_issuer) {
@@ -1010,7 +1032,9 @@ static int self_issued(const GCERT_X509 * cert) {
  * gcert_x509_signed_by still verifies them on purpose: identifying an old
  * certificate is how a caller comes to refuse it. */
 static GCERT_Result strong_enough(const GCERT_X509 * cert) {
-  if (cert->sig_hash == GSEC_RSA_MD5 || cert->sig_hash == GSEC_RSA_SHA1) {
+  /* In RSASSA-PSS the mask's digest counts too: SHA-1 is its default. */
+  if (cert->sig_hash == GSEC_RSA_MD5 || cert->sig_hash == GSEC_RSA_SHA1 ||
+      cert->sig_pss.mgf_hash == GSEC_RSA_SHA1) {
     return GCERT_ERR_UNSUPPORTED;
   }
   return GCERT_OK;
@@ -1020,7 +1044,7 @@ static GCERT_Result strong_enough(const GCERT_X509 * cert) {
  * smaller, because a self-test signs with a 512-bit key deliberately; a
  * trust decision does not get that latitude. */
 static GCERT_Result key_big_enough(const GCERT_X509 * cert) {
-  if (cert->key == GCERT_X509_RSA &&
+  if ((cert->key == GCERT_X509_RSA || cert->key == GCERT_X509_RSA_PSS) &&
       cert->n_len * 8u < GCERT_X509_RSA_MIN_BITS) {
     return GCERT_ERR_UNSUPPORTED;
   }
@@ -1037,7 +1061,15 @@ GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert) {
   unsigned other = GCERT_X509_KU_KEY_ENCIPHERMENT | GCERT_X509_KU_DATA_ENCIPHERMENT |
       GCERT_X509_KU_KEY_AGREEMENT | GCERT_X509_KU_ENCIPHER_ONLY |
       GCERT_X509_KU_DECIPHER_ONLY;
-  if (gcert_pqsig_by_kind(cert->key) == NULL || !cert->key_usage_set) {
+  if (!cert->key_usage_set) {
+    return GCERT_OK;
+  }
+  /* RFC 4055 1.2: an RSASSA-PSS key's usage names at least one way of
+   * signing. */
+  if (cert->key == GCERT_X509_RSA_PSS) {
+    return (cert->key_usage & sign) != 0 ? GCERT_OK : GCERT_ERR_MISMATCH;
+  }
+  if (gcert_pqsig_by_kind(cert->key) == NULL) {
     return GCERT_OK;
   }
   return (cert->key_usage & sign) != 0 && (cert->key_usage & other) == 0

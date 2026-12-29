@@ -38,6 +38,7 @@
 #include "../key/key_int.h"
 #include "../pqsig/pqsig_int.h"
 #include "cms_int.h"
+#include "../core/pss_int.h"
 
 #include <string.h>
 
@@ -327,6 +328,7 @@ typedef struct {
   GCERT_X509 cert;
   uint32_t hash;
   int pss;
+  GCERT_PssParams pss_params; /* what an RSA signature with pss is made with */
   uint32_t version;
   Buf digest_algorithm;
   Buf signature_algorithm;
@@ -362,7 +364,7 @@ static int is_ec(uint32_t key) {
 static uint32_t default_hash(uint32_t key) {
   const GCERT_PqSig * pq = gcert_pqsig_by_kind(key);
 
-  if (key == GCERT_X509_RSA || key == GCERT_X509_P256) {
+  if (gcert_key_is_rsa(key) || key == GCERT_X509_P256) {
     return GSEC_RSA_SHA256;
   }
   if (key == GCERT_X509_P384) {
@@ -392,7 +394,7 @@ static GCERT_Result choose_hash(const GCERT_CmsNewContent * content,
   int attributes = (in->flags & GCERT_CMS_SIGN_NO_ATTRIBUTES) == 0;
   const GCERT_PqSig * pq = gcert_pqsig_by_kind(key);
 
-  if (key != GCERT_X509_RSA && !is_ec(key) && key != GCERT_X509_ED25519 &&
+  if (!gcert_key_is_rsa(key) && !is_ec(key) && key != GCERT_X509_ED25519 &&
       (pq == NULL || pq->prehash != 0)) {
     return GCERT_ERR_UNSUPPORTED;
   }
@@ -400,12 +402,25 @@ static GCERT_Result choose_hash(const GCERT_CmsNewContent * content,
     hash = content->digest_hash;
   }
   if (hash == 0) {
-    hash = default_hash(key);
+    /* A limited RSASSA-PSS key has one digest. */
+    hash = key == GCERT_X509_RSA_PSS && s->cert.key_pss.hash != 0
+        ? s->cert.key_pss.hash : default_hash(key);
   }
   /* What can be read is signed with, but MD5 and SHA-1. */
   if (gcert_cms_hash_len(hash) == 0 || hash == GSEC_RSA_MD5 ||
       hash == GSEC_RSA_SHA1) {
     return GCERT_ERR_UNSUPPORTED;
+  }
+  /* An id-RSASSA-PSS key signs no SHAKE, which has identifiers of its own,
+   * and nothing outside its parameters (RFC 4055 3.3). */
+  if (s->pss && !(key == GCERT_X509_RSA && gcert_digest_is_shake(hash)) &&
+      !gcert_pss_choose(&s->cert.key_pss, hash, &s->pss_params)) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
+  if (s->pss && key == GCERT_X509_RSA && gcert_digest_is_shake(hash)) {
+    s->pss_params.hash = hash;
+    s->pss_params.mgf_hash = hash;
+    s->pss_params.salt_len = gcert_digest_len(hash);
   }
   /* Under RSA a SHAKE has the one form, RSASSA-PSS-SHAKE (RFC 8702 3.2.1). */
   if (key == GCERT_X509_RSA && gcert_digest_is_shake(hash) &&
@@ -459,11 +474,19 @@ static void put_signature_algorithm(Buf * b, const Signer * s) {
     /* No parameters: the identifier fixes them all. */
     put_value(b, TAG_OID, s->hash == GSEC_RSA_SHAKE128 ? kPssShake128
                                                        : kPssShake256, 8);
-  } else if (key == GCERT_X509_RSA && s->pss) {
+  } else if (s->pss) {
     size_t params;
     size_t tagged;
     size_t mgf;
-    unsigned char salt = (unsigned char)gcert_cms_hash_len(s->hash);
+    unsigned char salt[2];
+    size_t salt_at = 0;
+
+    if (s->pss_params.salt_len > 0xffu) {
+      salt[salt_at++] = (unsigned char)(s->pss_params.salt_len >> 8);
+    } else if (s->pss_params.salt_len > 0x7fu) {
+      salt[salt_at++] = 0;
+    }
+    salt[salt_at++] = (unsigned char)s->pss_params.salt_len;
 
     put_value(b, TAG_OID, kRsaPss, sizeof kRsaPss);
     params = b->len;
@@ -473,12 +496,15 @@ static void put_signature_algorithm(Buf * b, const Signer * s) {
     tagged = b->len;
     mgf = b->len;
     put_value(b, TAG_OID, kMgf1, sizeof kMgf1);
-    put_hash_algorithm(b, s->hash);
+    put_hash_algorithm(b, s->pss_params.mgf_hash);
     wrap(b, mgf, TAG_SEQUENCE);
     wrap(b, tagged, TAG_CONTEXT_1);
-    tagged = b->len;
-    put_value(b, TAG_INTEGER, &salt, 1);
-    wrap(b, tagged, TAG_CONTEXT_2);
+    /* DER leaves out the default. */
+    if (s->pss_params.salt_len != 20u) {
+      tagged = b->len;
+      put_value(b, TAG_INTEGER, salt, salt_at);
+      wrap(b, tagged, TAG_CONTEXT_2);
+    }
     wrap(b, params, TAG_SEQUENCE);
   } else if (key == GCERT_X509_RSA) {
     put_value(b, TAG_OID, kRsa, sizeof kRsa);
@@ -599,8 +625,10 @@ static GCERT_Result prepare(const GCERT_Allocator * allocator,
   if (result != GCERT_OK) {
     return result;
   }
-  s->pss = (in->flags & GCERT_CMS_SIGN_PSS) != 0;
-  if (s->pss && s->cert.key != GCERT_X509_RSA) {
+  /* An RSASSA-PSS key has the one way to sign, asked for or not. */
+  s->pss = (in->flags & GCERT_CMS_SIGN_PSS) != 0 ||
+      s->cert.key == GCERT_X509_RSA_PSS;
+  if (s->pss && !gcert_key_is_rsa(s->cert.key)) {
     return GCERT_ERR_INVALID;
   }
   if ((in->flags & GCERT_CMS_SIGN_BY_KEY_ID) != 0) {
@@ -641,7 +669,7 @@ static GCERT_Result prepare(const GCERT_Allocator * allocator,
       return GCERT_ERR_INVALID;
     }
     /* What signs the message itself needs it. */
-    if (content->data == NULL && s->cert.key != GCERT_X509_RSA &&
+    if (content->data == NULL && !gcert_key_is_rsa(s->cert.key) &&
         !is_ec(s->cert.key)) {
       return GCERT_ERR_INVALID;
     }
@@ -668,7 +696,7 @@ static GCERT_Result prepare(const GCERT_Allocator * allocator,
 static size_t signature_room(const GCERT_X509 * cert) {
   const GCERT_PqSig * pq = gcert_pqsig_by_kind(cert->key);
 
-  if (cert->key == GCERT_X509_RSA) {
+  if (gcert_key_is_rsa(cert->key)) {
     return (gcert_cms_modulus_bits(cert->n, cert->n_len) + 7u) / 8u;
   }
   if (pq != NULL) {
@@ -687,9 +715,9 @@ static GCERT_Result sign_with_key(const GCERT_Key * key, const Signer * s,
   if (result != GCERT_OK) {
     return result;
   }
-  if (s->cert.key == GCERT_X509_RSA || is_ec(s->cert.key)) {
+  if (gcert_key_is_rsa(s->cert.key) || is_ec(s->cert.key)) {
     return gcert_key_sign_hashed(key, s->hash,
-        s->pss || gcert_digest_is_shake(s->hash), request->digest,
+        s->pss ? &s->pss_params : NULL, request->digest,
         request->digest_len, out, cap, out_len);
   }
   /* The rest have one scheme each: Ed25519, ML-DSA and SLH-DSA. */
@@ -726,6 +754,8 @@ static GCERT_Result sign_one(const GCERT_Allocator * allocator,
     request.key = s->cert.key;
     request.hash = s->hash;
     request.pss = s->pss;
+    request.mgf_hash = s->pss ? s->pss_params.mgf_hash : 0;
+    request.salt_len = s->pss ? s->pss_params.salt_len : 0;
     request.message = attributes ? s->signed_set.p
         : (const unsigned char *)content->data;
     request.message_len = attributes ? s->signed_set.len : content->data_len;

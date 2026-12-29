@@ -35,7 +35,10 @@
 
 #include "../pqsig/pqsig_int.h"
 
-GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash);
+/* @p pss receives the parameters of an id-RSASSA-PSS identifier, and zeros for
+ * every other; @p key is then ::GCERT_X509_RSA_PSS and @p hash its digest. */
+GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash,
+    GCERT_PssParams * pss);
 
 GCERT_Result x509_sig_bits(uint32_t key, const unsigned char * bits,
     size_t bits_len, const unsigned char ** sig, size_t * sig_len,
@@ -51,8 +54,11 @@ GCERT_Result x509_pqsig_verify(const GCERT_PqSig * s, const unsigned char * pk,
  * ::GCERT_OK otherwise. */
 GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert);
 
-GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash, const unsigned char * sig,
-    size_t sig_len, const unsigned char * tbs, size_t tbs_len,
+/* An ::GCERT_X509_RSA_PSS signature, with @p pss, verifies under an RSA key or
+ * an RSASSA-PSS key that allows it; nothing else verifies under the latter. */
+GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash,
+    const GCERT_PssParams * pss, const unsigned char * sig, size_t sig_len,
+    const unsigned char * tbs, size_t tbs_len,
     const GCERT_X509 * issuer);
 
 #endif /* GHOTI_IO_GCERT_X509_SIGNED_H */

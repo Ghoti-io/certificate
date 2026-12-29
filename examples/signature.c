@@ -27,7 +27,9 @@
  * `signature verify <cert.der> <scheme> <message> <signature>` prints `valid`
  * and exits 0, or `invalid` and exits 1. The scheme is one of rsa-pkcs1-sha256,
  * rsa-pkcs1-sha384, rsa-pkcs1-sha512, rsa-pss-sha256, rsa-pss-sha384,
- * rsa-pss-sha512, ecdsa-p256-sha256, ecdsa-p384-sha384, ecdsa-p521-sha512, ed25519, mldsa44,
+ * rsa-pss-sha512, rsa-pss-pss-sha256, rsa-pss-pss-sha384, rsa-pss-pss-sha512
+ * (the rsa-pss ones for an rsaEncryption key and the rsa-pss-pss ones for an
+ * id-RSASSA-PSS key), ecdsa-p256-sha256, ecdsa-p384-sha384, ecdsa-p521-sha512, ed25519, mldsa44,
  * mldsa65 or mldsa87, read as TLS 1.3 reads them; or tls12-ecdsa-sha256, tls12-ecdsa-sha384 or
  * tls12-ecdsa-sha512, ECDSA as TLS 1.2 reads it: the hash is the scheme's and
  * the key may be P-256, P-384 or P-521. `make check-oracle` has OpenSSL verify what
@@ -47,6 +49,9 @@ static const struct {
   int tls12;
 } SCHEMES[] = {
   {"rsa-pkcs1-sha256", GCERT_SIG_RSA_PKCS1_SHA256, 0},
+  {"rsa-pss-pss-sha256", GCERT_SIG_RSA_PSS_PSS_SHA256, 0},
+  {"rsa-pss-pss-sha384", GCERT_SIG_RSA_PSS_PSS_SHA384, 0},
+  {"rsa-pss-pss-sha512", GCERT_SIG_RSA_PSS_PSS_SHA512, 0},
   {"rsa-pkcs1-sha384", GCERT_SIG_RSA_PKCS1_SHA384, 0},
   {"rsa-pkcs1-sha512", GCERT_SIG_RSA_PKCS1_SHA512, 0},
   {"rsa-pss-sha256", GCERT_SIG_RSA_PSS_SHA256, 0},

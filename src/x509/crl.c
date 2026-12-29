@@ -377,6 +377,9 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, const GCERT_Limits * 
   size_t bits_len;
   uint32_t inner_key;
   uint32_t inner_hash;
+  const unsigned char * inner_alg = NULL;
+  size_t inner_alg_len = 0;
+  const unsigned char * outer_alg;
   uint32_t max_bytes = GCERT_CRL_BYTES_DEFAULT;
   int v2 = 0;
 
@@ -406,8 +409,11 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, const GCERT_Limits * 
   }
   out->tbs = p - tbs.total_len;
   out->tbs_len = tbs.total_len;
-  if (gcert_der_next(&p, &left, &alg) != GCERT_OK ||
-      gcert_der_next(&p, &left, &sig) != GCERT_OK || left != 0) {
+  if (gcert_der_next(&p, &left, &alg) != GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
+  }
+  outer_alg = p - alg.total_len;
+  if (gcert_der_next(&p, &left, &sig) != GCERT_OK || left != 0) {
     return GCERT_ERR_CORRUPT;
   }
 
@@ -429,10 +435,12 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, const GCERT_Limits * 
     }
     v2 = 1;
   }
-  result = x509_sig_alg(&field, &inner_key, &inner_hash);
+  result = x509_sig_alg(&field, &inner_key, &inner_hash, &out->sig_pss);
   if (result != GCERT_OK) {
     return result;
   }
+  inner_alg = p - field.total_len;
+  inner_alg_len = field.total_len;
   if (gcert_der_next(&p, &left, &field) != GCERT_OK ||
       !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 1, 16)) {
     return GCERT_ERR_CORRUPT;
@@ -486,8 +494,12 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, const GCERT_Limits * 
   if (out->delta && !out->crl_number_set) {
     out->unusable_critical = 1;
   }
-  result = x509_sig_alg(&alg, &out->sig_key, &out->sig_hash);
-  if (result != GCERT_OK || out->sig_key != inner_key || out->sig_hash != inner_hash) {
+  result = x509_sig_alg(&alg, &out->sig_key, &out->sig_hash, &out->sig_pss);
+  /* RFC 5280 5.1.1.2: the same identifier, and with parameters to differ in,
+   * the same bytes. */
+  if (result != GCERT_OK || out->sig_key != inner_key || out->sig_hash != inner_hash ||
+      (inner_key == GCERT_X509_RSA_PSS &&
+          !gcert_der_eq(outer_alg, alg.total_len, inner_alg, inner_alg_len))) {
     return result != GCERT_OK ? result : GCERT_ERR_CORRUPT;
   }
   result = gcert_der_bit_payload(&sig, &bits, &bits_len);
@@ -502,7 +514,8 @@ GCERT_Result gcert_crl_signed_by(const GCERT_Crl * crl, const GCERT_X509 * issue
   if (crl == NULL || crl->tbs == NULL) {
     return GCERT_ERR_INVALID;
   }
-  return x509_sig_verify(crl->sig_key, crl->sig_hash, crl->sig, crl->sig_len,
+  return x509_sig_verify(crl->sig_key, crl->sig_hash, &crl->sig_pss, crl->sig,
+      crl->sig_len,
       crl->tbs, crl->tbs_len, issuer);
 }
 

@@ -42,6 +42,7 @@
 #include "../pqsig/pqsig_int.h"
 #include "../x509/signed.h"
 #include "cms_int.h"
+#include "../core/pss_int.h"
 
 #include <string.h>
 
@@ -470,7 +471,16 @@ static GCERT_Result check(const GCERT_X509 * cert, const GCERT_CmsSigAlg * alg,
   size_t digest_len = gcert_cms_hash_len(hash);
   GSEC_Result made;
 
-  if (cert->key == GCERT_X509_RSA) {
+  if (gcert_key_is_rsa(cert->key)) {
+    /* An id-RSASSA-PSS key makes RSASSA-PSS signatures within its
+     * parameters, and nothing else (RFC 4055 1.2 and 3.3, RFC 4056). */
+    if (cert->key == GCERT_X509_RSA_PSS) {
+      GCERT_PssParams used = {alg->hash, alg->mgf_hash, alg->salt_len};
+      if (!alg->pss || alg->hash != hash || gcert_digest_is_shake(hash) ||
+          !gcert_pss_allows(&cert->key_pss, &used)) {
+        return GCERT_ERR_MISMATCH;
+      }
+    }
     /* A SHAKE is signed under RSA only as RSASSA-PSS-SHAKE, which says so. */
     if (!alg->pss && gcert_digest_is_shake(hash)) {
       return GCERT_ERR_UNSUPPORTED;
@@ -532,7 +542,8 @@ static int key_fits(uint32_t algorithm, uint32_t key) {
     return key == GCERT_X509_P256 || key == GCERT_X509_P384 ||
         key == GCERT_X509_P521;
   }
-  return algorithm == key;
+  return algorithm == key ||
+      (algorithm == GCERT_X509_RSA && key == GCERT_X509_RSA_PSS);
 }
 
 /* Whether the algorithm signs a digest, and not the message itself. */
@@ -743,7 +754,8 @@ static GCERT_Result examine(const GCERT_CmsSignedData * data,
       report->weaknesses |= GCERT_CMS_WEAK_DIGEST;
     }
   }
-  if (known && (alg.hash == GSEC_RSA_MD5 || alg.hash == GSEC_RSA_SHA1)) {
+  if (known && (alg.hash == GSEC_RSA_MD5 || alg.hash == GSEC_RSA_SHA1 ||
+          alg.mgf_hash == GSEC_RSA_SHA1)) {
     report->weaknesses |= GCERT_CMS_WEAK_DIGEST;
   }
 
@@ -769,7 +781,7 @@ static GCERT_Result examine(const GCERT_CmsSignedData * data,
   report->certificate = cert.der;
   report->certificate_len = cert.der_len;
   report->key = cert.key;
-  if (cert.key == GCERT_X509_RSA &&
+  if (gcert_key_is_rsa(cert.key) &&
       gcert_cms_modulus_bits(cert.n, cert.n_len) < GCERT_X509_RSA_MIN_BITS) {
     report->weaknesses |= GCERT_CMS_WEAK_RSA_KEY;
   }

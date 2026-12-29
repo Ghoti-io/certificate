@@ -176,6 +176,13 @@ extern "C" {
 /** P-521 public key, x then y, 132 bytes (RFC 5480, secp521r1). */
 #define GCERT_X509_P521 33u
 
+/**
+ * An RSA key under id-RSASSA-PSS (RFC 4055), which signs with RSASSA-PSS and
+ * does nothing else; also, in a @c sig_key, a signature under that
+ * identifier, made by such a key or by an ::GCERT_X509_RSA one.
+ */
+#define GCERT_X509_RSA_PSS 34u
+
 /** extendedKeyUsage: anyExtendedKeyUsage. */
 #define GCERT_X509_EKU_ANY 0x01u
 
@@ -297,8 +304,10 @@ typedef struct GCERT_X509 {
   size_t e_len;                   ///< Length of @p e.
   const unsigned char * point;    ///< x then y for a curve key, or the Ed25519, ML-DSA or SLH-DSA public key.
   size_t point_len;               ///< Length of @p point.
-  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
+  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_RSA_PSS, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
+  GCERT_PssParams sig_pss;        ///< The signature's parameters when @p sig_key is ::GCERT_X509_RSA_PSS; zeros otherwise.
+  GCERT_PssParams key_pss;        ///< What an ::GCERT_X509_RSA_PSS key is limited to; @c hash is 0 when it is not, and for other keys.
   const unsigned char * sig;      ///< The signature bits (for ECDSA, see @p ecdsa_raw).
   size_t sig_len;                 ///< Length of @p sig.
   unsigned char ecdsa_raw[132];   ///< An ECDSA signature as r then s, each zero-padded to 66 bytes (P-521's width): the signature does not say which curve made it.
@@ -385,7 +394,9 @@ GCERT_API GCERT_Result gcert_x509_parse(const void * der, size_t len,
  * Names and times are not considered, and neither is the strength of the
  * digest: this will verify an MD5 or SHA-1 signature, which is what makes
  * it possible to identify an old certificate and then refuse it for its
- * algorithm. @p cert->sig_hash is the digest that was used.
+ * algorithm. An RSASSA-PSS signature is checked with the parameters in
+ * @p cert->sig_pss, and an issuer whose key is under id-RSASSA-PSS verifies
+ * only those within what the key is limited to. @p cert->sig_hash is the digest that was used.
  * ::gcert_x509_path is the function that applies a policy.
  *
  * @return ::GCERT_OK, ::GCERT_ERR_MISMATCH, or ::GCERT_ERR_INVALID.
@@ -506,8 +517,8 @@ GCERT_API GCERT_Result gcert_x509_signed_by(const GCERT_X509 * cert,
  * because a caller of this function is making a trust decision and the
  * alternative is that it makes it wrongly:
  *
- * - **A link signed with MD5 or SHA-1** is ::GCERT_ERR_UNSUPPORTED.
- *   Chosen-prefix collisions are practical for both. ::gcert_x509_signed_by
+ * - **A link signed with MD5 or SHA-1** is ::GCERT_ERR_UNSUPPORTED, and so
+ *   is an RSASSA-PSS link whose mask function is over SHA-1. Chosen-prefix collisions are practical for both. ::gcert_x509_signed_by
  *   still verifies them, which is how an old certificate is identified
  *   before being refused.
  * - **An RSA key below ::GCERT_X509_RSA_MIN_BITS** anywhere in the chain is

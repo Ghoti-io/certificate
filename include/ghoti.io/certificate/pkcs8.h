@@ -163,6 +163,10 @@ extern "C" {
 /** P-521 scalar, 66 bytes. */
 #define GCERT_PKCS8_P521 32u
 
+/** An RSA key under id-RSASSA-PSS (RFC 4055 1.2): the numbers of
+ * ::GCERT_PKCS8_RSA, for RSASSA-PSS signatures only, within @c pss. */
+#define GCERT_PKCS8_RSA_PSS 33u
+
 /**
  * @brief Key material viewed inside the PKCS#8 buffer.
  *
@@ -195,6 +199,7 @@ typedef struct GCERT_Pkcs8 {
   size_t dq_len;                  ///< Length of @p dq.
   const unsigned char * qinv;     ///< RSA coefficient, 1 / q mod p.
   size_t qinv_len;                ///< Length of @p qinv.
+  GCERT_PssParams pss;            ///< What a ::GCERT_PKCS8_RSA_PSS key is limited to; @c hash is 0 when it is not, and for other keys.
 } GCERT_Pkcs8;
 
 /**

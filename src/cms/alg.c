@@ -34,6 +34,7 @@
 #include "../der/der_int.h"
 #include "../pqsig/pqsig_int.h"
 #include "cms_int.h"
+#include "../core/pss_int.h"
 
 #define SEQUENCE 16u
 #define SET 17u
@@ -78,67 +79,6 @@ int gcert_cms_oid_is(const unsigned char * p, size_t len, GCERT_CmsOid oid) {
 
 /* ---- digests ------------------------------------------------------------- */
 
-static const unsigned char kMd5[] = {
-    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05};
-static const unsigned char kSha1[] = {0x2b, 0x0e, 0x03, 0x02, 0x1a};
-static const unsigned char kSha256[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01};
-static const unsigned char kSha384[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02};
-static const unsigned char kSha512[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03};
-static const unsigned char kSha224[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04};
-static const unsigned char kSha3_224[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x07};
-static const unsigned char kSha3_256[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08};
-static const unsigned char kSha3_384[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x09};
-static const unsigned char kSha3_512[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0a};
-static const unsigned char kShake128[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0b};
-static const unsigned char kShake256[] = {
-    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0c};
-
-/* The SHA-3 and SHAKE identifiers are written with no parameters, not with
- * NULL (RFC 9688 2, RFC 8702 2); the older ones are read either way. */
-typedef struct {
-  uint32_t id;
-  const unsigned char * oid;
-  size_t oid_len;
-  int may_be_null;
-} Hash;
-
-static const Hash HASHES[] = {
-  {GSEC_RSA_MD5, kMd5, sizeof kMd5, 1},
-  {GSEC_RSA_SHA1, kSha1, sizeof kSha1, 1},
-  {GSEC_RSA_SHA224, kSha224, sizeof kSha224, 1},
-  {GSEC_RSA_SHA256, kSha256, sizeof kSha256, 1},
-  {GSEC_RSA_SHA384, kSha384, sizeof kSha384, 1},
-  {GSEC_RSA_SHA512, kSha512, sizeof kSha512, 1},
-  {GSEC_RSA_SHA3_224, kSha3_224, sizeof kSha3_224, 0},
-  {GSEC_RSA_SHA3_256, kSha3_256, sizeof kSha3_256, 0},
-  {GSEC_RSA_SHA3_384, kSha3_384, sizeof kSha3_384, 0},
-  {GSEC_RSA_SHA3_512, kSha3_512, sizeof kSha3_512, 0},
-  {GSEC_RSA_SHAKE128, kShake128, sizeof kShake128, 0},
-  {GSEC_RSA_SHAKE256, kShake256, sizeof kShake256, 0},
-};
-
-#define HASH_COUNT (sizeof HASHES / sizeof HASHES[0])
-
-static const Hash * hash_by_id(uint32_t id) {
-  size_t i;
-
-  for (i = 0; i < HASH_COUNT; i++) {
-    if (HASHES[i].id == id) {
-      return &HASHES[i];
-    }
-  }
-  return NULL;
-}
-
 /* Parameters that are absent, or the one value NULL. */
 static int no_parameters(const GCERT_CmsAlgorithm * a) {
   return a->parameters_len == 0 || (a->parameters_len == 2 &&
@@ -146,27 +86,14 @@ static int no_parameters(const GCERT_CmsAlgorithm * a) {
 }
 
 uint32_t gcert_cms_hash_of(const GCERT_CmsAlgorithm * a) {
-  size_t i;
-
-  for (i = 0; i < HASH_COUNT; i++) {
-    if (a->oid != NULL &&
-        gcert_der_eq(a->oid, a->oid_len, HASHES[i].oid, HASHES[i].oid_len)) {
-      return (HASHES[i].may_be_null ? no_parameters(a)
-                                    : a->parameters_len == 0)
-          ? HASHES[i].id : 0u;
-    }
-  }
-  return 0;
+  return gcert_digest_of_algorithm(a->oid, a->oid_len, a->parameters,
+      a->parameters_len);
 }
 
 GCERT_CmsOid gcert_cms_hash_oid(uint32_t id) {
-  const Hash * h = hash_by_id(id);
   GCERT_CmsOid oid = {NULL, 0};
 
-  if (h != NULL) {
-    oid.p = h->oid;
-    oid.len = h->oid_len;
-  }
+  (void)gcert_digest_oid(id, &oid.p, &oid.len);
   return oid;
 }
 
@@ -187,10 +114,6 @@ static const unsigned char kRsaMd5[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04};
 static const unsigned char kRsaSha1[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05};
-static const unsigned char kMgf1[] = {
-    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08};
-static const unsigned char kRsaPss[] = {
-    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
 static const unsigned char kRsaSha256[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b};
 static const unsigned char kRsaSha384[] = {
@@ -288,137 +211,22 @@ static const struct {
       GSEC_RSA_SHAKE256},
 };
 
-/* The next value of DER contents, if it has the context tag @p number: its
- * one inner value is given in @p inner. 1 when taken, 0 when the next value
- * is another or there is none, -1 when malformed. */
-static int tagged(const unsigned char ** p, size_t * left, unsigned number,
-    GCERT_Der * inner) {
-  const unsigned char * at = *p;
-  size_t n = *left;
-  GCERT_Der outer;
-
-  if (n == 0) {
-    return 0;
-  }
-  if (gcert_der_next(&at, &n, &outer) != GCERT_OK) {
-    return -1;
-  }
-  if (outer.tag_class != GCERT_DER_CONTEXT || outer.number != number) {
-    return 0;
-  }
-  if (!outer.constructed ||
-      gcert_der_tlv(outer.value, outer.value_len, inner) != GCERT_OK ||
-      inner->total_len != outer.value_len) {
-    return -1;
-  }
-  *p = at;
-  *left = n;
-  return 1;
-}
-
-/* An AlgorithmIdentifier read from DER, as the view gives one. */
-static int algorithm_of(const GCERT_Der * v, GCERT_CmsAlgorithm * out) {
-  const unsigned char * p = v->value;
-  size_t left = v->value_len;
-  GCERT_Der item;
-
-  if (!gcert_der_is(v, GCERT_DER_UNIVERSAL, 1, SEQUENCE) ||
-      gcert_der_next(&p, &left, &item) != GCERT_OK ||
-      !gcert_der_is(&item, GCERT_DER_UNIVERSAL, 0, OID)) {
-    return 0;
-  }
-  out->oid = item.value;
-  out->oid_len = item.value_len;
-  out->parameters = NULL;
-  out->parameters_len = 0;
-  if (left != 0) {
-    const unsigned char * start = p;
-    if (gcert_der_next(&p, &left, &item) != GCERT_OK || left != 0) {
-      return 0;
-    }
-    out->parameters = start;
-    out->parameters_len = item.total_len;
-  }
-  return 1;
-}
-
-/* A small non-negative INTEGER. */
-static int small_integer(const GCERT_Der * v, size_t * out) {
-  size_t value = 0;
-  size_t i;
-
-  if (!gcert_der_is(v, GCERT_DER_UNIVERSAL, 0, INTEGER) || v->value_len == 0 ||
-      v->value_len > 2 || (v->value[0] & 0x80u) != 0) {
-    return 0;
-  }
-  for (i = 0; i < v->value_len; i++) {
-    value = (value << 8) | v->value[i];
-  }
-  *out = value;
-  return 1;
-}
-
-/* RSASSA-PSS-params (RFC 4055 3.1), every field of which has a default. */
+/* RSASSA-PSS-params (RFC 4055 3.1), which RFC 4056 3 requires in a signature's
+ * identifier. */
 static GCERT_Result pss_params(const GCERT_CmsAlgorithm * a,
     GCERT_CmsSigAlg * out) {
-  GCERT_Der seq;
-  GCERT_Der v;
-  GCERT_CmsAlgorithm inner;
-  GCERT_CmsAlgorithm mgf;
-  const unsigned char * p;
-  size_t left;
-  size_t trailer = 1;
-  int found;
+  GCERT_PssParams params;
 
-  /* RFC 4056 3: the parameters are required in a signature's identifier. */
   if (a->parameters_len == 0 ||
-      gcert_der_tlv(a->parameters, a->parameters_len, &seq) != GCERT_OK ||
-      !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, SEQUENCE)) {
+      gcert_pss_params_read(a->parameters, a->parameters_len, &params) !=
+          GCERT_OK) {
     return GCERT_ERR_UNSUPPORTED;
   }
   out->key = GCERT_X509_RSA;
   out->pss = 1;
-  out->hash = GSEC_RSA_SHA1;
-  out->mgf_hash = GSEC_RSA_SHA1;
-  out->salt_len = 20;
-  p = seq.value;
-  left = seq.value_len;
-  found = tagged(&p, &left, 0, &v);
-  if (found < 0 || (found && !algorithm_of(&v, &inner))) {
-    return GCERT_ERR_UNSUPPORTED;
-  }
-  if (found) {
-    out->hash = gcert_cms_hash_of(&inner);
-  }
-  found = tagged(&p, &left, 1, &v);
-  if (found < 0 || (found && !algorithm_of(&v, &mgf))) {
-    return GCERT_ERR_UNSUPPORTED;
-  }
-  if (found) {
-    GCERT_Der param;
-    if (!gcert_der_eq(mgf.oid, mgf.oid_len, kMgf1, sizeof kMgf1) ||
-        mgf.parameters_len == 0 ||
-        gcert_der_tlv(mgf.parameters, mgf.parameters_len, &param) != GCERT_OK ||
-        !algorithm_of(&param, &inner)) {
-      return GCERT_ERR_UNSUPPORTED;
-    }
-    out->mgf_hash = gcert_cms_hash_of(&inner);
-  }
-  found = tagged(&p, &left, 2, &v);
-  if (found < 0 || (found && !small_integer(&v, &out->salt_len))) {
-    return GCERT_ERR_UNSUPPORTED;
-  }
-  found = tagged(&p, &left, 3, &v);
-  if (found < 0 || (found && !small_integer(&v, &trailer))) {
-    return GCERT_ERR_UNSUPPORTED;
-  }
-  /* RSASSA-PSS-params name MGF1, and a SHAKE is a mask function of its own:
-   * it has its own identifiers and is not one of these. */
-  if (left != 0 || trailer != 1 || out->hash == 0 || out->mgf_hash == 0 ||
-      gcert_digest_is_shake(out->hash) ||
-      gcert_digest_is_shake(out->mgf_hash)) {
-    return GCERT_ERR_UNSUPPORTED;
-  }
+  out->hash = params.hash;
+  out->mgf_hash = params.mgf_hash;
+  out->salt_len = params.salt_len;
   return GCERT_OK;
 }
 
@@ -436,7 +244,8 @@ GCERT_Result gcert_cms_sig_alg(const GCERT_CmsAlgorithm * a,
   if (a->oid == NULL) {
     return GCERT_ERR_UNSUPPORTED;
   }
-  if (gcert_der_eq(a->oid, a->oid_len, kRsaPss, sizeof kRsaPss)) {
+  if (gcert_der_eq(a->oid, a->oid_len, gcert_oid_rsa_pss,
+          sizeof gcert_oid_rsa_pss)) {
     return pss_params(a, out);
   }
   for (i = 0; i < sizeof SIGNATURES / sizeof SIGNATURES[0]; i++) {
@@ -498,7 +307,8 @@ int gcert_cms_same_algorithm(const GCERT_CmsAlgorithm * a,
   if (no_parameters(a) || no_parameters(b)) {
     return no_parameters(a) && no_parameters(b);
   }
-  if (gcert_der_eq(a->oid, a->oid_len, kRsaPss, sizeof kRsaPss)) {
+  if (gcert_der_eq(a->oid, a->oid_len, gcert_oid_rsa_pss,
+          sizeof gcert_oid_rsa_pss)) {
     GCERT_CmsSigAlg x;
     GCERT_CmsSigAlg y;
     if (gcert_cms_sig_alg(a, &x) == GCERT_OK &&

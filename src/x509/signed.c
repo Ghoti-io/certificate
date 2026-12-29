@@ -38,6 +38,9 @@
 #include "../der/der_int.h"
 #include "../pqsig/pqsig_int.h"
 #include "signed.h"
+#include "../core/pss_int.h"
+
+#include <string.h>
 
 static const unsigned char OID_RSA_MD5[] = {
   0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04
@@ -159,7 +162,8 @@ static GCERT_Result null_param(const unsigned char ** p, size_t * left) {
   return GCERT_OK;
 }
 
-GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash) {
+GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash,
+    GCERT_PssParams * pss) {
   const unsigned char * p;
   size_t left;
   GCERT_Der oid;
@@ -168,6 +172,7 @@ GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash
 
   *key = 0;
   *hash = 0;
+  memset(pss, 0, sizeof *pss);
   if (!gcert_der_is(alg, GCERT_DER_UNIVERSAL, 1, 16)) {
     return GCERT_ERR_CORRUPT;
   }
@@ -176,6 +181,19 @@ GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash
   result = gcert_der_next(&p, &left, &oid);
   if (result != GCERT_OK || gcert_der_oid_ok(&oid) != GCERT_OK) {
     return GCERT_ERR_CORRUPT;
+  }
+  /* RFC 4055 3.1: in a signature's identifier the parameters are there. */
+  if (gcert_der_oid_is(&oid, gcert_oid_rsa_pss, sizeof gcert_oid_rsa_pss)) {
+    if (left == 0) {
+      return GCERT_ERR_CORRUPT;
+    }
+    result = gcert_pss_params_read(p, left, pss);
+    if (result != GCERT_OK) {
+      return result;
+    }
+    *key = GCERT_X509_RSA_PSS;
+    *hash = pss->hash;
+    return GCERT_OK;
   }
   for (i = 0; i < sizeof SIGNATURES / sizeof SIGNATURES[0]; i++) {
     if (!gcert_der_oid_is(&oid, SIGNATURES[i].oid, SIGNATURES[i].oid_len)) {
@@ -264,8 +282,8 @@ static GCERT_Result ecdsa_raw(const unsigned char * bits, size_t bits_len,
 GCERT_Result x509_sig_bits(uint32_t key, const unsigned char * bits,
     size_t bits_len, const unsigned char ** sig, size_t * sig_len,
     unsigned char raw[132]) {
-  if (key == GCERT_X509_RSA || key == GCERT_X509_ED25519 ||
-      gcert_pqsig_by_kind(key) != NULL) {
+  if (key == GCERT_X509_RSA || key == GCERT_X509_RSA_PSS ||
+      key == GCERT_X509_ED25519 || gcert_pqsig_by_kind(key) != NULL) {
     *sig = bits;
     *sig_len = bits_len;
     return GCERT_OK;
@@ -350,8 +368,9 @@ GCERT_Result x509_pqsig_verify(const GCERT_PqSig * s, const unsigned char * pk,
   return made == GSEC_ERR_CORRUPT ? GCERT_ERR_MISMATCH : gcert_from_gsec(made);
 }
 
-GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash, const unsigned char * sig,
-    size_t sig_len, const unsigned char * tbs, size_t tbs_len,
+GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash,
+    const GCERT_PssParams * pss, const unsigned char * sig, size_t sig_len,
+    const unsigned char * tbs, size_t tbs_len,
     const GCERT_X509 * issuer) {
   if (issuer == NULL || tbs == NULL || sig == NULL || issuer->key == 0) {
     return GCERT_ERR_INVALID;
@@ -359,6 +378,20 @@ GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash, const unsigned char * 
   if (issuer->key == GCERT_X509_P256 || issuer->key == GCERT_X509_P384 ||
       issuer->key == GCERT_X509_P521) {
     return ecdsa_verify(key, hash, sig, sig_len, tbs, tbs_len, issuer);
+  }
+  if (key == GCERT_X509_RSA_PSS) {
+    GSEC_Result made;
+    /* RFC 4055 1.2 and 3.3: either RSA key, within an RSASSA-PSS key's
+     * parameters. */
+    if ((issuer->key != GCERT_X509_RSA && issuer->key != GCERT_X509_RSA_PSS) ||
+        (issuer->key == GCERT_X509_RSA_PSS &&
+            !gcert_pss_allows(&issuer->key_pss, pss))) {
+      return GCERT_ERR_MISMATCH;
+    }
+    made = gsec_rsa_pss_verify(pss->hash, pss->mgf_hash, issuer->n,
+        issuer->n_len, issuer->e, issuer->e_len, tbs, tbs_len, sig, sig_len,
+        pss->salt_len);
+    return gcert_from_gsec(made);
   }
   if (key != issuer->key) {
     return GCERT_ERR_MISMATCH;

@@ -42,7 +42,7 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_pkcs8_parse`, `gcert_pkcs8_decrypt` | An unencrypted PrivateKeyInfo, and an EncryptedPrivateKeyInfo under PBES2 or PBES1. The result is the RSA factors or the elliptic scalar. An Ed25519 seed is an octet string inside `privateKey`, which is what OpenSSL writes and RFC 8410 requires; 32 bytes with nothing around them are refused. An ML-DSA key is RFC 9881's seed, expanded key, or both; see "ML-DSA". An SLH-DSA key is RFC 9909's 4n bytes; see "SLH-DSA". The password bytes are used as given. |
 | `gcert_pkcs12_open` | A PFX, RFC 7292, and MacData is required rather than optional: an archive with none is `GCERT_ERR_UNSUPPORTED`, because nothing about it is authenticated and any success would read as approval. The MAC turns the UTF-8 password into the BMP string with the trailing two zero bytes; a PBES2 or PBES1 bag uses the UTF-8 bytes themselves. A wrong password fails the MAC. The MAC is HMAC with SHA-1 or SHA-224 to SHA-512; another hash is `GCERT_ERR_UNSUPPORTED`. The key and the certificates are views of the caller's scratch buffer, or of the input where a bag was not encrypted. |
 | `gcert_x509_parse`, `gcert_x509_signed_by` | One certificate, viewed in the caller's buffer, and its signature checked with the primitives. A critical extension this parser does not understand is rejected, and any extension present twice, known or not, critical or not, is `GCERT_ERR_CORRUPT` (RFC 5280 4.2: "MUST NOT include more than one instance of a particular extension"); each extnID is compared with the ones before it. That is quadratic, so a certificate with more than `GCERT_X509_EXTENSIONS_MAX` (256) extensions is `GCERT_ERR_LIMIT`, refused before any comparison: real certificates carry well under 30, and the cap makes the repeat check at most 32,640 comparisons, where a 64 KiB certificate of minimal extensions would otherwise cost tens of millions on every parse. certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy are checked against RFC 5280's profile and kept for the path; see "Certificate policies". authorityInfoAccess, cRLDistributionPoints, freshestCRL, the TLS feature extension and id-pkix-ocsp-nocheck are checked strictly and kept (a malformed one is `GCERT_ERR_CORRUPT`); each one's criticality is recorded and never refuses, because all five are understood and RFC 5280 4.2 refuses only what is not. nocheck's value is exactly a NULL. |
-| `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1, an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints are applied to every form RFC 5280 section 4.2.1.10 defines a comparison for (directoryName, dNSName, rfc822Name with RFC 9598's SmtpUTF8Mailbox, uniformResourceIdentifier, iPAddress), as "Name constraints" below says; a constraint on otherName, x400Address, ediPartyName or registeredID refuses (`GCERT_ERR_UNSUPPORTED`) only a certificate that carries a name of that form. They apply to every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. Certificate policies are processed as section 6.1 says, with the default inputs (see "Certificate policies"), so a certificate's own requireExplicitPolicy is honored. RFC 7633 section 4.2.2 is applied at every link: when an issuer's TLS feature extension lists features, the certificate it issued "MUST contain ... the same set or a superset" of them, so it must have the extension and list each one (order, duplicates and extra features do not matter), or the path is `GCERT_ERR_MISMATCH`; an issuer whose list is empty constrains nothing. The anchor's list is applied too. That is a choice, not a requirement (RFC 5280 6.1 takes only the anchor's name and key as inputs), and it is the one this library makes for the anchor's name constraints. Only the issuer's own list is compared, so the constraint carries down the path link by link, and a self-issued certificate is not exempt (RFC 7633 makes no exception). The check marks the certificate's features in a 65,536-bit set, 8 KiB on the stack of `gcert_ext_tls_feature_covers`, and looks up the issuer's, so it is linear. The path does not check revocation; `gcert_revocation_check_path` checks a validated path's. A wildcard is only the entire leftmost label. |
+| `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1 (or RSASSA-PSS with MGF1 over SHA-1), an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints are applied to every form RFC 5280 section 4.2.1.10 defines a comparison for (directoryName, dNSName, rfc822Name with RFC 9598's SmtpUTF8Mailbox, uniformResourceIdentifier, iPAddress), as "Name constraints" below says; a constraint on otherName, x400Address, ediPartyName or registeredID refuses (`GCERT_ERR_UNSUPPORTED`) only a certificate that carries a name of that form. They apply to every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. Certificate policies are processed as section 6.1 says, with the default inputs (see "Certificate policies"), so a certificate's own requireExplicitPolicy is honored. RFC 7633 section 4.2.2 is applied at every link: when an issuer's TLS feature extension lists features, the certificate it issued "MUST contain ... the same set or a superset" of them, so it must have the extension and list each one (order, duplicates and extra features do not matter), or the path is `GCERT_ERR_MISMATCH`; an issuer whose list is empty constrains nothing. The anchor's list is applied too. That is a choice, not a requirement (RFC 5280 6.1 takes only the anchor's name and key as inputs), and it is the one this library makes for the anchor's name constraints. Only the issuer's own list is compared, so the constraint carries down the path link by link, and a self-issued certificate is not exempt (RFC 7633 makes no exception). The check marks the certificate's features in a 65,536-bit set, 8 KiB on the stack of `gcert_ext_tls_feature_covers`, and looks up the issuer's, so it is linear. The path does not check revocation; `gcert_revocation_check_path` checks a validated path's. A wildcard is only the entire leftmost label. |
 | `gcert_x509_path_policy`, `gcert_policy_set_next` | The same path check with the four policy inputs of section 6.1.1 (`GCERT_PolicyInputs`), limits and an allocator, and the user-constrained policy set as its answer (`GCERT_PolicySet`): any-policy, or up to `GCERT_X509_POLICY_SET_MAX` OIDs viewed in the caller's certificates or inputs, and whether an explicit policy was required. `set_next` walks the OIDs. See "Certificate policies". |
 | `gcert_x509_name_equal` | Whether two distinguished names are the same name, as RFC 5280 section 7.1 says, over RFC 4518's string preparation: see "How names are compared". `GCERT_OK` is equal and `GCERT_ERR_MISMATCH` is not; `GCERT_ERR_CORRUPT`, `GCERT_ERR_UNSUPPORTED` and `GCERT_ERR_LIMIT` mean it could not be decided, and none of them is equality. It is the comparison every other function here uses. |
 | `gcert_x509_issue` | A certificate built and signed with P-256, P-384, P-521, Ed25519, ML-DSA, SLH-DSA, or RSA, with `GCERT_X509_Tbs::extensions` (whole Extension TLVs the caller encoded) appended verbatim after the extensions it writes. The result is parsed with `gcert_x509_parse` before it is returned, and one that does not parse is `GCERT_ERR_INVALID`, so `GCERT_OK` always means it parses. A failure wipes the output. |
@@ -56,7 +56,7 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_revstore_new`, `gcert_revstore_free`, `gcert_revstore_add_crl`, `gcert_revstore_add_ocsp`, `gcert_revstore_add_fetched`, `gcert_revstore_serve`, `gcert_revstore_expire`, `gcert_revstore_stats` | A thread-safe store of CRLs and OCSP responses that the path check reads and adds fetched answers to. See "Revocation: the path check and the store". |
 | `gcert_revocation_id`, `gcert_revstore_may_be_revoked` | A certificate's revocation id (its issuer name's canonical digest, its issuer key's hashes and its serial, 105 bytes), and whether the store's evidence might revoke the certificate an id names, without its issuer: a hit means do a full check, and no hit is not a verdict. See "Asking without the issuer" under "Revocation: the path check and the store". |
 | `gcert_crl_check`, `gcert_ocsp_check`, `gcert_revocation_verdict` | The checks around crl.h and ocsp.h, which the path check is built from. Each returns good, revoked or unusable-with-a-reason and never an error for evidence it cannot use; the verdict is one function: any revoked refuses, otherwise any good accepts, otherwise the policy (hard fail by default). OCSP is checked as RFC 6960 says: the signer is the one the ResponderID names, looked for among the caller's local responders, then the issuer, then a delegated responder (the caller's, or one in the response's `certs`); a delegated responder must be signed by the issuer, name it, carry id-kp-OCSPSigning itself, allow digitalSignature when it carries keyUsage (RFC 5280 4.2.1.3; the issuer's own key is not held to this, because CA keys commonly lack the bit), and be in force within the clock skew, and its own revocation is read from id-pkix-ocsp-nocheck or from a CRL the caller passes (revoked there is `GCERT_REVOCATION_RESPONDER` with the responder's certificate; good there caps the result's expiry at that CRL's), and otherwise a good answer is reported as `GCERT_REVOCATION_RESPONDER_UNCHECKED` with the responder's certificate, so the caller can fetch and ask again. A revoked answer from such a responder stays revoked: believing it can only refuse, so a soft-fail caller cannot be led to accept a certificate an authorized responder called revoked. Every entry for the certificate is read, under any of the four CertID hashes, and two that disagree are `GCERT_REVOCATION_CONFLICT`, as are agreeing ones whose merged nextUpdate falls before their merged thisUpdate. The policy can require a nextUpdate and a nonce; when the caller sent a nonce, a nonce in the response must match it, and a response without one is refused only under `require_nonce`. The result carries thisUpdate, nextUpdate, when it stops being fresh, the reason a revocation gives, and which signer answered. A delegated responder's own CRLs are judged by one `gcert_crl_check` over all of them. CRLs are checked as RFC 5280 6.3 says, over a set of candidate lists for one certificate: see "CRLs". |
-| `gcert_key_from_pkcs8`, `gcert_key_from_pem`, `gcert_key_sign`, `gcert_key_matches`, `gcert_key_public`, `gcert_x509_verify_signature` | A private key and signing by TLS 1.3 scheme (RSA PKCS#1 and PSS, ECDSA P-256/P-384/P-521, Ed25519, ML-DSA, pure SLH-DSA; no scheme names HashSLH-DSA, so such a key signs under none) with DER ECDSA signatures; the matching verify against a certificate; the key's public half, in the form `gcert_x509_issue` takes. The key is wiped on free and on a failed load. An RSA key with its CRT values is held as a `security` private-key object and signs with them; making that object checks that they, and d, are one key with n and e, and d is then wiped. A key without them signs with d, and is round-tripped at load. The object is never changed, so threads share a key. It is allocated by `security`'s allocator, not the caller's. |
+| `gcert_key_from_pkcs8`, `gcert_key_from_pem`, `gcert_key_sign`, `gcert_key_matches`, `gcert_key_public`, `gcert_x509_verify_signature` | A private key and signing by TLS 1.3 scheme (RSA PKCS#1 and PSS, id-RSASSA-PSS keys under the rsa_pss_pss schemes, ECDSA P-256/P-384/P-521, Ed25519, ML-DSA, pure SLH-DSA; no scheme names HashSLH-DSA, so such a key signs under none) with DER ECDSA signatures; the matching verify against a certificate; the key's public half, in the form `gcert_x509_issue` takes. The key is wiped on free and on a failed load. An RSA key with its CRT values is held as a `security` private-key object and signs with them; making that object checks that they, and d, are one key with n and e, and d is then wiped. A key without them signs with d, and is round-tripped at load. The object is never changed, so threads share a key. It is allocated by `security`'s allocator, not the caller's. |
 | `gcert_key_scheme_fits_tls12`, `gcert_key_sign_tls12`, `gcert_x509_verify_signature_tls12` | The same, by TLS 1.2 scheme: see "TLS 1.2 signature schemes" below. |
 | `gcert_key_scheme_fits_digest`, `gcert_key_sign_digest` | A signature over a digest the caller made, for an RSA or elliptic-curve key: see "Signing a digest". |
 | `gcert_key_from_parts`, `gcert_key_from_rsa`, `gcert_key_to_pkcs8`, `gcert_pkcs8_encrypt` | A key from its numbers or from a `security` RSA key object; a key written as PKCS#8; and a PrivateKeyInfo encrypted under a password: see "Writing private keys". |
@@ -1285,6 +1285,7 @@ is `GCERT_ERR_UNSUPPORTED`:
 | 0x0401, 0x0501, 0x0601 | RSASSA-PKCS1-v1_5 with SHA-256, SHA-384, SHA-512 | RSA |
 | 0x0403, 0x0503, 0x0603 | ECDSA with SHA-256, SHA-384, SHA-512 | P-256, P-384 or P-521 |
 | 0x0804, 0x0805, 0x0806 | RSASSA-PSS (rsae) with SHA-256, SHA-384, SHA-512 | RSA |
+| 0x0809, 0x080a, 0x080b | RSASSA-PSS (pss) with SHA-256, SHA-384, SHA-512 | id-RSASSA-PSS |
 | 0x0807 | Ed25519 | Ed25519 |
 | 0x0904, 0x0905, 0x0906 | ML-DSA-44, -65, -87 with the empty context (TLS 1.3 only) | The same set |
 
@@ -1297,7 +1298,7 @@ The refused code points fall in three groups:
 - **SHA-224** (0x0301, 0x0302, 0x0303) and **DSA** (0x0402, 0x0502, 0x0602),
   because no TLS profile this library serves allows them; RFC 8446 section
   4.2.3 does not define them.
-- **rsa_pss_pss** and **Ed448**, because this library reads neither key.
+- **Ed448**, because this library does not read the key.
 
 The TLS 1.2 functions also refuse the three ML-DSA code points:
 draft-ietf-tls-mldsa defines them for TLS 1.3 alone.
@@ -1313,22 +1314,75 @@ One table (`src/x509/signed.c`) reads them: RSASSA-PKCS1-v1_5 with MD5,
 SHA-1, SHA-224 to SHA-512 (RFC 4055) and SHA3-224 to SHA3-512 (RFC 9688), the
 NULL parameters required; ECDSA with SHA-224 to SHA-512, SHA-3, SHAKE128 and
 SHAKE256; id-RSASSA-PSS-SHAKE128 and -SHAKE256 (RFC 8692), without
-parameters; Ed25519, ML-DSA and SLH-DSA. The two PSS-SHAKE identifiers are
+parameters; id-RSASSA-PSS with its parameters (below); Ed25519, ML-DSA and
+SLH-DSA. The two PSS-SHAKE identifiers are
 read as a signature's algorithm only, under an rsaEncryption key: a public or
 private key that is itself under id-RSASSA-PSS-SHAKE128 or -SHAKE256 (RFC
 8692 4.2) is not read, and a certificate or key file holding one is
-`GCERT_ERR_UNSUPPORTED`. ECDSA with SHA-1 and RSASSA-PSS with
-parameters (id-RSASSA-PSS) are not read in these structures. A chain refuses
-MD5 and SHA-1 and no other. What this library itself signs, issuing and TLS,
+`GCERT_ERR_UNSUPPORTED`. ECDSA with SHA-1 is not read in these structures. A
+chain refuses MD5 and SHA-1 and no other. What this library itself signs,
+issuing and TLS,
 is the narrower set of the sections around this one, and an OCSP CertID is
 SHA-1, SHA-256, SHA-384 or SHA-512.
+
+### RSASSA-PSS with parameters
+
+id-RSASSA-PSS (RFC 4055, RFC 8017 A.2.3) is read as the signature algorithm
+of a certificate, a CRL and an OCSP response, as the algorithm of a subject
+public key, and as the algorithm of a PKCS#8 private key, in a PKCS#12 file
+too. One reader (`src/core/pss.c`) takes the parameters in all of them and in
+CMS.
+
+**The parameters.** A signature's identifier must carry them; a key's may
+leave them out, which limits nothing. The four fields default to SHA-1, MGF1
+over SHA-1, a salt of 20 octets and trailer field 1. A field written at its
+default is accepted, as RFC 4055 3.1 asks of a reader. Fields out of order or
+repeated, and anything after them, are `GCERT_ERR_CORRUPT`. The digests are
+SHA-1, SHA-224 to SHA-512 and SHA3-224 to SHA3-512, a SHA-1 or SHA-2
+identifier with NULL or no parameters and a SHA-3 one with none; the mask
+function must be MGF1, the trailer field 1 and the salt at most 512 octets.
+Anything else is `GCERT_ERR_UNSUPPORTED`. A SHAKE is not a parameter here: it
+has identifiers of its own. The AlgorithmIdentifier inside a signed
+certificate or CRL and the one outside it must be the same octets.
+
+**A key under id-RSASSA-PSS** is its own kind, `GCERT_X509_RSA_PSS`
+(`GCERT_PKCS8_RSA_PSS` in a key file). It signs and verifies RSASSA-PSS only:
+a PKCS#1 v1.5 signature under it is `GCERT_ERR_MISMATCH`, however good the
+numbers. With parameters it is limited (RFC 4055 3.3): a signature must name
+the same digest and the same mask digest, and a salt no shorter than the
+key's. The same holds when this library signs with it. A keyUsage in a
+certificate for such a key must name a signing use. Its PSS-SHAKE signatures
+do not verify, the key being for the parameters above.
+
+**Signature kinds.** A signature under id-RSASSA-PSS has kind
+`GCERT_X509_RSA_PSS` with its parameters in `sig_pss`, whether the key that
+made it is under rsaEncryption or under id-RSASSA-PSS. It is not
+`GCERT_X509_RSA`, so nothing that maps a signature kind to a PKCS#1 v1.5
+scheme takes one for the other.
+
+**SHA-1.** The defaults are SHA-1, so an empty parameter list is a SHA-1
+signature. It is read, and `gcert_x509_signed_by` verifies it, as it does
+sha1WithRSAEncryption. A chain refuses it, and refuses a signature whose mask
+is over SHA-1 whatever digest the message has. CMS reports either as a weak
+digest and does not sign with SHA-1. A CRL or OCSP response signed with SHA-1
+is treated as one under sha1WithRSAEncryption is.
+
+**Signing.** Keys under id-RSASSA-PSS sign under the schemes rsa_pss_pss_sha256,
+_sha384 and _sha512 (RFC 8446 4.2.3) and no other, so a key limited to
+another digest or mask, or to a salt longer than the digest, signs under
+none. Under `gcert_cms_sign` it signs with any digest its parameters allow,
+with the key's salt length where that is longer than the digest.
+`gcert_key_to_pkcs8` writes such a key back with its parameters in DER.
+
+**Not done.** `gcert_x509_issue` makes no certificate for an id-RSASSA-PSS
+subject key and none signed with one.
 
 ### Signing a digest
 
 `gcert_key_sign_digest` is for a document hashed in pieces, or a format that
 hands over the hash. An RSA key takes the three PKCS#1 v1.5 and three PSS
-schemes, and an elliptic-curve key the three ECDSA schemes, each naming the
-hash only, as under TLS 1.2, so any curve takes any of the three. The digest
+schemes (an id-RSASSA-PSS key the three rsa_pss_pss ones), and an
+elliptic-curve key the three ECDSA schemes, each naming the hash only, as under TLS 1.2, so any curve takes any of the three. The digest
 must have that hash's length. The signature is the message form's, byte for
 byte for PKCS#1 v1.5 and ECDSA. Ed25519, ML-DSA and SLH-DSA sign the message
 itself and have no digest form of the same algorithm: Ed25519ph, HashML-DSA
@@ -1663,6 +1717,11 @@ hash likewise (RFC 4056), and Ed25519 requires SHA-512 (RFC 8419). For ML-DSA an
 signed attributes, a digest shorter than the key's level is reported as a
 weakness, not refused: RFC 9882 lets a verifier choose.
 
+**An id-RSASSA-PSS signer.** A certificate with such a key verifies only an
+RSASSA-PSS signature within the key's parameters (see "RSASSA-PSS with
+parameters"); rsaEncryption as the signature algorithm says PKCS#1 v1.5 and
+fails.
+
 **Attributes out of DER order.** RFC 5652 5.3 requires DER and 5.4 computes
 the signature over it, so that is tried first. When it fails and the
 attributes did not arrive as DER, the received form is tried, and success is
@@ -1830,6 +1889,16 @@ from RFC 8017 in the oracle script, and `openssl` is required to go on
 refusing, so that the difference is dropped when it takes them.
 `tools/make-hash-fixtures.py` assembles the certificates signed with a SHAKE,
 which OpenSSL does not make.
+
+For RSASSA-PSS with parameters, one RSA key is put under rsaEncryption and
+under id-RSASSA-PSS with and without parameters. Certificates OpenSSL signs
+with the key, over each digest, mask digest and a range of salt lengths, must
+be accepted here under each of the four as OpenSSL accepts them, except where
+SHA-1 is involved. Signatures under the rsa_pss_pss schemes and CMS messages
+go both ways, and the keys are written as OpenSSL writes them. OpenSSL cannot
+sign RSASSA-PSS with a SHA-3, so SHA-3 as a parameter has no comparison: the
+unit tests sign and verify it here. `tools/make-pss-fixtures.py` makes the
+files those tests read.
 
 ## 5. Departures from the suite conventions
 

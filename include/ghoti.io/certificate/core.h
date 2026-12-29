@@ -287,6 +287,22 @@ typedef struct GCERT_Limits {
 } GCERT_Limits;
 
 /**
+ * @brief RSASSA-PSS-params (RFC 4055 3.1, RFC 8017 appendix A.2.3): what an
+ * RSASSA-PSS signature was made with, or what a key allows.
+ *
+ * The mask generation function is MGF1, the only one the parameters name, and
+ * the trailer field is 1. The digests are SHA-1, SHA-2 and SHA-3, as
+ * ::GSEC_RSA_SHA256 and its siblings. In a signature @p salt_len is the salt's
+ * length; in a key it is the shortest salt the key allows. A key whose
+ * identifier has no parameters allows any, and is written here with @p hash 0.
+ */
+typedef struct GCERT_PssParams {
+  uint32_t hash;     ///< The digest of the message; 0 for no parameters.
+  uint32_t mgf_hash; ///< The digest MGF1 is built on.
+  size_t salt_len;   ///< The salt's length in bytes, at most 512.
+} GCERT_PssParams;
+
+/**
  * @brief Fill in the default limits.
  *
  * @param limits Structure to populate. NULL is ignored.

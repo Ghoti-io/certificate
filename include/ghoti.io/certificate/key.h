@@ -34,9 +34,12 @@
  * Schemes are named by the SignatureScheme code points TLS 1.3 gives them
  * (RFC 8446 section 4.2.3) because those are the names everything else
  * already uses; the numbers mean nothing to this library beyond being
- * distinct. RSA-PSS here is the rsaE variant: an RSA key with the
- * rsaEncryption identifier signing with PSS, which is what certificates
- * carry. A key with the RSASSA-PSS identifier is not read at all.
+ * distinct. RSA-PSS comes twice, as TLS 1.3 has it: the rsae schemes are for a
+ * key under the rsaEncryption identifier (::GCERT_X509_RSA), which is what
+ * certificates usually carry, and the pss schemes for a key under
+ * id-RSASSA-PSS (::GCERT_X509_RSA_PSS). Neither takes the other's schemes,
+ * and an id-RSASSA-PSS key never signs or verifies PKCS#1 v1.5. Both use a
+ * salt of the digest's length and MGF1 over the digest.
  *
  * TLS 1.2 reads the same code points differently for ECDSA, so it has its
  * own three functions (::gcert_key_scheme_fits_tls12, ::gcert_key_sign_tls12,
@@ -102,6 +105,9 @@ typedef enum GCERT_SigScheme {
   GCERT_SIG_RSA_PSS_SHA384 = 0x0805,     ///< RSASSA-PSS with SHA-384; an RSA key.
   GCERT_SIG_RSA_PSS_SHA512 = 0x0806,     ///< RSASSA-PSS with SHA-512; an RSA key.
   GCERT_SIG_ED25519 = 0x0807,            ///< Ed25519; an Ed25519 key.
+  GCERT_SIG_RSA_PSS_PSS_SHA256 = 0x0809, ///< ::GCERT_SIG_RSA_PSS_SHA256 by a ::GCERT_X509_RSA_PSS key.
+  GCERT_SIG_RSA_PSS_PSS_SHA384 = 0x080a, ///< ::GCERT_SIG_RSA_PSS_SHA384 by a ::GCERT_X509_RSA_PSS key.
+  GCERT_SIG_RSA_PSS_PSS_SHA512 = 0x080b, ///< ::GCERT_SIG_RSA_PSS_SHA512 by a ::GCERT_X509_RSA_PSS key.
   /** ML-DSA-44 (FIPS 204) with the empty context; an ML-DSA-44 key. TLS 1.3
    * only: draft-ietf-tls-mldsa gives TLS 1.2 no such scheme, and the TLS 1.2
    * functions refuse this and the two below. */
@@ -210,12 +216,15 @@ GCERT_API GCERT_Result gcert_key_from_pem(const GCERT_Allocator * allocator,
  *   cannot be written with ::gcert_key_to_pkcs8, so give them when they are
  *   known. @c pub, when set, is the DER RSAPublicKey and must be @c n's and
  *   @c e's.
+ * - ::GCERT_PKCS8_RSA_PSS: the same numbers, and @c pss for what the key is
+ *   limited to; leave @c pss.hash 0 for no limit.
  * - ::GCERT_PKCS8_P256, P384, P521: @c scalar, at the curve's full width.
  * - ::GCERT_PKCS8_ED25519: @c scalar, the 32-byte seed.
  * - ML-DSA: @c scalar, the 32-byte seed, or @c expanded, or both. A key made
  *   from the seed is written with the seed.
  * - SLH-DSA and HashSLH-DSA: @c scalar, the 4n bytes of FIPS 205.
- * For every kind but RSA, @c pub, when set, is the public key's octets and
+ * @c pss must be zero for every other kind.
+ * For every kind but the two RSA ones, @c pub, when set, is the public key's octets and
  * must be the private key's.
  *
  * The numbers are checked exactly as ::gcert_key_from_pkcs8 checks a file's,
@@ -225,7 +234,8 @@ GCERT_API GCERT_Result gcert_key_from_pem(const GCERT_Allocator * allocator,
  * @param parts The numbers. Not NULL.
  * @param out Receives the key. Not NULL.
  * @return ::GCERT_OK; ::GCERT_ERR_INVALID for a NULL argument, a NULL field
- *   with a length, or a field the kind needs that is absent;
+ *   with a length, a field the kind needs that is absent, or a @c pss that the
+ *   kind does not take or that names a digest or salt length not done;
  *   ::GCERT_ERR_UNSUPPORTED for a kind that is not one of these, or an RSA
  *   number longer than the largest modulus or exponent taken;
  *   ::GCERT_ERR_CORRUPT for numbers that are not a key of the kind;
@@ -344,6 +354,7 @@ typedef struct GCERT_KeyPublic {
   size_t e_len;                  ///< Length of @p e; 0 for the others.
   const unsigned char * point;   ///< x then y for a curve key, or the Ed25519, ML-DSA or SLH-DSA public key; NULL for RSA.
   size_t point_len;              ///< Length of @p point: 64, 96, 32, 1312, 1952 or 2592, or SLH-DSA's 32, 48 or 64; 0 for RSA.
+  GCERT_PssParams pss;           ///< What a ::GCERT_X509_RSA_PSS key is limited to; @c hash is 0 when it is not, and for other keys.
 } GCERT_KeyPublic;
 
 /**
@@ -429,7 +440,7 @@ GCERT_API GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert,
  *
  * As ::gcert_key_scheme_fits, except that an ECDSA scheme (0x0403, 0x0503,
  * 0x0603) fits a P-256, a P-384 and a P-521 key alike. The schemes that fit anything
- * are RSA PKCS#1 v1.5 and RSA-PSS (rsae) with SHA-256, SHA-384 and SHA-512;
+ * are RSA PKCS#1 v1.5 and RSA-PSS (rsae and pss) with SHA-256, SHA-384 and SHA-512;
  * ECDSA with the same three; and Ed25519. Every other code point fits
  * nothing:
  * - MD5 and SHA-1 (0x0101, 0x0102, 0x0103, 0x0201, 0x0202, 0x0203), which
@@ -437,7 +448,7 @@ GCERT_API GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert,
  * - SHA-224 (0x0301, 0x0302, 0x0303) and DSA (0x0402, 0x0502, 0x0602), which
  *   no TLS profile this library serves allows (RFC 8446 section 4.2.3 does not
  *   define them);
- * - the rsa_pss_pss schemes and Ed448, because this library reads neither key;
+ * - Ed448, because this library does not read the key;
  * - the ML-DSA and SLH-DSA schemes, which are TLS 1.3 only.
  *
  * @return 1 if so, 0 if not.

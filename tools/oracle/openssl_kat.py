@@ -96,7 +96,7 @@ def main():
         # success for the target, because coverage is not checked.
         known = {"names": diff_names, "chain": diff_chain, "policy": diff_policy,
                  "signature": diff_signature, "revocation": diff_revocation,
-                 "cms": diff_cms}
+                 "cms": diff_cms, "pss": diff_pss}
         for name in only:
             if known[name]() != 0:
                 return 1
@@ -253,7 +253,7 @@ def diff_certs():
             or diff_crl() != 0 or diff_ocsp() != 0 or diff_names() != 0 \
             or diff_chain() != 0 or diff_policy() != 0 or diff_signature() != 0 \
             or diff_revocation() != 0 or diff_issue() != 0 or diff_key_write() != 0 \
-            or diff_cms() != 0 or diff_hashes() != 0:
+            or diff_cms() != 0 or diff_hashes() != 0 or diff_pss() != 0:
         return 1
     return finish()
 
@@ -541,6 +541,197 @@ def diff_cms_hashes(binary, scratch, ours, theirs, intact, path):
                      "pkeyutl -verify " + label)
             made += 1
     return made
+
+
+def der_tlv(tag, body):
+    """One DER element."""
+    n = len(body)
+    if n < 128:
+        return bytes([tag, n]) + body
+    size = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(size)]) + size + body
+
+
+def der_items(der):
+    """The whole encodings of a constructed value's members."""
+    def split(at):
+        n = der[at + 1]
+        start = at + 2
+        if n & 0x80:
+            size = n & 0x7f
+            n = int.from_bytes(der[start:start + size], "big")
+            start += size
+        return start, start + n
+
+    at, end = split(0)
+    out = []
+    while at < end:
+        stop = split(at)[1]
+        out.append(der[at:stop])
+        at = stop
+    return out
+
+
+PSS_PADDING = ["-sigopt", "rsa_padding_mode:pss"]
+
+
+def pss_twins(scratch, path):
+    """One RSA key under rsaEncryption (`rsa`), under id-RSASSA-PSS (`any`),
+    and under id-RSASSA-PSS limited to MGF1 over SHA-384 (`lim`) or over
+    SHA-256 (`lim256`), each with SHA-256 and a salt of 32 or more; a
+    self-signed certificate of each, all of one name."""
+    def run(*args):
+        must(ossl(list(args), scratch), " ".join(args))
+
+    def pk8(name):
+        run("pkcs8", "-topk8", "-nocrypt", "-in", path(name + ".key"),
+            "-outform", "DER", "-out", path(name + ".p8"))
+        return read_bytes(path(name + ".p8"))
+
+    run("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+        "-out", path("rsa.key"))
+    plain = der_items(pk8("rsa"))
+    for name, mgf in (("lim", "sha384"), ("lim256", "sha256")):
+        run("genpkey", "-algorithm", "RSA-PSS", "-pkeyopt",
+            "rsa_keygen_bits:2048", "-pkeyopt", "rsa_pss_keygen_md:sha256",
+            "-pkeyopt", "rsa_pss_keygen_mgf1_md:" + mgf, "-pkeyopt",
+            "rsa_pss_keygen_saltlen:32", "-out", path("shape.key"))
+        limit = der_items(pk8("shape"))[1]
+        for twin, algorithm in ((name, limit),
+                                ("any", der_tlv(0x30, der_items(limit)[0]))):
+            with open(path(twin + ".p8"), "wb") as handle:
+                handle.write(der_tlv(0x30, plain[0] + algorithm + plain[2]))
+            run("pkey", "-inform", "DER", "-in", path(twin + ".p8"), "-out",
+                path(twin + ".key"))
+    for name in ("rsa", "any", "lim", "lim256"):
+        run("req", "-x509", "-new", "-key", path(name + ".key"), "-subj",
+            "/CN=twin", "-days", "30", "-set_serial", "4096", "-out",
+            path(name + ".pem"))
+        run("x509", "-in", path(name + ".pem"), "-outform", "DER", "-out",
+            path(name + ".der"))
+
+
+def diff_pss():
+    """RSASSA-PSS and its parameters: what a signature says, which keys take
+    it, and, the other way, what this library signs and writes."""
+    bins = {name: os.environ.get("GCERT_%s_BIN" % name.upper(), "")
+            for name in ("x509", "chain", "signature", "cms", "pkcs8")}
+    if not all(bins.values()):
+        sys.stderr.write("GCERT_*_BIN unset: the PSS comparison needs them\n")
+        return 1
+    scratch = tempfile.mkdtemp(prefix="pss")
+
+    def path(name):
+        return os.path.join(scratch, name)
+
+    def run(*args):
+        must(ossl(list(args), scratch), " ".join(args))
+
+    def ours(name, *args):
+        return subprocess.run([bins[name], *args], capture_output=True,
+                              text=True)
+
+    pss_twins(scratch, path)
+    anchors = ("rsa", "any", "lim", "lim256")
+    with open(path("message"), "wb") as handle:
+        handle.write(b"a message under a salted signature\n")
+    run("req", "-new", "-newkey", "ec", "-pkeyopt",
+        "ec_paramgen_curve:P-256", "-nodes", "-keyout", path("leaf.key"),
+        "-subj", "/CN=leaf", "-out", path("leaf.csr"))
+
+    signatures = [("pkcs1", None)]
+    for digest, size in (("sha1", 20), ("sha224", 28), ("sha256", 32),
+                         ("sha384", 48), ("sha512", 64)):
+        for mgf in sorted({digest, "sha1", "sha256", "sha384"}):
+            signatures.append(("%s-%s" % (digest, mgf), (digest, mgf, size)))
+    for salt in (0, 20, 31, 33, 222):
+        for mgf in ("sha256", "sha384"):
+            signatures.append(("salt%d-%s" % (salt, mgf),
+                               ("sha256", mgf, salt)))
+
+    verdicts = accepted = 0
+    for label, params in signatures:
+        if params is None:
+            options = ["-sha256"]
+        else:
+            digest, mgf, salt = params
+            options = ["-" + digest, *PSS_PADDING, "-sigopt",
+                       "rsa_mgf1_md:" + mgf, "-sigopt",
+                       "rsa_pss_saltlen:%d" % salt]
+        run("x509", "-req", "-in", path("leaf.csr"), "-CA", path("rsa.pem"),
+            "-CAkey", path("rsa.key"), "-set_serial", "7", "-days", "30",
+            *options, "-out", path("leaf.pem"))
+        run("x509", "-in", path("leaf.pem"), "-outform", "DER", "-out",
+            path("leaf.der"))
+        shown = ours("x509", path("leaf.der"))
+        lines = [line for line in shown.stdout.splitlines()
+                 if line.startswith("signature-pss")]
+        want = [] if params is None else ["signature-pss %s %s %d" % params]
+        if shown.returncode != 0 or lines != want:
+            raise SystemExit("pss %s: read as %r" % (label, shown.stdout))
+        now = str(int(time.time()) + 60)  # past this leaf's notBefore
+        for anchor in anchors:
+            theirs = ossl(["verify", "-partial_chain", "-CAfile",
+                           path(anchor + ".pem"), path("leaf.pem")],
+                          scratch).returncode == 0
+            mine = ours("chain", now, "0", path(anchor + ".pem"),
+                        path("leaf.der")).returncode == 0
+            # The declared difference: no link is trusted over SHA-1, for the
+            # message or for the mask.
+            sha1 = params is not None and "sha1" in params[:2]
+            if mine != (theirs and not sha1):
+                raise SystemExit("pss %s under %s: OpenSSL %s, here %s"
+                                 % (label, anchor, theirs, mine))
+            verdicts += 1
+            accepted += mine
+    # A comparison in which nothing passes, or everything does, says nothing.
+    if not 20 < accepted < verdicts - 20:
+        raise SystemExit("pss: %d of %d accepted" % (accepted, verdicts))
+
+    for digest, size in (("sha256", 32), ("sha384", 48), ("sha512", 64)):
+        scheme = "rsa-pss-pss-" + digest
+        run("x509", "-in", path("any.pem"), "-pubkey", "-noout", "-out",
+            path("any.pub"))
+        options = ["-sigopt", "rsa_padding_mode:pss", "-sigopt",
+                   "rsa_pss_saltlen:%d" % size]
+        must(ours("signature", "sign", path("any.key"), scheme,
+                  path("message"), path("sig")), scheme)
+        run("dgst", "-" + digest, "-verify", path("any.pub"), *options,
+            "-signature", path("sig"), path("message"))
+        run("dgst", "-" + digest, "-sign", path("any.key"), *options, "-out",
+            path("sig"), path("message"))
+        must(ours("signature", "verify", path("any.der"), scheme,
+                  path("message"), path("sig")), "verify " + scheme)
+
+    for name, digests in (("any", ("sha256", "sha384", "sha512")),
+                          ("lim", ("sha256",)), ("lim256", ("sha256",))):
+        must(ours("pkcs8", "write", path(name + ".key"), "-",
+                  path("written.p8")), "pkcs8 write " + name)
+        run("pkcs8", "-topk8", "-nocrypt", "-in", path(name + ".key"),
+            "-outform", "DER", "-out", path("theirs.p8"))
+        if read_bytes(path("written.p8")) != read_bytes(path("theirs.p8")):
+            raise SystemExit("pss %s: the key is written differently" % name)
+        for digest in digests:
+            signed = path("signed.p7")
+            must(ours("cms", "sign", path(name + ".der"), path(name + ".key"),
+                      path("message"), signed, "detached", digest),
+                 "cms sign %s %s" % (name, digest))
+            run("cms", "-verify", "-binary", "-inform", "DER", "-in", signed,
+                "-content", path("message"), "-certfile", path(name + ".pem"),
+                "-CAfile", path(name + ".pem"), "-purpose", "any", "-out",
+                path("content.out"))
+            run("cms", "-sign", "-binary", "-in", path("message"), "-md",
+                digest, "-signer", path(name + ".pem"), "-inkey",
+                path(name + ".key"), "-keyopt", "rsa_padding_mode:pss",
+                "-outform", "DER", "-out", signed)
+            must(ours("cms", "verify", signed, "--content", path("message")),
+                 "cms verify %s %s" % (name, digest))
+    if ours("cms", "sign", path("lim.der"), path("lim.key"), path("message"),
+            path("signed.p7"), "detached", "sha384").returncode == 0:
+        raise SystemExit("pss: a limited key signed under another digest")
+    print("pss %d path verdicts, %d accepted; keys, schemes and cms both ways"
+          % (verdicts, accepted))
+    return 0
 
 
 def diff_hashes():

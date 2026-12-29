@@ -121,7 +121,8 @@ includes every one of them.
 | Make a CMS or CAdES signature, also with a key held elsewhere | [`cms.h`](include/ghoti.io/certificate/cms.h) | `gcert_cms_sign()`, `gcert_cms_signed_attributes()` |
 | Walk raw DER | [`der.h`](include/ghoti.io/certificate/der.h) | `gcert_der_tlv()` |
 
-Keys can be RSA (up to 4096 bits), P-256, P-384, P-521, Ed25519, ML-DSA-44, -65 or
+Keys can be RSA (up to 4096 bits, under rsaEncryption or id-RSASSA-PSS with its
+parameter restrictions), P-256, P-384, P-521, Ed25519, ML-DSA-44, -65 or
 -87 (FIPS 204, encoded as RFC 9881 says), or any of SLH-DSA's twelve sets
 (FIPS 205, as RFC 9909 says), pure or HashSLH-DSA, in certificates, CRLs, OCSP
 responses and private-key files alike. A pure SLH-DSA key also signs a TLS 1.3

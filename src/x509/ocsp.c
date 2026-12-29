@@ -305,7 +305,7 @@ GCERT_Result gcert_ocsp_parse(const void * der, size_t len, GCERT_Ocsp * out) {
     out->certs = one.value;
     out->certs_len = one.value_len;
   }
-  result = x509_sig_alg(&alg, &out->sig_key, &out->sig_hash);
+  result = x509_sig_alg(&alg, &out->sig_key, &out->sig_hash, &out->sig_pss);
   if (result != GCERT_OK) {
     return result;
   }
@@ -390,7 +390,8 @@ GCERT_Result gcert_ocsp_signed_by(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
   if (ocsp == NULL || ocsp->tbs == NULL) {
     return GCERT_ERR_INVALID;
   }
-  return x509_sig_verify(ocsp->sig_key, ocsp->sig_hash, ocsp->sig, ocsp->sig_len,
+  return x509_sig_verify(ocsp->sig_key, ocsp->sig_hash, &ocsp->sig_pss,
+      ocsp->sig, ocsp->sig_len,
       ocsp->tbs, ocsp->tbs_len, issuer);
 }
 

@@ -61,6 +61,19 @@ int gcert_digest_is_shake(uint32_t hash);
  * the same length. 0 for an unknown id. */
 uint32_t gcert_digest_nonce_hmac(uint32_t hash);
 
+/** The content octets of the object identifier of a digest; 0 for an id
+ * without one here, leaving @p oid and @p len alone. */
+int gcert_digest_oid(uint32_t hash, const unsigned char ** oid, size_t * len);
+
+/**
+ * The digest an AlgorithmIdentifier names, from its identifier's content octets
+ * and its whole parameters element (@p parameters_len 0 when it has none); 0
+ * for an unknown identifier or parameters it does not take. MD5, SHA-1 and
+ * SHA-2 take NULL or nothing (RFC 4055 2.1); SHA-3 and SHAKE take nothing.
+ */
+uint32_t gcert_digest_of_algorithm(const unsigned char * oid, size_t oid_len,
+    const unsigned char * parameters, size_t parameters_len);
+
 #ifdef __cplusplus
 }
 #endif

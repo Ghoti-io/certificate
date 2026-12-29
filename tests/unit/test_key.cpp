@@ -977,16 +977,18 @@ namespace {
 
 /* Every code point the TLS 1.2 functions accept, and a spread of those they
  * refuse: MD5 and SHA-1 in every signature family (RFC 9155), SHA-224, DSA,
- * the rsa_pss_pss schemes, Ed448, and two that mean nothing. The last is
+ * Ed448, and two that mean nothing. The last is
  * 0x0fff, not 0xffff: a C++ enum's values stop at the smallest bit width that
  * holds its enumerators, and a cast past that is undefined. */
 const uint16_t kAccepted12[] = {
-  0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0807};
+  0x0401, 0x0501, 0x0601, 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0807,
+  0x0809, 0x080a, 0x080b};
 const uint16_t kRefused12[] = {
   0x0101, 0x0102, 0x0103, 0x0201, 0x0202, 0x0203, 0x0301, 0x0302, 0x0303,
-  0x0402, 0x0502, 0x0602, 0x0808, 0x0809, 0x080a, 0x080b, 0x0000, 0x0fff};
+  0x0402, 0x0502, 0x0602, 0x0808, 0x0000, 0x0fff};
 const uint32_t kKinds[] = {
-  GCERT_X509_RSA, GCERT_X509_P256, GCERT_X509_P384, GCERT_X509_ED25519, GCERT_X509_P521};
+  GCERT_X509_RSA, GCERT_X509_P256, GCERT_X509_P384, GCERT_X509_ED25519, GCERT_X509_P521,
+  GCERT_X509_RSA_PSS};
 
 GCERT_SigScheme sch(uint16_t code) {
   return static_cast<GCERT_SigScheme>(code);
@@ -1002,6 +1004,7 @@ bool fits13(uint16_t code, uint32_t kind) {
     case 0x0503: return kind == GCERT_X509_P384;
     case 0x0603: return kind == GCERT_X509_P521;
     case 0x0807: return kind == GCERT_X509_ED25519;
+    case 0x0809: case 0x080a: case 0x080b: return kind == GCERT_X509_RSA_PSS;
     default: return false;
   }
 }

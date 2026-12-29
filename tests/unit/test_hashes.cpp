@@ -110,7 +110,8 @@ TEST(Hashes, IdentifierParameters) {
     GCERT_Der alg;
     EXPECT_EQ(gcert_der_next(&p, &left, &alg), GCERT_OK);
     uint32_t key, hash;
-    return x509_sig_alg(&alg, &key, &hash);
+    GCERT_PssParams pss;
+    return x509_sig_alg(&alg, &key, &hash, &pss);
   };
   for (const Bytes & oid : {rsa, rsa_sha3}) {
     EXPECT_EQ(read(oid, true), GCERT_OK);

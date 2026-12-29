@@ -36,6 +36,8 @@
 #include "../pqsig/pqsig_int.h"
 #include "pbes2.h"
 #include "pkcs8_int.h"
+#include <string.h>
+#include "../core/pss_int.h"
 
 static const unsigned char OID_RSA[] = {
   0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01
@@ -78,6 +80,7 @@ static void clear_out(GCERT_Pkcs8 * out) {
   out->dq_len = 0;
   out->qinv = NULL;
   out->qinv_len = 0;
+  memset(&out->pss, 0, sizeof out->pss);
 }
 
 GCERT_Result gcert_pkcs8_rsa_crt(const unsigned char * cursor, size_t left,
@@ -589,7 +592,7 @@ static GCERT_Result check_public(const unsigned char * p, size_t n, const GCERT_
   if (p == NULL) {
     return GCERT_OK;
   }
-  if (out->kind == GCERT_PKCS8_RSA) {
+  if (out->kind == GCERT_PKCS8_RSA || out->kind == GCERT_PKCS8_RSA_PSS) {
     result = gcert_pkcs8_check_rsa_public(p, n, out);
   } else if (pq != NULL) {
     result = n == pq->pk_len ? GCERT_OK : GCERT_ERR_CORRUPT;
@@ -666,17 +669,32 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
       clear_out(out);
       return result;
     }
-    if (gcert_der_oid_is(&oid, OID_RSA, sizeof OID_RSA)) {
-      if (alg_left == 0) {
+    int pss = gcert_der_oid_is(&oid, gcert_oid_rsa_pss,
+        sizeof gcert_oid_rsa_pss);
+    if (pss || gcert_der_oid_is(&oid, OID_RSA, sizeof OID_RSA)) {
+      GCERT_PssParams limit;
+      memset(&limit, 0, sizeof limit);
+      /* RFC 4055 1.2: rsaEncryption takes NULL, id-RSASSA-PSS nothing or the
+       * parameters the key is limited to. */
+      if (pss) {
+        result = alg_left == 0 ? GCERT_OK
+            : gcert_pss_params_read(alg, alg_left, &limit);
+        if (result != GCERT_OK) {
+          clear_out(out);
+          return result;
+        }
+      } else if (alg_left == 0) {
         clear_out(out);
         return GCERT_ERR_CORRUPT;
       }
-      result = gcert_der_next(&alg, &alg_left, &param);
-      if (result != GCERT_OK || alg_left != 0 ||
-          !gcert_der_is(&param, GCERT_DER_UNIVERSAL, 0, 5) ||
-          param.value_len != 0) {
-        clear_out(out);
-        return GCERT_ERR_CORRUPT;
+      if (!pss) {
+        result = gcert_der_next(&alg, &alg_left, &param);
+        if (result != GCERT_OK || alg_left != 0 ||
+            !gcert_der_is(&param, GCERT_DER_UNIVERSAL, 0, 5) ||
+            param.value_len != 0) {
+          clear_out(out);
+          return GCERT_ERR_CORRUPT;
+        }
       }
       result = gcert_der_next(&cursor, &left, &field);
       if (result != GCERT_OK || !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 4)) {
@@ -684,6 +702,10 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
         return GCERT_ERR_CORRUPT;
       }
       result = parse_rsa(field.value, field.value_len, out);
+      if (result == GCERT_OK && pss) {
+        out->kind = GCERT_PKCS8_RSA_PSS;
+        out->pss = limit;
+      }
     } else if (gcert_der_oid_is(&oid, OID_EC, sizeof OID_EC)) {
       uint32_t kind;
       size_t want = 0;
