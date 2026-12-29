@@ -121,7 +121,9 @@ static GCERT_Result b64_decode(const unsigned char * text, size_t n,
   size_t i;
   size_t o;
   int finished;
+  GCERT_Result result;
 
+  result = GCERT_OK;
   k = 0;
   pads = 0;
   o = 0;
@@ -134,17 +136,20 @@ static GCERT_Result b64_decode(const unsigned char * text, size_t n,
       continue;
     }
     if (finished) {
-      return GCERT_ERR_CORRUPT;
+      result = GCERT_ERR_CORRUPT;
+      break;
     }
     if (kind == B64_PAD) {
       if (k < 2) {
-        return GCERT_ERR_CORRUPT;
+        result = GCERT_ERR_CORRUPT;
+        break;
       }
       group[k++] = 0;
       pads++;
     } else {
       if (pads != 0 || kind != B64_DIGIT) {
-        return GCERT_ERR_CORRUPT;
+        result = GCERT_ERR_CORRUPT;
+        break;
       }
       group[k++] = value;
     }
@@ -152,7 +157,8 @@ static GCERT_Result b64_decode(const unsigned char * text, size_t n,
       continue;
     }
     if (o >= cap || (pads < 2 && o + 1 >= cap) || (pads == 0 && o + 2 >= cap)) {
-      return GCERT_ERR_LIMIT;
+      result = GCERT_ERR_LIMIT;
+      break;
     }
     out[o++] = (unsigned char)((group[0] << 2) | (group[1] >> 4));
     if (pads < 2) {
@@ -167,8 +173,11 @@ static GCERT_Result b64_decode(const unsigned char * text, size_t n,
     k = 0;
     pads = 0;
   }
-  /* The last group of a key is still here. */
+  /* The last group of a key is still here, however the loop ended. */
   (void)gsec_wipe(group, sizeof group);
+  if (result != GCERT_OK) {
+    return result;
+  }
   if (k != 0) {
     return GCERT_ERR_CORRUPT;
   }

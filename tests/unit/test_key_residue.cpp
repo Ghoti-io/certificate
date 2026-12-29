@@ -355,6 +355,46 @@ TEST(KeyResidue, ACopyLeftOnTheStackIsFound) {
 #endif
 }
 
+/* A block refused in the middle still had its digits decoded: what stands for
+ * the last four of them is wiped on every way out. */
+TEST(KeyResidue, NoGroupOfARefusedBlockIsLeft) {
+#if !defined(GCERT_STACK_READ)
+  GTEST_SKIP() << "no stack reading in this build";
+#else
+  if (under_valgrind()) {
+    GTEST_SKIP() << "memcheck forbids reading a finished stack";
+  }
+  /* The six-bit values of "/+98", each in a word of the group. */
+  const unsigned values[4] = {63, 62, 61, 60};
+  Bytes three(3 * sizeof values[0]);
+  std::memcpy(three.data(), values, three.size());
+  const struct {
+    const char * what;
+    const char * body;
+    size_t cap;
+    GCERT_Result result;
+  } cases[] = {
+      {"a character outside the alphabet", "/+9!", 16, GCERT_ERR_CORRUPT},
+      {"text after the padding", "/+9=/", 16, GCERT_ERR_CORRUPT},
+      {"no room", "/+98", 1, GCERT_ERR_LIMIT},
+      {"a group cut short", "/+9", 16, GCERT_ERR_CORRUPT},
+  };
+  for (const auto & c : cases) {
+    const std::string text = std::string("-----BEGIN A-----\n") + c.body +
+        "\n-----END A-----\n";
+    const Bytes pem(text.begin(), text.end());
+    Buffers b;
+    GCERT_Result result = GCERT_OK;
+    const size_t left = left_on_stack([&] {
+      result = gcert_pem_decode(pem.data(), pem.size(), b.out.data(), c.cap,
+          &b.n, nullptr, 0);
+    }, [&] { return std::vector<Bytes>{three}; });
+    EXPECT_EQ(result, c.result) << c.what;
+    EXPECT_EQ(left, 0u) << c.what;
+  }
+#endif
+}
+
 TEST(KeyResidue, NoKeyIsLeftOnTheStack) {
 #if !defined(GCERT_STACK_READ)
   GTEST_SKIP() << "no stack reading in this build";
