@@ -587,7 +587,7 @@ typedef GCERT_Result (*GCERT_CmsSignFunction)(void * context,
 typedef struct GCERT_CmsNewSigner {
   const void * certificate;   ///< The signer's certificate, in DER. Required; it is put into the message.
   size_t certificate_len;     ///< Length of @p certificate.
-  uint32_t hash;              ///< ::GSEC_RSA_SHA256, ::GSEC_RSA_SHA384 or ::GSEC_RSA_SHA512, or 0 for the key's usual one.
+  uint32_t hash;              ///< A ::GSEC_RSA_SHA224 to ::GSEC_RSA_SHAKE256 id (SHA-2, SHA-3 or SHAKE), or 0 for the key's usual one.
   unsigned flags;             ///< `GCERT_CMS_SIGN_*` bits.
   int has_signing_time;       ///< 1 to add the signing-time attribute.
   int64_t signing_time;       ///< Seconds since 1970-01-01 UTC; this library has no clock.
@@ -638,7 +638,13 @@ typedef struct GCERT_CmsNewMessage {
  * ::gcert_cms_verify_signer does, under ::GCERT_CMS_VERIFY_STRICT_DER: a
  * signature that does not verify, whoever made it, is not handed out.
  *
- * MD5 and SHA-1 are not signed with. Under ML-DSA and SLH-DSA a digest too
+ * MD5 and SHA-1 are not signed with. SHA-224, SHA-256, SHA-384, SHA-512,
+ * SHA3-224 to SHA3-512, SHAKE128 (32 octets) and SHAKE256 (64) are. An RSA
+ * key takes a SHAKE only with ::GCERT_CMS_SIGN_PSS, as RSASSA-PSS-SHAKE, and
+ * Ed25519 takes SHA-512 only. The default is SHA-256 for RSA and P-256,
+ * SHA-384 for P-384, SHA-512 for P-521, Ed25519 and ML-DSA, and for SLH-DSA
+ * the hash of its set: SHA-256 or SHA-512, SHAKE128 or SHAKE256. A callback is
+ * given a digest under any of these. Under ML-DSA and SLH-DSA a digest too
  * short for the key is refused, and ML-DSA without signed attributes takes
  * SHA-512 only (RFC 9882 3.3).
  *

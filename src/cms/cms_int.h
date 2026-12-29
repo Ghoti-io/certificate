@@ -65,8 +65,9 @@ extern const GCERT_CmsOid gcert_cms_oid_ocsp_response;
 int gcert_cms_oid_is(const unsigned char * p, size_t len, GCERT_CmsOid oid);
 
 /** The digest algorithm an AlgorithmIdentifier names, as a GSEC_RSA_* id; 0
- * for one that is not computed here, or parameters that are neither absent nor
- * NULL (RFC 5754 2, RFC 3370 2.1). */
+ * for one that is not computed here, or parameters that are not absent or, for
+ * MD5, SHA-1 and SHA-2, NULL (RFC 5754 2, RFC 3370 2.1, RFC 9688 2, RFC 8702
+ * 2). */
 uint32_t gcert_cms_hash_of(const GCERT_CmsAlgorithm * algorithm);
 
 /** The identifier of a digest, or NULL oid for an id this does not know. */
@@ -78,6 +79,9 @@ size_t gcert_cms_hash_len(uint32_t hash);
 /** Digest @p len octets. ::GCERT_ERR_INVALID for an unknown id. */
 GCERT_Result gcert_cms_hash(uint32_t hash, const void * data, size_t len,
     unsigned char out[GCERT_CMS_DIGEST_MAX]);
+
+/** ecdsa-with-* for a digest; a NULL oid for one that has none. */
+GCERT_CmsOid gcert_cms_ecdsa_oid(uint32_t hash);
 
 /** What a SignerInfo's signatureAlgorithm says. */
 typedef struct GCERT_CmsSigAlg {

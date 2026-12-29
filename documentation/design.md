@@ -40,7 +40,7 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_der_tlv` | One DER value, viewed inside the caller's buffer, with no allocation. An indefinite length, a non-minimal length or tag, and a truncated value are `GCERT_ERR_CORRUPT`. Bytes after the value are not an error; the caller advances by `total_len`. |
 | `gcert_pem_decode`, `gcert_pem_encode` | The first PEM block in, and one block out at 64 characters to the line. Neither output is NUL-terminated, and the decoded bytes are not a string. A block may be a private key, so what a base64 character stands for never decides a branch or an address, in either direction (`make check-ct` asks memcheck); the layout of the text does. The encoder writes nothing unless the whole block fits. |
 | `gcert_pkcs8_parse`, `gcert_pkcs8_decrypt` | An unencrypted PrivateKeyInfo, and an EncryptedPrivateKeyInfo under PBES2 or PBES1. The result is the RSA factors or the elliptic scalar. An Ed25519 seed is an octet string inside `privateKey`, which is what OpenSSL writes and RFC 8410 requires; 32 bytes with nothing around them are refused. An ML-DSA key is RFC 9881's seed, expanded key, or both; see "ML-DSA". An SLH-DSA key is RFC 9909's 4n bytes; see "SLH-DSA". The password bytes are used as given. |
-| `gcert_pkcs12_open` | A PFX, RFC 7292, and MacData is required rather than optional: an archive with none is `GCERT_ERR_UNSUPPORTED`, because nothing about it is authenticated and any success would read as approval. The MAC turns the UTF-8 password into the BMP string with the trailing two zero bytes; a PBES2 or PBES1 bag uses the UTF-8 bytes themselves. A wrong password fails the MAC. The key and the certificates are views of the caller's scratch buffer, or of the input where a bag was not encrypted. |
+| `gcert_pkcs12_open` | A PFX, RFC 7292, and MacData is required rather than optional: an archive with none is `GCERT_ERR_UNSUPPORTED`, because nothing about it is authenticated and any success would read as approval. The MAC turns the UTF-8 password into the BMP string with the trailing two zero bytes; a PBES2 or PBES1 bag uses the UTF-8 bytes themselves. A wrong password fails the MAC. The MAC is HMAC with SHA-1 or SHA-224 to SHA-512; another hash is `GCERT_ERR_UNSUPPORTED`. The key and the certificates are views of the caller's scratch buffer, or of the input where a bag was not encrypted. |
 | `gcert_x509_parse`, `gcert_x509_signed_by` | One certificate, viewed in the caller's buffer, and its signature checked with the primitives. A critical extension this parser does not understand is rejected, and any extension present twice, known or not, critical or not, is `GCERT_ERR_CORRUPT` (RFC 5280 4.2: "MUST NOT include more than one instance of a particular extension"); each extnID is compared with the ones before it. That is quadratic, so a certificate with more than `GCERT_X509_EXTENSIONS_MAX` (256) extensions is `GCERT_ERR_LIMIT`, refused before any comparison: real certificates carry well under 30, and the cap makes the repeat check at most 32,640 comparisons, where a 64 KiB certificate of minimal extensions would otherwise cost tens of millions on every parse. certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy are checked against RFC 5280's profile and kept for the path; see "Certificate policies". authorityInfoAccess, cRLDistributionPoints, freshestCRL, the TLS feature extension and id-pkix-ocsp-nocheck are checked strictly and kept (a malformed one is `GCERT_ERR_CORRUPT`); each one's criticality is recorded and never refuses, because all five are understood and RFC 5280 4.2 refuses only what is not. nocheck's value is exactly a NULL. |
 | `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1, an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints are applied to every form RFC 5280 section 4.2.1.10 defines a comparison for (directoryName, dNSName, rfc822Name with RFC 9598's SmtpUTF8Mailbox, uniformResourceIdentifier, iPAddress), as "Name constraints" below says; a constraint on otherName, x400Address, ediPartyName or registeredID refuses (`GCERT_ERR_UNSUPPORTED`) only a certificate that carries a name of that form. They apply to every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. Certificate policies are processed as section 6.1 says, with the default inputs (see "Certificate policies"), so a certificate's own requireExplicitPolicy is honored. RFC 7633 section 4.2.2 is applied at every link: when an issuer's TLS feature extension lists features, the certificate it issued "MUST contain ... the same set or a superset" of them, so it must have the extension and list each one (order, duplicates and extra features do not matter), or the path is `GCERT_ERR_MISMATCH`; an issuer whose list is empty constrains nothing. The anchor's list is applied too. That is a choice, not a requirement (RFC 5280 6.1 takes only the anchor's name and key as inputs), and it is the one this library makes for the anchor's name constraints. Only the issuer's own list is compared, so the constraint carries down the path link by link, and a self-issued certificate is not exempt (RFC 7633 makes no exception). The check marks the certificate's features in a 65,536-bit set, 8 KiB on the stack of `gcert_ext_tls_feature_covers`, and looks up the issuer's, so it is linear. The path does not check revocation; `gcert_revocation_check_path` checks a validated path's. A wildcard is only the entire leftmost label. |
 | `gcert_x509_path_policy`, `gcert_policy_set_next` | The same path check with the four policy inputs of section 6.1.1 (`GCERT_PolicyInputs`), limits and an allocator, and the user-constrained policy set as its answer (`GCERT_PolicySet`): any-policy, or up to `GCERT_X509_POLICY_SET_MAX` OIDs viewed in the caller's certificates or inputs, and whether an explicit policy was required. `set_next` walks the OIDs. See "Certificate policies". |
@@ -1307,6 +1307,18 @@ Whether the key's curve is one the peer offered in `supported_groups`
 chooses a key. These functions sign or verify on whichever curve the key is
 on.
 
+### Signature algorithms of certificates, CRLs and OCSP responses
+
+One table (`src/x509/signed.c`) reads them: RSASSA-PKCS1-v1_5 with MD5,
+SHA-1, SHA-224 to SHA-512 (RFC 4055) and SHA3-224 to SHA3-512 (RFC 9688), the
+NULL parameters required; ECDSA with SHA-224 to SHA-512, SHA-3, SHAKE128 and
+SHAKE256; id-RSASSA-PSS-SHAKE128 and -SHAKE256 (RFC 8692), without
+parameters; Ed25519, ML-DSA and SLH-DSA. ECDSA with SHA-1 and RSASSA-PSS with
+parameters (id-RSASSA-PSS) are not read in these structures. A chain refuses
+MD5 and SHA-1 and no other. What this library itself signs, issuing and TLS,
+is the narrower set of the sections around this one, and an OCSP CertID is
+SHA-1, SHA-256, SHA-384 or SHA-512.
+
 ### Signing a digest
 
 `gcert_key_sign_digest` is for a document hashed in pieces, or a format that
@@ -1345,7 +1357,8 @@ to what a key read from disk is.
 
 `gcert_pkcs8_encrypt` writes PBES2 (RFC 8018 section 6.2) and nothing older:
 PBKDF2 with HMAC-SHA-256, -384 or -512 and AES-CBC, with a fresh 16-byte salt
-and IV. The default is SHA-256 at 600,000 iterations and AES-256. The count is
+and IV. Reading takes more PRFs: HMAC with SHA-1, SHA-224 to SHA-512 and
+SHA3-224 to SHA3-512 (RFC 9688 4). The default is SHA-256 at 600,000 iterations and AES-256. The count is
 held to what the default limits open. The form has no MAC, so it keeps a key
 secret from someone who reads the file and does not show that the file is the
 one written.
@@ -1401,10 +1414,11 @@ PKCS#12 keys, issuing and TLS signing. The primitives are `security`'s.
 - **Keys** (RFC 5480) are id-ecPublicKey with a named curve and an uncompressed
   point, 65, 97 or 133 bytes. A compressed point is `GCERT_ERR_UNSUPPORTED`,
   and so is any other curve.
-- **Signatures** (RFC 5758) are ecdsa-with-SHA256, -SHA384 or -SHA512 with no
+- **Signatures** (RFC 5758, RFC 9688, RFC 8692) are ecdsa-with-SHA224 to
+  -SHA512, -SHA3-224 to -SHA3-512, or -SHAKE128 or -SHAKE256, with no
   parameters. The identifier names the hash alone, so a certificate, list or
   response signed on any of the three curves may use any of the three hashes;
-  RFC 5480 section 4 recommends the pairs, and does not require them.
+  RFC 5480 section 4 recommends the SHA-2 pairs, and does not require them.
   `gcert_x509_issue` writes the pairs: SHA-256, SHA-384, SHA-512 for P-256,
   P-384, P-521.
 - **Private keys** (RFC 5915) carry the scalar at the curve's full width, 32,
@@ -1638,8 +1652,8 @@ algorithms. Absent and NULL parameters are the same, and so are RSASSA-PSS
 defaults whether written or not.
 
 **Algorithms that disagree fail.** A signature algorithm that names a digest
-must name digestAlgorithm's (RFC 5754), an RSASSA-PSS hash likewise (RFC
-4056), and Ed25519 requires SHA-512 (RFC 8419). For ML-DSA and SLH-DSA with
+must name digestAlgorithm's (RFC 5754, RFC 9688, RFC 8702), an RSASSA-PSS
+hash likewise (RFC 4056), and Ed25519 requires SHA-512 (RFC 8419). For ML-DSA and SLH-DSA with
 signed attributes, a digest shorter than the key's level is reported as a
 weakness, not refused: RFC 9882 lets a verifier choose.
 
@@ -1667,9 +1681,7 @@ BER, not only DER: a signer whose attributes are not DER signs the octets it
 sends, out of order or with any BER length or string form, and those are what
 would be passed off.
 
-**Not supported**, and reported so: SHA-224, SHA-3 and SHAKE digests
-(`security` offers none; RFC 9814 names SHAKE for the SHAKE sets of SLH-DSA,
-so such a signer's signed attributes cannot be checked when it used it), DSA,
+**Not supported**, and reported so: DSA,
 Ed448, and RSA over 4096 bits. Countersignatures are listed as unsigned
 attributes and not verified. A time-stamp token is found
 (`gcert_cms_signature_timestamp_next`) and not verified; the Adobe
@@ -1677,6 +1689,25 @@ revocationInfoArchival attribute is read
 (`gcert_cms_archived_revocation_next`) and what it holds is left to the path
 check. The parse notes where that attribute's value is, and the cursor is an
 offset into it, so going through its items is linear in them.
+
+**The hashes** are SHA-224 to SHA-512 (RFC 5754), SHA3-224 to SHA3-512 (RFC
+9688), and SHAKE128 and SHAKE256 with 32 and 64 octets of output (RFC 8702);
+MD5 and SHA-1 are read. As a digestAlgorithm, a SHA-2 identifier may carry
+NULL or no parameters and a SHA-3 or SHAKE one carries none. A SHAKE has no
+RSASSA-PKCS1-v1_5 form and no place in RSASSA-PSS-params, being a mask
+function of its own: under RSA it is id-RSASSA-PSS-SHAKE128 or -SHAKE256,
+which fix the mask function and a salt of the digest's length, and either of
+those anywhere else is `unsupported`. ML-DSA and SLH-DSA sign the attributes
+themselves, so any of the hashes can be their digestAlgorithm.
+
+The default digest is the one of the key's own strength: SHA-256 for RSA and
+P-256, SHA-384 for P-384, SHA-512 for P-521, Ed25519 and ML-DSA (RFC 9882
+3.3 requires every verifier to have it), and for SLH-DSA the hash its trees
+are built with, as RFC 9814 4 recommends: SHA-256 or SHA-512 for the SHA-2
+sets, SHAKE128 or SHAKE256 for the SHAKE sets. The signingCertificateV2 hash
+is the signer's digest where that is SHA-256, -384 or -512, and otherwise the
+SHA-2 of the same strength, so that a reader needs no more for it than every
+reader has.
 
 ### Building
 
@@ -1688,7 +1719,8 @@ so they are made again. The attributes are those of CAdES baseline B-B (EN
 319 122-1): content-type, message-digest, signingCertificateV2 without
 issuerSerial, a signing time when the caller gives one (PAdES forbids it), and
 CMSAlgorithmProtection (RFC 8933), which can be left out. MD5 and SHA-1 are
-not signed with, and ML-DSA without signed attributes names SHA-512 (RFC 9882
+not signed with, an RSA key signs with a SHAKE only under
+`GCERT_CMS_SIGN_PSS`, and ML-DSA without signed attributes names SHA-512 (RFC 9882
 3.3). Certificates, CRLs and OCSP responses to be carried have to be DER and
 have to be read as what they are given as, by the parsers the path check
 uses. The finished message is read back and every signer verified
@@ -1778,6 +1810,16 @@ how it ends, failing
 rather than skipping when the data is missing. Every path PKITS calls invalid
 is refused as a constraint or chaining failure, and every one it calls
 valid is accepted; no row is refused for a reason of this library's own.
+
+Under SHA-224, SHA-3 and SHAKE the verdicts are compared as above, except
+where OpenSSL has no command to compare with: its `cms` neither signs nor
+verifies RSA or ECDSA with a SHAKE, and cannot sign RSASSA-PSS with a SHA-3.
+What this library signs under a SHAKE is checked against the signed attributes
+with `openssl pkeyutl` for ECDSA and by an RSASSA-PSS verification written
+from RFC 8017 in the oracle script, and `openssl` is required to go on
+refusing, so that the difference is dropped when it takes them.
+`tools/make-hash-fixtures.py` assembles the certificates signed with a SHAKE,
+which OpenSSL does not make.
 
 ## 5. Departures from the suite conventions
 

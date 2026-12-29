@@ -253,7 +253,7 @@ def diff_certs():
             or diff_crl() != 0 or diff_ocsp() != 0 or diff_names() != 0 \
             or diff_chain() != 0 or diff_policy() != 0 or diff_signature() != 0 \
             or diff_revocation() != 0 or diff_issue() != 0 or diff_key_write() != 0 \
-            or diff_cms() != 0:
+            or diff_cms() != 0 or diff_hashes() != 0:
         return 1
     return finish()
 
@@ -436,6 +436,184 @@ def diff_cms():
               "-verify %s attributes signed out of DER order" % (
                   checked, "accepts" if theirs else "refuses"))
     return diff_cms_verify(binary)
+
+
+# The SHA-2, SHA-3 and SHAKE verdicts: the key, what `openssl cms` can both
+# sign and verify under it, and what only this library makes.
+_SHA3 = ("sha3-224", "sha3-256", "sha3-384", "sha3-512")
+_WIDE = ("sha3-256", "sha3-384", "sha3-512", "shake128", "shake256")
+CMS_HASHES = (
+    ("rsa", ("sha224",) + _SHA3, ("shake128", "shake256")),
+    ("p256", ("sha224",) + _SHA3, ("shake128", "shake256")),
+    ("p521", ("sha224",) + _SHA3, ("shake128", "shake256")),
+    ("mldsa44", _WIDE, ()),
+    ("slhshake", _WIDE, ()),
+)
+
+
+def pss_shake_verifies(key, message, signature, bits, scratch):
+    """RSASSA-PSS-VERIFY (RFC 8017 9.1.2) with a SHAKE as hash and mask (RFC
+    8702 3.2.1), for the signature no `openssl` command checks."""
+    shake = hashlib.shake_128 if bits == 128 else hashlib.shake_256
+    h_len = bits // 4
+    text = must(ossl(["rsa", "-in", key, "-noout", "-modulus"], scratch),
+                "rsa -modulus").stdout.decode("ascii")
+    n = int(text.strip().split("=")[1], 16)
+    em_bits = n.bit_length() - 1
+    em_len = (em_bits + 7) // 8
+    em = pow(int.from_bytes(signature, "big"), 65537, n).to_bytes(em_len, "big")
+    masked, digest = em[:em_len - h_len - 1], em[em_len - h_len - 1:-1]
+    db = bytearray(a ^ b for a, b in
+                   zip(masked, shake(digest).digest(len(masked))))
+    db[0] &= 0xff >> (8 * em_len - em_bits)
+    zeros = em_len - 2 * h_len - 2
+    if em[-1] != 0xbc or db[:zeros + 1] != bytes(zeros) + b"\x01":
+        return False
+    salt = bytes(db[zeros + 1:])
+    inner = bytes(8) + shake(message).digest(h_len) + salt
+    return shake(inner).digest(h_len) == digest
+
+
+def diff_cms_hashes(binary, scratch, ours, theirs, intact, path):
+    """Each digest both ways, under the keys the verdicts above made."""
+    made = 0
+    for name, both, only_ours in CMS_HASHES:
+        key, pem, der = (path(name + ".key"), path(name + ".pem"),
+                         path(name + ".der"))
+        for digest in both:
+            signed = path("hash.p7")
+            must(ossl(["cms", "-sign", "-binary", "-in", path("message"),
+                       "-outform", "DER", "-out", signed, "-md", digest,
+                       "-signer", pem, "-inkey", key], scratch),
+                 "cms -sign %s %s" % (name, digest))
+            intact("%s theirs %s" % (name, digest), ours(signed, "message"))
+            options = [[digest]] + ([[digest, "pss"]] if name == "rsa" else [])
+            for option in options:
+                label = "%s ours %s" % (name, " ".join(option))
+                signed = path("hash.p7")
+                must(subprocess.run(
+                    [binary, "sign", der, key, path("message"), signed,
+                     "detached"] + option, capture_output=True), label)
+                intact(label, ours(signed, "message"))
+                if not theirs(signed, pem, "message", ["-cades"]):
+                    raise SystemExit("cms %s: OpenSSL refuses it" % label)
+                if theirs(signed, pem, "other", ["-cades"]):
+                    raise SystemExit("cms %s: OpenSSL takes other content"
+                                     % label)
+                made += 1
+            made += 1
+
+        # The declared difference: OpenSSL's `cms` neither makes nor checks
+        # RSA or ECDSA with a SHAKE. It still refuses, and the signature is
+        # judged over the signed attributes: by `pkeyutl` for ECDSA, and by
+        # the verification above for RSASSA-PSS.
+        for digest in only_ours:
+            bits = int(digest[len("shake"):])
+            label = "%s ours %s" % (name, digest)
+            signed = path("hash.p7")
+            must(subprocess.run(
+                [binary, "sign", der, key, path("message"), signed, "detached",
+                 digest] + (["pss"] if name == "rsa" else []),
+                capture_output=True), label)
+            intact(label, ours(signed, "message"))
+            if theirs(signed, pem, "message"):
+                raise SystemExit("cms %s: OpenSSL now takes it; remove the "
+                                 "declared difference" % label)
+            parts = tempfile.mkdtemp(dir=scratch, prefix="parts")
+            must(subprocess.run([binary, "extract", signed, parts],
+                                capture_output=True), "extract")
+            attributes = read_bytes(os.path.join(parts, "signer0.input"))
+            signature = read_bytes(os.path.join(parts, "signer0.signature"))
+            if name == "rsa":
+                if not pss_shake_verifies(key, attributes, signature, bits,
+                                          scratch):
+                    raise SystemExit("cms %s: the signature is not one" % label)
+            else:
+                shake = hashlib.shake_128 if bits == 128 else hashlib.shake_256
+                with open(path("digest"), "wb") as handle:
+                    handle.write(shake(attributes).digest(bits // 4))
+                public = path(name + ".pub")
+                must(ossl(["x509", "-in", pem, "-pubkey", "-noout", "-out",
+                           public], scratch), "x509 -pubkey")
+                must(ossl(["pkeyutl", "-verify", "-pubin", "-inkey", public,
+                           "-in", path("digest"), "-sigfile",
+                           os.path.join(parts, "signer0.signature")], scratch),
+                     "pkeyutl -verify " + label)
+            made += 1
+    return made
+
+
+def diff_hashes():
+    """Certificates, encrypted keys and archives under SHA-224 and SHA-3, made
+    by OpenSSL and judged here."""
+    chain_bin = os.environ.get("GCERT_CHAIN_BIN", "")
+    pkcs8_bin = os.environ.get("GCERT_PKCS8_BIN", "")
+    pkcs12_bin = os.environ.get("GCERT_PKCS12_BIN", "")
+    if not (chain_bin and pkcs8_bin and pkcs12_bin):
+        sys.stderr.write("hashes: the chain, pkcs8 and pkcs12 examples are "
+                         "needed\n")
+        return 1
+    made = 0
+    with tempfile.TemporaryDirectory() as scratch:
+        def path(name):
+            return os.path.join(scratch, name)
+
+        write(path("ca.ext"), "basicConstraints=critical,CA:true\n"
+              "keyUsage=critical,keyCertSign\n")
+        write(path("leaf.ext"), "keyUsage=critical,digitalSignature\n")
+        keys = {"rsa": ["-algorithm", "RSA", "-pkeyopt",
+                        "rsa_keygen_bits:2048"],
+                "p384": ["-algorithm", "EC", "-pkeyopt",
+                         "ec_paramgen_curve:P-384"]}
+        for name, genpkey in keys.items():
+            must(ossl(["genpkey"] + genpkey + ["-out", path(name + ".key")],
+                      scratch), "genpkey")
+        now = str(int(time.time()) + 60)
+        for name in keys:
+            for digest in ("sha224",) + _SHA3:
+                key = path(name + ".key")
+                must(ossl(["req", "-x509", "-new", "-key", key, "-subj",
+                           "/CN=hash ca", "-days", "30", "-" + digest,
+                           "-addext", "basicConstraints=critical,CA:true",
+                           "-addext", "keyUsage=critical,keyCertSign", "-out",
+                           path("ca.pem")], scratch), "req -x509")
+                must(ossl(["req", "-new", "-key", key, "-subj", "/CN=leaf",
+                           "-out", path("leaf.csr")], scratch), "req")
+                must(ossl(["x509", "-req", "-in", path("leaf.csr"), "-CA",
+                           path("ca.pem"), "-CAkey", key, "-days", "20",
+                           "-" + digest, "-extfile", path("leaf.ext"), "-out",
+                           path("leaf.pem")], scratch), "x509 -req")
+                to_der(scratch, path("leaf.pem"), path("leaf.der"))
+                done = subprocess.run(
+                    [chain_bin, now, "0", path("ca.pem"), path("leaf.der")],
+                    capture_output=True)
+                if done.returncode != 0 or not done.stdout.startswith(b"ok"):
+                    raise SystemExit("hashes %s %s: this library says %r"
+                                     % (name, digest, done.stdout))
+                made += 1
+
+        for prf in ("hmacWithSHA224", "hmac-sha3-224", "hmac-sha3-256",
+                    "hmac-sha3-384", "hmac-sha3-512"):
+            must(ossl(["pkcs8", "-topk8", "-in", path("p384.key"), "-v2",
+                       "aes-256-cbc", "-v2prf", prf, "-passout", "pass:word",
+                       "-outform", "DER", "-out", path("p8")], scratch),
+                 "pkcs8 " + prf)
+            done = subprocess.run([pkcs8_bin, "decrypt", "word", path("p8")],
+                                  capture_output=True, text=True)
+            if done.returncode != 0 or done.stdout.strip() != "p384":
+                raise SystemExit("hashes pkcs8 %s: %r" % (prf, done.stdout))
+            made += 1
+
+        must(ossl(["pkcs12", "-export", "-inkey", path("p384.key"), "-in",
+                   path("ca.pem"), "-macalg", "sha224", "-passout",
+                   "pass:word", "-out", path("p12")], scratch), "pkcs12")
+        done = subprocess.run([pkcs12_bin, "word", path("p12")],
+                              capture_output=True, text=True)
+        if done.returncode != 0 or not done.stdout.startswith("p384"):
+            raise SystemExit("hashes pkcs12 sha224: %r" % done.stdout)
+        made += 1
+    print("hashes: %d certificates, keys and archives agree" % made)
+    return 0
 
 
 # Keys OpenSSL makes for the verdicts: name, genpkey arguments, the digest
@@ -623,6 +801,8 @@ def diff_cms_verify(binary):
                     if "weaknesses 1 " not in text:
                         raise SystemExit("cms %s %s: not called weak" % (name, weak))
                     made += 1
+
+        made += diff_cms_hashes(binary, scratch, ours, theirs, intact, path)
 
         # Parts moved between two messages of one signer over two contents.
         swapped = []

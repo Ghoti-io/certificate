@@ -35,6 +35,7 @@
 #include <ghoti.io/certificate/x509.h>
 #include <ghoti.io/security/secret.h>
 #include <ghoti.io/security/sha1.h>
+#include <ghoti.io/security/sha224.h>
 #include <ghoti.io/security/sha256.h>
 #include <ghoti.io/security/sha384.h>
 #include <ghoti.io/security/sha512.h>
@@ -63,6 +64,9 @@ static const unsigned char OID_X509[] = {
   0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01
 };
 static const unsigned char OID_SHA1[] = {0x2b, 0x0e, 0x03, 0x02, 0x1a};
+static const unsigned char OID_SHA224[] = {
+  0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04
+};
 static const unsigned char OID_SHA256[] = {
   0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01
 };
@@ -131,6 +135,10 @@ static GCERT_Result hash_id(const GCERT_Der * oid, uint32_t * id, size_t * u,
     *id = GSEC_HMAC_SHA1;
     *u = 20;
     *v = 64;
+  } else if (gcert_der_oid_is(oid, OID_SHA224, sizeof OID_SHA224)) {
+    *id = GSEC_HMAC_SHA224;
+    *u = 28;
+    *v = 64;
   } else if (gcert_der_oid_is(oid, OID_SHA256, sizeof OID_SHA256)) {
     *id = GSEC_HMAC_SHA256;
     *u = 32;
@@ -151,16 +159,20 @@ static GCERT_Result hash_id(const GCERT_Der * oid, uint32_t * id, size_t * u,
 
 static GCERT_Result hash_bytes(uint32_t id, const unsigned char * p, size_t n,
     unsigned char * out) {
-  if (id == GSEC_HMAC_SHA1) {
-    return gcert_from_gsec(gsec_sha1(p, n, out));
+  switch (id) {
+    case GSEC_HMAC_SHA1:
+      return gcert_from_gsec(gsec_sha1(p, n, out));
+    case GSEC_HMAC_SHA224:
+      return gcert_from_gsec(gsec_sha224(p, n, out));
+    case GSEC_HMAC_SHA256:
+      return gcert_from_gsec(gsec_sha256(p, n, out));
+    case GSEC_HMAC_SHA384:
+      return gcert_from_gsec(gsec_sha384(p, n, out));
+    case GSEC_HMAC_SHA512:
+      return gcert_from_gsec(gsec_sha512(p, n, out));
+    default:
+      return GCERT_ERR_UNSUPPORTED;
   }
-  if (id == GSEC_HMAC_SHA256) {
-    return gcert_from_gsec(gsec_sha256(p, n, out));
-  }
-  if (id == GSEC_HMAC_SHA384) {
-    return gcert_from_gsec(gsec_sha384(p, n, out));
-  }
-  return gcert_from_gsec(gsec_sha512(p, n, out));
 }
 
 GCERT_Result gcert_pkcs12_kdf(uint32_t iter_max, uint32_t id, size_t u,
@@ -205,12 +217,14 @@ GCERT_Result gcert_pkcs12_kdf(uint32_t iter_max, uint32_t id, size_t u,
     if (i_len != 0) {
       memcpy(joined + v, material, i_len);
     }
-    if (hash_bytes(id, joined, v + i_len, block) != GCERT_OK) {
-      return GCERT_ERR_INTERNAL;
+    GCERT_Result made = hash_bytes(id, joined, v + i_len, block);
+    if (made != GCERT_OK) {
+      return made;
     }
     for (i = 1; i < iterations; i++) {
-      if (hash_bytes(id, block, u, block) != GCERT_OK) {
-        return GCERT_ERR_INTERNAL;
+      GCERT_Result made = hash_bytes(id, block, u, block);
+      if (made != GCERT_OK) {
+        return made;
       }
     }
     take = dk_len - produced;

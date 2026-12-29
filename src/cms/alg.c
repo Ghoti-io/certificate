@@ -27,14 +27,9 @@
 #include <ghoti.io/certificate/macros.h>
 
 #include <ghoti.io/certificate/x509.h>
-#include <ghoti.io/security/md5.h>
 #include <ghoti.io/security/rsa.h>
-#include <ghoti.io/security/sha1.h>
-#include <ghoti.io/security/sha256.h>
-#include <ghoti.io/security/sha384.h>
-#include <ghoti.io/security/sha512.h>
 
-#include "../core/sec_result.h"
+#include "../core/digest_int.h"
 #include "../ber/ber_int.h"
 #include "../der/der_int.h"
 #include "../pqsig/pqsig_int.h"
@@ -92,20 +87,43 @@ static const unsigned char kSha384[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02};
 static const unsigned char kSha512[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03};
+static const unsigned char kSha224[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04};
+static const unsigned char kSha3_224[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x07};
+static const unsigned char kSha3_256[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08};
+static const unsigned char kSha3_384[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x09};
+static const unsigned char kSha3_512[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0a};
+static const unsigned char kShake128[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0b};
+static const unsigned char kShake256[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0c};
 
+/* The SHA-3 and SHAKE identifiers are written with no parameters, not with
+ * NULL (RFC 9688 2, RFC 8702 2); the older ones are read either way. */
 typedef struct {
   uint32_t id;
   const unsigned char * oid;
   size_t oid_len;
-  size_t len;
+  int may_be_null;
 } Hash;
 
 static const Hash HASHES[] = {
-  {GSEC_RSA_MD5, kMd5, sizeof kMd5, 16},
-  {GSEC_RSA_SHA1, kSha1, sizeof kSha1, 20},
-  {GSEC_RSA_SHA256, kSha256, sizeof kSha256, 32},
-  {GSEC_RSA_SHA384, kSha384, sizeof kSha384, 48},
-  {GSEC_RSA_SHA512, kSha512, sizeof kSha512, 64},
+  {GSEC_RSA_MD5, kMd5, sizeof kMd5, 1},
+  {GSEC_RSA_SHA1, kSha1, sizeof kSha1, 1},
+  {GSEC_RSA_SHA224, kSha224, sizeof kSha224, 1},
+  {GSEC_RSA_SHA256, kSha256, sizeof kSha256, 1},
+  {GSEC_RSA_SHA384, kSha384, sizeof kSha384, 1},
+  {GSEC_RSA_SHA512, kSha512, sizeof kSha512, 1},
+  {GSEC_RSA_SHA3_224, kSha3_224, sizeof kSha3_224, 0},
+  {GSEC_RSA_SHA3_256, kSha3_256, sizeof kSha3_256, 0},
+  {GSEC_RSA_SHA3_384, kSha3_384, sizeof kSha3_384, 0},
+  {GSEC_RSA_SHA3_512, kSha3_512, sizeof kSha3_512, 0},
+  {GSEC_RSA_SHAKE128, kShake128, sizeof kShake128, 0},
+  {GSEC_RSA_SHAKE256, kShake256, sizeof kShake256, 0},
 };
 
 #define HASH_COUNT (sizeof HASHES / sizeof HASHES[0])
@@ -133,7 +151,9 @@ uint32_t gcert_cms_hash_of(const GCERT_CmsAlgorithm * a) {
   for (i = 0; i < HASH_COUNT; i++) {
     if (a->oid != NULL &&
         gcert_der_eq(a->oid, a->oid_len, HASHES[i].oid, HASHES[i].oid_len)) {
-      return no_parameters(a) ? HASHES[i].id : 0u;
+      return (HASHES[i].may_be_null ? no_parameters(a)
+                                    : a->parameters_len == 0)
+          ? HASHES[i].id : 0u;
     }
   }
   return 0;
@@ -151,26 +171,12 @@ GCERT_CmsOid gcert_cms_hash_oid(uint32_t id) {
 }
 
 size_t gcert_cms_hash_len(uint32_t id) {
-  const Hash * h = hash_by_id(id);
-  return h != NULL ? h->len : 0;
+  return gcert_digest_len(id);
 }
 
 GCERT_Result gcert_cms_hash(uint32_t id, const void * data, size_t len,
     unsigned char out[GCERT_CMS_DIGEST_MAX]) {
-  switch (id) {
-    case GSEC_RSA_MD5:
-      return gcert_from_gsec(gsec_md5(data, len, out));
-    case GSEC_RSA_SHA1:
-      return gcert_from_gsec(gsec_sha1(data, len, out));
-    case GSEC_RSA_SHA256:
-      return gcert_from_gsec(gsec_sha256(data, len, out));
-    case GSEC_RSA_SHA384:
-      return gcert_from_gsec(gsec_sha384(data, len, out));
-    case GSEC_RSA_SHA512:
-      return gcert_from_gsec(gsec_sha512(data, len, out));
-    default:
-      return GCERT_ERR_INVALID;
-  }
+  return gcert_digest(id, data, len, out);
 }
 
 /* ---- signature algorithms ------------------------------------------------ */
@@ -199,11 +205,43 @@ static const unsigned char kEcdsaSha384[] = {
     0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03};
 static const unsigned char kEcdsaSha512[] = {
     0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04};
+static const unsigned char kRsaSha224[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0e};
+static const unsigned char kEcdsaSha224[] = {
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x01};
+/* id-ecdsa-with-sha3-* and id-rsassa-pkcs1-v1-5-with-sha3-* (RFC 9688 3). */
+static const unsigned char kEcdsaSha3_224[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x09};
+static const unsigned char kEcdsaSha3_256[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0a};
+static const unsigned char kEcdsaSha3_384[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0b};
+static const unsigned char kEcdsaSha3_512[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0c};
+static const unsigned char kRsaSha3_224[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0d};
+static const unsigned char kRsaSha3_256[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0e};
+static const unsigned char kRsaSha3_384[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0f};
+static const unsigned char kRsaSha3_512[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x10};
+/* id-RSASSA-PSS-SHAKE* and id-ecdsa-with-shake* (RFC 8702 2). */
+static const unsigned char kPssShake128[] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x1e};
+static const unsigned char kPssShake256[] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x1f};
+static const unsigned char kEcdsaShake128[] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x20};
+static const unsigned char kEcdsaShake256[] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x21};
 static const unsigned char kEd25519[] = {0x2b, 0x65, 0x70};
 
 /* The identifiers that are a whole algorithm. The RSA ones take NULL or
  * absent parameters (RFC 5754 3.2); the others only absent (RFC 5754 3.3,
- * RFC 8419 3, RFC 9882 3.3, RFC 9814 4). */
+ * RFC 8702 2, RFC 8419 3, RFC 9688 3, RFC 9882 3.3, RFC 9814 4). The two
+ * RSASSA-PSS ones with a SHAKE fix everything: that SHAKE as the hash and the
+ * mask function, and a salt of the digest's length (RFC 8702 3.2.1). */
 static const struct {
   const unsigned char * oid;
   size_t oid_len;
@@ -221,6 +259,26 @@ static const struct {
   {kEcdsaSha384, sizeof kEcdsaSha384, GCERT_X509_ECDSA, GSEC_RSA_SHA384},
   {kEcdsaSha512, sizeof kEcdsaSha512, GCERT_X509_ECDSA, GSEC_RSA_SHA512},
   {kEd25519, sizeof kEd25519, GCERT_X509_ED25519, 0},
+  {kRsaSha224, sizeof kRsaSha224, GCERT_X509_RSA, GSEC_RSA_SHA224},
+  {kEcdsaSha224, sizeof kEcdsaSha224, GCERT_X509_ECDSA, GSEC_RSA_SHA224},
+  {kEcdsaSha3_224, sizeof kEcdsaSha3_224, GCERT_X509_ECDSA,
+      GSEC_RSA_SHA3_224},
+  {kEcdsaSha3_256, sizeof kEcdsaSha3_256, GCERT_X509_ECDSA,
+      GSEC_RSA_SHA3_256},
+  {kEcdsaSha3_384, sizeof kEcdsaSha3_384, GCERT_X509_ECDSA,
+      GSEC_RSA_SHA3_384},
+  {kEcdsaSha3_512, sizeof kEcdsaSha3_512, GCERT_X509_ECDSA,
+      GSEC_RSA_SHA3_512},
+  {kRsaSha3_224, sizeof kRsaSha3_224, GCERT_X509_RSA, GSEC_RSA_SHA3_224},
+  {kRsaSha3_256, sizeof kRsaSha3_256, GCERT_X509_RSA, GSEC_RSA_SHA3_256},
+  {kRsaSha3_384, sizeof kRsaSha3_384, GCERT_X509_RSA, GSEC_RSA_SHA3_384},
+  {kRsaSha3_512, sizeof kRsaSha3_512, GCERT_X509_RSA, GSEC_RSA_SHA3_512},
+  {kPssShake128, sizeof kPssShake128, GCERT_X509_RSA, GSEC_RSA_SHAKE128},
+  {kPssShake256, sizeof kPssShake256, GCERT_X509_RSA, GSEC_RSA_SHAKE256},
+  {kEcdsaShake128, sizeof kEcdsaShake128, GCERT_X509_ECDSA,
+      GSEC_RSA_SHAKE128},
+  {kEcdsaShake256, sizeof kEcdsaShake256, GCERT_X509_ECDSA,
+      GSEC_RSA_SHAKE256},
 };
 
 /* The next value of DER contents, if it has the context tag @p number: its
@@ -347,7 +405,11 @@ static GCERT_Result pss_params(const GCERT_CmsAlgorithm * a,
   if (found < 0 || (found && !small_integer(&v, &trailer))) {
     return GCERT_ERR_UNSUPPORTED;
   }
-  if (left != 0 || trailer != 1 || out->hash == 0 || out->mgf_hash == 0) {
+  /* RSASSA-PSS-params name MGF1, and a SHAKE is a mask function of its own:
+   * it has its own identifiers and is not one of these. */
+  if (left != 0 || trailer != 1 || out->hash == 0 || out->mgf_hash == 0 ||
+      gcert_digest_is_shake(out->hash) ||
+      gcert_digest_is_shake(out->mgf_hash)) {
     return GCERT_ERR_UNSUPPORTED;
   }
   return GCERT_OK;
@@ -375,12 +437,19 @@ GCERT_Result gcert_cms_sig_alg(const GCERT_CmsAlgorithm * a,
             SIGNATURES[i].oid_len)) {
       continue;
     }
-    if (SIGNATURES[i].key == GCERT_X509_RSA ? !no_parameters(a)
+    /* A SHAKE under RSA is one of the PSS identifiers. */
+    out->pss = SIGNATURES[i].key == GCERT_X509_RSA &&
+        gcert_digest_is_shake(SIGNATURES[i].hash);
+    if (SIGNATURES[i].key == GCERT_X509_RSA && !out->pss ? !no_parameters(a)
             : a->parameters_len != 0) {
       return GCERT_ERR_UNSUPPORTED;
     }
     out->key = SIGNATURES[i].key;
     out->hash = SIGNATURES[i].hash;
+    if (out->pss) {
+      out->mgf_hash = out->hash;
+      out->salt_len = gcert_digest_len(out->hash);
+    }
     return GCERT_OK;
   }
   oid.tag_class = GCERT_DER_UNIVERSAL;
@@ -396,6 +465,20 @@ GCERT_Result gcert_cms_sig_alg(const GCERT_CmsAlgorithm * a,
   }
   out->key = pq->kind;
   return GCERT_OK;
+}
+
+GCERT_CmsOid gcert_cms_ecdsa_oid(uint32_t hash) {
+  GCERT_CmsOid oid = {NULL, 0};
+  size_t i;
+
+  for (i = 0; i < sizeof SIGNATURES / sizeof SIGNATURES[0]; i++) {
+    /* MD5 has no row, and SHA-1's is read and never written. */
+    if (SIGNATURES[i].key == GCERT_X509_ECDSA && SIGNATURES[i].hash == hash) {
+      oid.p = SIGNATURES[i].oid;
+      oid.len = SIGNATURES[i].oid_len;
+    }
+  }
+  return oid;
 }
 
 int gcert_cms_same_algorithm(const GCERT_CmsAlgorithm * a,

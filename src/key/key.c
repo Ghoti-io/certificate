@@ -46,7 +46,9 @@
 #include "../der/der_int.h"
 #include "../pqsig/pqsig_int.h"
 #include "../pkcs8/pkcs8_int.h"
+#include "../core/digest_int.h"
 #include "../x509/signed.h"
+#include "key_int.h"
 
 #include <string.h>
 
@@ -1135,9 +1137,8 @@ typedef enum { SIGN_TLS13, SIGN_TLS12, SIGN_DIGEST } SignAs;
 /* One function for the three: under TLS 1.3 an ECDSA scheme signs with the
  * curve's own hash, and under TLS 1.2 with the hash its code point names. A
  * digest is signed where that hashing would have put it. */
-static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, SignAs as,
+static GCERT_Result sign_row(const GCERT_Key * k, const SchemeInfo * s, SignAs as,
     const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len) {
-  const SchemeInfo * s = scheme_info(scheme);
   unsigned char raw[132];
   GCERT_Result result;
   size_t n;
@@ -1251,6 +1252,32 @@ static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, SignAs 
     (void)gsec_wipe(out, cap);
   }
   return result;
+}
+
+static GCERT_Result sign_by(const GCERT_Key * k, GCERT_SigScheme scheme, SignAs as,
+    const void * msg, size_t msg_len, void * out, size_t cap, size_t * out_len) {
+  return sign_row(k, scheme_info(scheme), as, msg, msg_len, out, cap, out_len);
+}
+
+GCERT_Result gcert_key_sign_hashed(const GCERT_Key * k, uint32_t hash, int pss,
+    const void * digest, size_t digest_len, void * out, size_t cap,
+    size_t * out_len) {
+  SchemeInfo row;
+
+  memset(&row, 0, sizeof row);
+  row.digest = gcert_digest_len(hash);
+  if (k != NULL && row.digest != 0 &&
+      (k->kind == GCERT_X509_RSA || is_ec(k->kind))) {
+    /* A row of the table's shape, for a signature it has no code point for. */
+    row.kind = k->kind;
+    row.pss = pss;
+    if (k->kind == GCERT_X509_RSA) {
+      row.hash = hash;
+    } else {
+      row.ec_hash = gcert_digest_nonce_hmac(hash);
+    }
+  }
+  return sign_row(k, &row, SIGN_DIGEST, digest, digest_len, out, cap, out_len);
 }
 
 size_t gcert_key_signature_max(const GCERT_Key * k) {

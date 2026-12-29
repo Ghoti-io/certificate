@@ -181,7 +181,8 @@ TEST(CmsRoundTrip, EveryKeyKind) {
       {"mldsa/mldsa87.seed.pem", "mldsa/mldsa87-ca.der", GSEC_RSA_SHA512},
       {"slhdsa/sha2-128f.key.pem", "slhdsa/sha2-128f-ca.der", GSEC_RSA_SHA256},
       {"slhdsa/sha2-192f.key.pem", "slhdsa/sha2-192f-ca.der", GSEC_RSA_SHA512},
-      {"slhdsa/shake-128f.key.pem", "slhdsa/shake-128f-ca.der", GSEC_RSA_SHA256},
+      {"slhdsa/shake-128f.key.pem", "slhdsa/shake-128f-ca.der", GSEC_RSA_SHAKE128},
+      {"slhdsa/shake-192f.key.pem", "slhdsa/shake-192f-ca.der", GSEC_RSA_SHAKE256},
   };
   for (const Case & c : cases) {
     SCOPED_TRACE(c.key);
@@ -421,6 +422,78 @@ GCERT_Result sign_elsewhere(void * context, const GCERT_CmsSignRequest * request
   }
   return gcert_key_sign_digest(e->key, e->scheme, digest.data(), digest.size(),
       signature, capacity, signature_len);
+}
+
+/* Every hash under every key that takes it: read back, the signature verifies
+ * and names the hash. */
+TEST(CmsRoundTrip, EveryHash) {
+  const uint32_t hashes[] = {GSEC_RSA_SHA224, GSEC_RSA_SHA256,
+      GSEC_RSA_SHA384, GSEC_RSA_SHA512, GSEC_RSA_SHA3_224, GSEC_RSA_SHA3_256,
+      GSEC_RSA_SHA3_384, GSEC_RSA_SHA3_512, GSEC_RSA_SHAKE128,
+      GSEC_RSA_SHAKE256};
+  struct Case {
+    Id id;
+    unsigned flags;
+  };
+  const std::vector<Case> cases = {{plain("rsa"), 0},
+      {plain("rsa"), GCERT_CMS_SIGN_PSS}, {plain("p256"), 0},
+      {plain("p521"), 0},
+      {load("mldsa/mldsa44.seed.pem", "mldsa/mldsa44-ca.der"), 0},
+      {load("slhdsa/shake-128f.key.pem", "slhdsa/shake-128f-ca.der"), 0}};
+  for (const Case & c : cases) {
+    for (uint32_t hash : hashes) {
+      SCOPED_TRACE(std::to_string(c.id.view.key) + " " + std::to_string(hash));
+      const bool shake = hash == GSEC_RSA_SHAKE128 || hash == GSEC_RSA_SHAKE256;
+      const bool narrow = hash == GSEC_RSA_SHA224 || hash == GSEC_RSA_SHA3_224;
+      GCERT_CmsNewSigner s = signer_of(c.id);
+      s.hash = hash;
+      s.flags = c.flags;
+      const GCERT_CmsNewMessage m = message_of(kContent, &s, 1);
+      Bytes out;
+      /* RSA signs with a SHAKE only as RSASSA-PSS-SHAKE, and no ML-DSA or
+       * SLH-DSA key takes a digest under 256 bits. */
+      if ((c.id.view.key == GCERT_X509_RSA && shake && c.flags == 0) ||
+          (gcert_cms_pq_digest_min(c.id.view.key) != 0 && narrow)) {
+        EXPECT_EQ(build(m, &out), GCERT_ERR_UNSUPPORTED);
+        continue;
+      }
+      ASSERT_EQ(build(m, &out), GCERT_OK);
+      const GCERT_CmsSignerReport r = verify(out);
+      EXPECT_GOOD(r);
+      EXPECT_EQ(r.hash, hash);
+      EXPECT_EQ(r.pss, c.id.view.key == GCERT_X509_RSA &&
+          (c.flags != 0 || shake) ? 1 : 0);
+    }
+  }
+}
+
+/* The certificate's hash follows the signer's digest where that is one of
+ * SHA-2's three, and is the SHA-2 of its strength where not. */
+TEST(CmsSign, TheSigningCertificateHash) {
+  const Id id = plain("p256");
+  const Bytes wide = {0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+      0x02, 0x03};
+  const struct {
+    uint32_t hash;
+    ptrdiff_t named; /* how often id-sha512 stands in the message */
+  } cases[] = {{GSEC_RSA_SHA3_256, 0}, {GSEC_RSA_SHA3_512, 1},
+      {GSEC_RSA_SHAKE256, 1}};
+  for (const auto & c : cases) {
+    SCOPED_TRACE(c.hash);
+    GCERT_CmsNewSigner s = signer_of(id);
+    s.hash = c.hash;
+    const GCERT_CmsNewMessage m = message_of(kContent, &s, 1);
+    Bytes out;
+    ASSERT_EQ(build(m, &out), GCERT_OK);
+    ptrdiff_t named = 0;
+    for (auto at = out.begin();
+         (at = std::search(at, out.end(), wide.begin(), wide.end())) != out.end();
+         ++at) {
+      named++;
+    }
+    EXPECT_EQ(named, c.named);
+    EXPECT_GOOD(verify(out));
+  }
 }
 
 TEST(CmsSignElsewhere, CallbackAndTwoPhases) {
@@ -996,7 +1069,7 @@ TEST(CmsHand, AlgorithmsThatDisagreeOrAreUnknown) {
       GCERT_CMS_PROBLEM_ALGORITHM_MISMATCH);
 
   h = Hand();
-  h.digest_algorithm = algorithm(kSha3);
+  h.digest_algorithm = algorithm(Bytes{0x2a, 0x03, 0x05});
   GCERT_CmsSignerReport r = verify(h.make());
   expect(r, GCERT_CMS_SIGNATURE_UNSUPPORTED, GCERT_CMS_PROBLEM_DIGEST_UNSUPPORTED);
   EXPECT_EQ(r.integrity, GCERT_CMS_INTEGRITY_NOT_CHECKABLE);
@@ -1127,7 +1200,8 @@ TEST(CmsHand, SigningCertificate) {
   h.extra = {attribute(kSigningCertificateV2, seq({seq({})}))};
   expect(verify(h.make()), GCERT_CMS_SIGNATURE_FAILS,
       GCERT_CMS_PROBLEM_SIGNING_CERTIFICATE_MALFORMED);
-  h.extra = {attribute(kSigningCertificateV2, ess(h.id.cert, kSha3, true))};
+  h.extra = {attribute(kSigningCertificateV2,
+      ess(h.id.cert, Bytes{0x2a, 0x03, 0x05}, true))};
   expect(verify(h.make()), GCERT_CMS_SIGNATURE_UNSUPPORTED,
       GCERT_CMS_PROBLEM_SIGNING_CERTIFICATE_UNSUPPORTED);
 }
@@ -1437,6 +1511,58 @@ TEST(CmsHand, PssParameters) {
   h.signature_algorithm = pss_algorithm(kSha256, kSha256, 2);
   expect(verify(h.make()), GCERT_CMS_SIGNATURE_UNSUPPORTED,
       GCERT_CMS_PROBLEM_ALGORITHM_UNSUPPORTED);
+}
+
+/* Where NULL parameters may stand for none, and where a SHAKE may stand. */
+TEST(CmsHand, TheOtherHashes) {
+  const Bytes kSha224 = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04};
+  const Bytes kShake128 = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0b};
+  const Bytes kPssShake128 = {0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x1e};
+  Hand h;
+  /* SHA-224 as the older SHA-2s: the digestAlgorithm reads with NULL or
+   * without. The hand-made attributes' digest is SHA-256, so only the reading
+   * of the identifier is asked about. */
+  for (bool null : {false, true}) {
+    h.digest_algorithm = algorithm(kSha224, null);
+    EXPECT_EQ(verify(h.make()).hash, GSEC_RSA_SHA224);
+  }
+  for (const Bytes & id : {kSha3, kShake128}) {
+    h = Hand();
+    h.digest_algorithm = algorithm(id);
+    EXPECT_NE(verify(h.make()).hash, 0u);
+    h.digest_algorithm = algorithm(id, true);
+    GCERT_CmsSignerReport r = verify(h.make());
+    expect(r, GCERT_CMS_SIGNATURE_UNSUPPORTED,
+        GCERT_CMS_PROBLEM_DIGEST_UNSUPPORTED);
+    EXPECT_EQ(r.hash, 0u);
+  }
+
+  /* A SHAKE under rsaEncryption is nothing that can be checked. */
+  h = Hand();
+  h.signed_attributes = false;
+  h.digest_algorithm = algorithm(kShake128);
+  GCERT_CmsSignerReport r = verify(h.make());
+  expect(r, GCERT_CMS_SIGNATURE_UNSUPPORTED,
+      GCERT_CMS_PROBLEM_ALGORITHM_UNSUPPORTED);
+
+  /* RSASSA-PSS-SHAKE names its hash, and takes no parameters. */
+  h = Hand();
+  h.signature_algorithm = algorithm(kPssShake128);
+  expect(verify(h.make()), GCERT_CMS_SIGNATURE_FAILS,
+      GCERT_CMS_PROBLEM_ALGORITHM_MISMATCH);
+  h.signature_algorithm = algorithm(kPssShake128, true);
+  expect(verify(h.make()), GCERT_CMS_SIGNATURE_UNSUPPORTED,
+      GCERT_CMS_PROBLEM_ALGORITHM_UNSUPPORTED);
+
+  /* RSASSA-PSS-params have no SHAKE, as hash or as mask. */
+  for (const Bytes & both : {pss_algorithm(kShake128, kShake128, 0),
+           pss_algorithm(kSha256, kShake128, 0)}) {
+    h = Hand();
+    h.scheme = GCERT_SIG_RSA_PSS_SHA256;
+    h.signature_algorithm = both;
+    expect(verify(h.make()), GCERT_CMS_SIGNATURE_UNSUPPORTED,
+        GCERT_CMS_PROBLEM_ALGORITHM_UNSUPPORTED);
+  }
 }
 
 TEST(CmsHand, ADigestTooShortForTheKey) {

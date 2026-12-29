@@ -57,6 +57,16 @@ static const unsigned char OID_PBKDF2[] = {
 static const unsigned char OID_HMAC_SHA1[] = {
   0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x07
 };
+static const unsigned char OID_HMAC_SHA224[] = {
+  0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x08
+};
+/* id-hmacWithSHA3-* (RFC 9688 4). */
+static const unsigned char OID_HMAC_SHA3[][9] = {
+  {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0d},
+  {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0e},
+  {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0f},
+  {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x10}
+};
 static const unsigned char OID_HMAC_SHA256[] = {
   0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x09
 };
@@ -135,12 +145,22 @@ static GCERT_Result prf_of(const GCERT_Der * alg, uint32_t * hash) {
   }
   if (gcert_der_oid_is(&oid, OID_HMAC_SHA1, sizeof OID_HMAC_SHA1)) {
     *hash = GSEC_PBKDF2_SHA1;
+  } else if (gcert_der_oid_is(&oid, OID_HMAC_SHA224, sizeof OID_HMAC_SHA224)) {
+    *hash = GSEC_PBKDF2_SHA224;
   } else if (gcert_der_oid_is(&oid, OID_HMAC_SHA256, sizeof OID_HMAC_SHA256)) {
     *hash = GSEC_PBKDF2_SHA256;
   } else if (gcert_der_oid_is(&oid, OID_HMAC_SHA384, sizeof OID_HMAC_SHA384)) {
     *hash = GSEC_PBKDF2_SHA384;
   } else if (gcert_der_oid_is(&oid, OID_HMAC_SHA512, sizeof OID_HMAC_SHA512)) {
     *hash = GSEC_PBKDF2_SHA512;
+  } else if (gcert_der_oid_is(&oid, OID_HMAC_SHA3[0], 9)) {
+    *hash = GSEC_PBKDF2_SHA3_224;
+  } else if (gcert_der_oid_is(&oid, OID_HMAC_SHA3[1], 9)) {
+    *hash = GSEC_PBKDF2_SHA3_256;
+  } else if (gcert_der_oid_is(&oid, OID_HMAC_SHA3[2], 9)) {
+    *hash = GSEC_PBKDF2_SHA3_384;
+  } else if (gcert_der_oid_is(&oid, OID_HMAC_SHA3[3], 9)) {
+    *hash = GSEC_PBKDF2_SHA3_512;
   } else {
     return GCERT_ERR_UNSUPPORTED;
   }

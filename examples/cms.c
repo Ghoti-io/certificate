@@ -45,7 +45,10 @@
  *   cms sign <certificate.der> <key.pem> <content> <out> [option...]
  *                            sign as CAdES-B-B asks: a signing time and a
  *                            signing certificate attribute. The options are
- *                            detached, pss, key-id and no-attributes
+ *                            detached, pss, key-id, no-attributes and a digest: sha224,
+ *                            sha256, sha384, sha512, sha3-224, sha3-256,
+ *                            sha3-384, sha3-512, shake128 or shake256. Without
+ *                            one, the key's usual digest
  *   cms attach <file> <signer> <token> <out>
  *                            add a time-stamp token, made elsewhere, to a
  *                            signer as its signature-time-stamp attribute
@@ -69,6 +72,27 @@
 
 #define FILE_MAX (8u * 1024u * 1024u)
 #define POOL_MAX 32u
+
+/* The GSEC_RSA_* id of a digest's name, or 0. */
+static uint32_t digest_named(const char * name) {
+  static const struct {
+    const char * name;
+    uint32_t hash;
+  } DIGESTS[] = {{"sha224", GSEC_RSA_SHA224}, {"sha256", GSEC_RSA_SHA256},
+      {"sha384", GSEC_RSA_SHA384}, {"sha512", GSEC_RSA_SHA512},
+      {"sha3-224", GSEC_RSA_SHA3_224}, {"sha3-256", GSEC_RSA_SHA3_256},
+      {"sha3-384", GSEC_RSA_SHA3_384}, {"sha3-512", GSEC_RSA_SHA3_512},
+      {"shake128", GSEC_RSA_SHAKE128}, {"shake256", GSEC_RSA_SHAKE256}};
+  size_t i;
+
+  for (i = 0; i < sizeof DIGESTS / sizeof DIGESTS[0]; i++) {
+    /* check-secret: allow strcmp -- command-line word, never secret */
+    if (strcmp(name, DIGESTS[i].name) == 0) {
+      return DIGESTS[i].hash;
+    }
+  }
+  return 0;
+}
 
 static void hex(const char * name, const unsigned char * p, size_t n) {
   size_t i;
@@ -376,7 +400,7 @@ static int attach(char ** argv) {
   return result == GCERT_OK ? 0 : 1;
 }
 
-static int sign(char ** argv, int detached, unsigned flags) {
+static int sign(char ** argv, int detached, unsigned flags, uint32_t hash) {
   GCERT_CmsNewSigner signer;
   GCERT_CmsNewMessage message;
   GCERT_Key * key = NULL;
@@ -400,6 +424,7 @@ static int sign(char ** argv, int detached, unsigned flags) {
     signer.certificate = certificate;
     signer.key = key;
     signer.flags = flags;
+    signer.hash = hash;
     /* The signing time is a signed attribute, so it goes when they do. */
     signer.has_signing_time = (flags & GCERT_CMS_SIGN_NO_ATTRIBUTES) == 0;
     signer.signing_time = (int64_t)time(NULL);
@@ -443,6 +468,7 @@ int main(int argc, char ** argv) {
   if (argc >= 6 && strcmp(argv[1], "sign") == 0) {
     int detached = 0;
     unsigned flags = 0;
+    uint32_t hash = 0;
     int i;
     for (i = 6; i < argc; i++) {
       /* check-secret: allow strcmp -- command-line word, never secret */
@@ -457,12 +483,14 @@ int main(int argc, char ** argv) {
         /* check-secret: allow strcmp -- command-line word, never secret */
       } else if (strcmp(argv[i], "no-attributes") == 0) {
         flags |= GCERT_CMS_SIGN_NO_ATTRIBUTES;
+      } else if (digest_named(argv[i]) != 0) {
+        hash = digest_named(argv[i]);
       } else {
         break;
       }
     }
     if (i == argc) {
-      return sign(argv + 2, detached, flags);
+      return sign(argv + 2, detached, flags, hash);
     }
   }
   /* check-secret: allow strcmp -- command-line word, never secret */

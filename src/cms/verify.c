@@ -36,6 +36,7 @@
 #include <ghoti.io/security/secret.h>
 
 #include "../core/sec_result.h"
+#include "../core/digest_int.h"
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "../pqsig/pqsig_int.h"
@@ -470,6 +471,10 @@ static GCERT_Result check(const GCERT_X509 * cert, const GCERT_CmsSigAlg * alg,
   GSEC_Result made;
 
   if (cert->key == GCERT_X509_RSA) {
+    /* A SHAKE is signed under RSA only as RSASSA-PSS-SHAKE, which says so. */
+    if (!alg->pss && gcert_digest_is_shake(hash)) {
+      return GCERT_ERR_UNSUPPORTED;
+    }
     size_t k = (gcert_cms_modulus_bits(cert->n, cert->n_len) + 7u) / 8u;
     if (sig_len != k) {
       return GCERT_ERR_MISMATCH;

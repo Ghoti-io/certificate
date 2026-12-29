@@ -33,10 +33,8 @@
 #include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
 #include <ghoti.io/security/rsa.h>
-#include <ghoti.io/security/sha256.h>
-#include <ghoti.io/security/sha384.h>
-#include <ghoti.io/security/sha512.h>
 
+#include "../core/digest_int.h"
 #include "../der/der_int.h"
 #include "../pqsig/pqsig_int.h"
 #include "signed.h"
@@ -65,6 +63,83 @@ static const unsigned char OID_ECDSA_SHA384[] = {
 static const unsigned char OID_ECDSA_SHA512[] = {
   0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04
 };
+static const unsigned char OID_RSA_SHA224[] = {
+  0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0e
+};
+static const unsigned char OID_ECDSA_SHA224[] = {
+  0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x01
+};
+/* id-ecdsa-with-sha3-* and id-rsassa-pkcs1-v1-5-with-sha3-*. */
+static const unsigned char OID_ECDSA_SHA3_224[] = {
+  0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x09
+};
+static const unsigned char OID_ECDSA_SHA3_256[] = {
+  0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0a
+};
+static const unsigned char OID_ECDSA_SHA3_384[] = {
+  0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0b
+};
+static const unsigned char OID_ECDSA_SHA3_512[] = {
+  0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0c
+};
+static const unsigned char OID_RSA_SHA3_224[] = {
+  0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0d
+};
+static const unsigned char OID_RSA_SHA3_256[] = {
+  0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0e
+};
+static const unsigned char OID_RSA_SHA3_384[] = {
+  0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0f
+};
+static const unsigned char OID_RSA_SHA3_512[] = {
+  0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x10
+};
+/* id-RSASSA-PSS-SHAKE* and id-ecdsa-with-shake* (RFC 8692). */
+static const unsigned char OID_PSS_SHAKE128[] = {
+  0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x1e
+};
+static const unsigned char OID_PSS_SHAKE256[] = {
+  0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x1f
+};
+static const unsigned char OID_ECDSA_SHAKE128[] = {
+  0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x20
+};
+static const unsigned char OID_ECDSA_SHAKE256[] = {
+  0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x21
+};
+
+/* The identifiers that name a hash, with the key that signs under it. The
+ * RSASSA-PKCS1-v1_5 ones carry NULL parameters and the rest none. */
+static const struct {
+  const unsigned char * oid;
+  size_t oid_len;
+  uint32_t key;
+  uint32_t hash;
+} SIGNATURES[] = {
+  {OID_RSA_MD5, sizeof OID_RSA_MD5, GCERT_X509_RSA, GSEC_RSA_MD5},
+  {OID_RSA_SHA1, sizeof OID_RSA_SHA1, GCERT_X509_RSA, GSEC_RSA_SHA1},
+  {OID_RSA_SHA224, sizeof OID_RSA_SHA224, GCERT_X509_RSA, GSEC_RSA_SHA224},
+  {OID_RSA_SHA256, sizeof OID_RSA_SHA256, GCERT_X509_RSA, GSEC_RSA_SHA256},
+  {OID_RSA_SHA384, sizeof OID_RSA_SHA384, GCERT_X509_RSA, GSEC_RSA_SHA384},
+  {OID_RSA_SHA512, sizeof OID_RSA_SHA512, GCERT_X509_RSA, GSEC_RSA_SHA512},
+  {OID_RSA_SHA3_224, sizeof OID_RSA_SHA3_224, GCERT_X509_RSA, GSEC_RSA_SHA3_224},
+  {OID_RSA_SHA3_256, sizeof OID_RSA_SHA3_256, GCERT_X509_RSA, GSEC_RSA_SHA3_256},
+  {OID_RSA_SHA3_384, sizeof OID_RSA_SHA3_384, GCERT_X509_RSA, GSEC_RSA_SHA3_384},
+  {OID_RSA_SHA3_512, sizeof OID_RSA_SHA3_512, GCERT_X509_RSA, GSEC_RSA_SHA3_512},
+  {OID_PSS_SHAKE128, sizeof OID_PSS_SHAKE128, GCERT_X509_RSA, GSEC_RSA_SHAKE128},
+  {OID_PSS_SHAKE256, sizeof OID_PSS_SHAKE256, GCERT_X509_RSA, GSEC_RSA_SHAKE256},
+  {OID_ECDSA_SHA224, sizeof OID_ECDSA_SHA224, GCERT_X509_ECDSA, GSEC_RSA_SHA224},
+  {OID_ECDSA_SHA256, sizeof OID_ECDSA_SHA256, GCERT_X509_ECDSA, GSEC_RSA_SHA256},
+  {OID_ECDSA_SHA384, sizeof OID_ECDSA_SHA384, GCERT_X509_ECDSA, GSEC_RSA_SHA384},
+  {OID_ECDSA_SHA512, sizeof OID_ECDSA_SHA512, GCERT_X509_ECDSA, GSEC_RSA_SHA512},
+  {OID_ECDSA_SHA3_224, sizeof OID_ECDSA_SHA3_224, GCERT_X509_ECDSA, GSEC_RSA_SHA3_224},
+  {OID_ECDSA_SHA3_256, sizeof OID_ECDSA_SHA3_256, GCERT_X509_ECDSA, GSEC_RSA_SHA3_256},
+  {OID_ECDSA_SHA3_384, sizeof OID_ECDSA_SHA3_384, GCERT_X509_ECDSA, GSEC_RSA_SHA3_384},
+  {OID_ECDSA_SHA3_512, sizeof OID_ECDSA_SHA3_512, GCERT_X509_ECDSA, GSEC_RSA_SHA3_512},
+  {OID_ECDSA_SHAKE128, sizeof OID_ECDSA_SHAKE128, GCERT_X509_ECDSA, GSEC_RSA_SHAKE128},
+  {OID_ECDSA_SHAKE256, sizeof OID_ECDSA_SHAKE256, GCERT_X509_ECDSA, GSEC_RSA_SHAKE256},
+};
+
 static const unsigned char OID_ED25519[] = {0x2b, 0x65, 0x70};
 
 static GCERT_Result null_param(const unsigned char ** p, size_t * left) {
@@ -89,6 +164,7 @@ GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash
   size_t left;
   GCERT_Der oid;
   GCERT_Result result;
+  size_t i;
 
   *key = 0;
   *hash = 0;
@@ -101,31 +177,19 @@ GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash
   if (result != GCERT_OK || gcert_der_oid_ok(&oid) != GCERT_OK) {
     return GCERT_ERR_CORRUPT;
   }
-  if (gcert_der_oid_is(&oid, OID_RSA_MD5, sizeof OID_RSA_MD5)) {
-    *hash = GSEC_RSA_MD5;
-    *key = GCERT_X509_RSA;
-  } else if (gcert_der_oid_is(&oid, OID_RSA_SHA1, sizeof OID_RSA_SHA1)) {
-    *hash = GSEC_RSA_SHA1;
-    *key = GCERT_X509_RSA;
-  } else if (gcert_der_oid_is(&oid, OID_RSA_SHA256, sizeof OID_RSA_SHA256)) {
-    *hash = GSEC_RSA_SHA256;
-    *key = GCERT_X509_RSA;
-  } else if (gcert_der_oid_is(&oid, OID_RSA_SHA384, sizeof OID_RSA_SHA384)) {
-    *hash = GSEC_RSA_SHA384;
-    *key = GCERT_X509_RSA;
-  } else if (gcert_der_oid_is(&oid, OID_RSA_SHA512, sizeof OID_RSA_SHA512)) {
-    *hash = GSEC_RSA_SHA512;
-    *key = GCERT_X509_RSA;
-  } else if (gcert_der_oid_is(&oid, OID_ECDSA_SHA256, sizeof OID_ECDSA_SHA256)) {
-    *hash = GSEC_RSA_SHA256;
-    *key = GCERT_X509_ECDSA;
-  } else if (gcert_der_oid_is(&oid, OID_ECDSA_SHA384, sizeof OID_ECDSA_SHA384)) {
-    *hash = GSEC_RSA_SHA384;
-    *key = GCERT_X509_ECDSA;
-  } else if (gcert_der_oid_is(&oid, OID_ECDSA_SHA512, sizeof OID_ECDSA_SHA512)) {
-    *hash = GSEC_RSA_SHA512;
-    *key = GCERT_X509_ECDSA;
-  } else if (gcert_der_oid_is(&oid, OID_ED25519, sizeof OID_ED25519)) {
+  for (i = 0; i < sizeof SIGNATURES / sizeof SIGNATURES[0]; i++) {
+    if (!gcert_der_oid_is(&oid, SIGNATURES[i].oid, SIGNATURES[i].oid_len)) {
+      continue;
+    }
+    *key = SIGNATURES[i].key;
+    *hash = SIGNATURES[i].hash;
+    /* A SHAKE under RSA is RSASSA-PSS, whose identifier takes none. */
+    if (*key == GCERT_X509_RSA && !gcert_digest_is_shake(*hash)) {
+      return null_param(&p, &left);
+    }
+    return left != 0 ? GCERT_ERR_CORRUPT : GCERT_OK;
+  }
+  if (gcert_der_oid_is(&oid, OID_ED25519, sizeof OID_ED25519)) {
     *key = GCERT_X509_ED25519;
     if (left != 0) {
       return GCERT_ERR_CORRUPT;
@@ -143,13 +207,6 @@ GCERT_Result x509_sig_alg(const GCERT_Der * alg, uint32_t * key, uint32_t * hash
     *key = s->kind;
     return GCERT_OK;
   }
-  if (*key == GCERT_X509_RSA) {
-    return null_param(&p, &left);
-  }
-  if (left != 0) {
-    return GCERT_ERR_CORRUPT;
-  }
-  return GCERT_OK;
 }
 
 /* A P-521 half: the order is 521 bits. */
@@ -236,30 +293,25 @@ GCERT_Result x509_sig_bits(uint32_t key, const unsigned char * bits,
 static GCERT_Result ecdsa_verify(uint32_t key, uint32_t hash,
     const unsigned char * sig, size_t sig_len, const unsigned char * tbs,
     size_t tbs_len, const GCERT_X509 * issuer) {
-  unsigned char digest[GSEC_SHA512_DIGEST_LEN];
+  unsigned char digest[GCERT_DIGEST_MAX];
   unsigned char cut[2u * ECDSA_WIDEST];
   size_t digest_len;
   size_t width;
   size_t i;
-  GSEC_Result made;
 
   if (key != GCERT_X509_ECDSA || sig_len != 2u * ECDSA_WIDEST) {
     return GCERT_ERR_MISMATCH;
   }
-  if (hash == GSEC_RSA_SHA256) {
-    digest_len = GSEC_SHA256_DIGEST_LEN;
-    made = gsec_sha256(tbs, tbs_len, digest);
-  } else if (hash == GSEC_RSA_SHA384) {
-    digest_len = GSEC_SHA384_DIGEST_LEN;
-    made = gsec_sha384(tbs, tbs_len, digest);
-  } else if (hash == GSEC_RSA_SHA512) {
-    digest_len = GSEC_SHA512_DIGEST_LEN;
-    made = gsec_sha512(tbs, tbs_len, digest);
-  } else {
+  /* An identifier that names MD5 or SHA-1 under ECDSA is not one read. */
+  digest_len = gcert_digest_len(hash);
+  if (digest_len < 28u) {
     return GCERT_ERR_UNSUPPORTED;
   }
-  if (made != GSEC_OK) {
-    return gcert_from_gsec(made);
+  {
+    GCERT_Result result = gcert_digest(hash, tbs, tbs_len, digest);
+    if (result != GCERT_OK) {
+      return result;
+    }
   }
   width = issuer->key == GCERT_X509_P256 ? 32u
       : (issuer->key == GCERT_X509_P384 ? 48u : ECDSA_WIDEST);
@@ -310,6 +362,11 @@ GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash, const unsigned char * 
   }
   if (key != issuer->key) {
     return GCERT_ERR_MISMATCH;
+  }
+  if (issuer->key == GCERT_X509_RSA && gcert_digest_is_shake(hash)) {
+    return gcert_from_gsec(gsec_rsa_pss_verify(hash, hash, issuer->n,
+        issuer->n_len, issuer->e, issuer->e_len, tbs, tbs_len, sig, sig_len,
+        gcert_digest_len(hash)));
   }
   if (issuer->key == GCERT_X509_RSA) {
     return gcert_from_gsec(gsec_rsa_pkcs1_v15_verify(hash, issuer->n, issuer->n_len, issuer->e,

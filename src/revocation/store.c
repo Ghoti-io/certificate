@@ -1289,9 +1289,11 @@ static int digest(uint32_t hash, const unsigned char * p, size_t n, unsigned cha
     case GSEC_HMAC_SHA384:
       r = gsec_sha384(p, n, out);
       break;
-    default:
+    case GSEC_HMAC_SHA512:
       r = gsec_sha512(p, n, out);
       break;
+    default:
+      return 0;
   }
   return r == GSEC_OK;
 }

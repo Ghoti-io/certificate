@@ -33,7 +33,9 @@
 
 #include "../ber/ber_int.h"
 #include "../core/allocator_int.h"
+#include "../core/digest_int.h"
 #include "../der/der_int.h"
+#include "../key/key_int.h"
 #include "../pqsig/pqsig_int.h"
 #include "cms_int.h"
 
@@ -355,6 +357,33 @@ static int is_ec(uint32_t key) {
       key == GCERT_X509_P521;
 }
 
+/* The digest for a key when none is asked for: the one of its own strength,
+ * and for SLH-DSA the one its trees are built with (RFC 9814 4). */
+static uint32_t default_hash(uint32_t key) {
+  const GCERT_PqSig * pq = gcert_pqsig_by_kind(key);
+
+  if (key == GCERT_X509_RSA || key == GCERT_X509_P256) {
+    return GSEC_RSA_SHA256;
+  }
+  if (key == GCERT_X509_P384) {
+    return GSEC_RSA_SHA384;
+  }
+  switch (key) {
+    case GCERT_X509_SLHDSA_SHAKE_128S:
+    case GCERT_X509_SLHDSA_SHAKE_128F:
+      return GSEC_RSA_SHAKE128;
+    case GCERT_X509_SLHDSA_SHAKE_192S:
+    case GCERT_X509_SLHDSA_SHAKE_192F:
+    case GCERT_X509_SLHDSA_SHAKE_256S:
+    case GCERT_X509_SLHDSA_SHAKE_256F:
+      return GSEC_RSA_SHAKE256;
+    default:
+      break;
+  }
+  return pq != NULL && pq->mldsa == NULL && gcert_cms_pq_digest_min(key) <= 32u
+      ? GSEC_RSA_SHA256 : GSEC_RSA_SHA512;
+}
+
 /* The digest for this signer: the one asked for, or the key's usual one. */
 static GCERT_Result choose_hash(const GCERT_CmsNewContent * content,
     const GCERT_CmsNewSigner * in, Signer * s) {
@@ -371,13 +400,16 @@ static GCERT_Result choose_hash(const GCERT_CmsNewContent * content,
     hash = content->digest_hash;
   }
   if (hash == 0) {
-    hash = key == GCERT_X509_RSA || key == GCERT_X509_P256 ? GSEC_RSA_SHA256
-        : key == GCERT_X509_P384 ? GSEC_RSA_SHA384
-        : pq != NULL && pq->mldsa == NULL && gcert_cms_pq_digest_min(key) <= 32u
-        ? GSEC_RSA_SHA256 : GSEC_RSA_SHA512;
+    hash = default_hash(key);
   }
-  if (hash != GSEC_RSA_SHA256 && hash != GSEC_RSA_SHA384 &&
-      hash != GSEC_RSA_SHA512) {
+  /* What can be read is signed with, but MD5 and SHA-1. */
+  if (gcert_cms_hash_len(hash) == 0 || hash == GSEC_RSA_MD5 ||
+      hash == GSEC_RSA_SHA1) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
+  /* Under RSA a SHAKE has the one form, RSASSA-PSS-SHAKE (RFC 8702 3.2.1). */
+  if (key == GCERT_X509_RSA && gcert_digest_is_shake(hash) &&
+      (in->flags & GCERT_CMS_SIGN_PSS) == 0) {
     return GCERT_ERR_UNSUPPORTED;
   }
   /* RFC 8419 3: Ed25519 goes with SHA-512. */
@@ -414,12 +446,20 @@ static const unsigned char kMgf1[] = {
 static const unsigned char kRsaPss[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
 static const unsigned char kEd25519[] = {0x2b, 0x65, 0x70};
+static const unsigned char kPssShake128[] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x1e};
+static const unsigned char kPssShake256[] = {
+    0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x1f};
 
 static void put_signature_algorithm(Buf * b, const Signer * s) {
   uint32_t key = s->cert.key;
   size_t from = b->len;
 
-  if (key == GCERT_X509_RSA && s->pss) {
+  if (key == GCERT_X509_RSA && gcert_digest_is_shake(s->hash)) {
+    /* No parameters: the identifier fixes them all. */
+    put_value(b, TAG_OID, s->hash == GSEC_RSA_SHAKE128 ? kPssShake128
+                                                       : kPssShake256, 8);
+  } else if (key == GCERT_X509_RSA && s->pss) {
     size_t params;
     size_t tagged;
     size_t mgf;
@@ -444,11 +484,8 @@ static void put_signature_algorithm(Buf * b, const Signer * s) {
     put_value(b, TAG_OID, kRsa, sizeof kRsa);
     put_null(b);
   } else if (is_ec(key)) {
-    /* ecdsa-with-SHA256, 384 and 512 (RFC 5753 7.1.3, RFC 5754 3.3). */
-    unsigned char oid[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02};
-    oid[7] = s->hash == GSEC_RSA_SHA256 ? 0x02u
-        : s->hash == GSEC_RSA_SHA384 ? 0x03u : 0x04u;
-    put_value(b, TAG_OID, oid, sizeof oid);
+    GCERT_CmsOid oid = gcert_cms_ecdsa_oid(s->hash);
+    put_value(b, TAG_OID, oid.p, oid.len);
   } else if (key == GCERT_X509_ED25519) {
     put_value(b, TAG_OID, kEd25519, sizeof kEd25519);
   } else {
@@ -494,14 +531,20 @@ static GCERT_Result build_attributes(const GCERT_CmsNewContent * content,
 
   if ((in->flags & GCERT_CMS_SIGN_NO_SIGNING_CERTIFICATE) == 0) {
     unsigned char digest[GCERT_CMS_DIGEST_MAX];
-    buf_fail(set,
-        gcert_cms_hash(s->hash, s->cert.der, s->cert.der_len, digest));
+    /* The signer's digest where it is one of SHA-2's three, which every
+     * reader of the attribute computes, and else the SHA-2 of its strength. */
+    uint32_t ess = s->hash == GSEC_RSA_SHA256 || s->hash == GSEC_RSA_SHA384 ||
+            s->hash == GSEC_RSA_SHA512
+        ? s->hash
+        : gcert_cms_hash_len(s->hash) <= 32u ? GSEC_RSA_SHA256
+        : GSEC_RSA_SHA512;
+    buf_fail(set, gcert_cms_hash(ess, s->cert.der, s->cert.der_len, digest));
     value.len = 0;
     /* ESSCertIDv2, whose hashAlgorithm is left out when it is the default. */
-    if (s->hash != GSEC_RSA_SHA256) {
-      put_hash_algorithm(&value, s->hash);
+    if (ess != GSEC_RSA_SHA256) {
+      put_hash_algorithm(&value, ess);
     }
-    put_value(&value, TAG_OCTET_STRING, digest, gcert_cms_hash_len(s->hash));
+    put_value(&value, TAG_OCTET_STRING, digest, gcert_cms_hash_len(ess));
     wrap(&value, 0, TAG_SEQUENCE); /* ESSCertIDv2 */
     wrap(&value, 0, TAG_SEQUENCE); /* certs */
     wrap(&value, 0, TAG_SEQUENCE); /* SigningCertificateV2 */
@@ -643,22 +686,9 @@ static GCERT_Result sign_with_key(const GCERT_Key * key, const Signer * s,
   if (result != GCERT_OK) {
     return result;
   }
-  if (s->cert.key == GCERT_X509_RSA) {
-    GCERT_SigScheme rsa = s->hash == GSEC_RSA_SHA256
-        ? (s->pss ? GCERT_SIG_RSA_PSS_SHA256 : GCERT_SIG_RSA_PKCS1_SHA256)
-        : s->hash == GSEC_RSA_SHA384
-        ? (s->pss ? GCERT_SIG_RSA_PSS_SHA384 : GCERT_SIG_RSA_PKCS1_SHA384)
-        : (s->pss ? GCERT_SIG_RSA_PSS_SHA512 : GCERT_SIG_RSA_PKCS1_SHA512);
-    return gcert_key_sign_digest(key, rsa, request->digest,
-        request->digest_len, out, cap, out_len);
-  }
-  if (is_ec(s->cert.key)) {
-    /* For a digest, an ECDSA scheme names the hash and not the curve. */
-    GCERT_SigScheme ec = s->hash == GSEC_RSA_SHA256
-        ? GCERT_SIG_ECDSA_P256_SHA256
-        : s->hash == GSEC_RSA_SHA384
-        ? GCERT_SIG_ECDSA_P384_SHA384 : GCERT_SIG_ECDSA_P521_SHA512;
-    return gcert_key_sign_digest(key, ec, request->digest,
+  if (s->cert.key == GCERT_X509_RSA || is_ec(s->cert.key)) {
+    return gcert_key_sign_hashed(key, s->hash,
+        s->pss || gcert_digest_is_shake(s->hash), request->digest,
         request->digest_len, out, cap, out_len);
   }
   /* The rest have one scheme each: Ed25519, ML-DSA and SLH-DSA. */
