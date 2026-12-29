@@ -64,6 +64,7 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_x509_aia_next`, `gcert_x509_crl_dp_next`, `gcert_x509_tls_feature_next`, `gcert_general_names_next` | The entries of authorityInfoAccess (accessMethod as `GCERT_AIA_OCSP`, `_CA_ISSUERS` or `_OTHER` with its OID, and the location's GeneralName), of cRLDistributionPoints or freshestCRL (`GCERT_DistPoint`: a full name's GeneralNames, a relative name's RDN as encoded, the reasons as `GCERT_DP_REASON_*` bits numbered as RFC 5280 numbers them, and cRLIssuer), and of the TLS feature extension (each feature a TLS extension number, 0 to 65535); and any GeneralNames, given its contents. Every walk is the one `gcert_x509_eku_next` makes: checked whole when it starts, with the validator the parser uses, so a malformed value yields nothing rather than a prefix, then one entry per call, so a walk is linear. One GeneralName rule holds in all four, stricter than the subjectAltName walk's: a context tag 0 to 8 with the choice's own constructed bit, ASCII mailboxes, host names and URIs, and a well-formed registeredID. A DistributionPoint with neither a name nor a cRLIssuer is malformed (4.2.1.13's "MUST"); so is a reason bit above 8. Nothing is interpreted: a URL of any scheme is reported as its bytes, and choosing what to fetch is the caller's. |
 | `gcert_x509_eku_next` | Every purpose extendedKeyUsage names, as the OID's content octets, in encoded order and literally: duplicates are reported twice and anyExtendedKeyUsage is reported as itself. It is what a TLS 1.3 client matches a server's `oid_filters` with (RFC 8446 4.2.5), where a purpose may have no `GCERT_X509_EKU_*` bit. A certificate with no extendedKeyUsage has no entries and permits every purpose, which `eku_set` tells apart from an empty list. The parser and the walk share one check of the extension's shape, run whole when a walk starts, so a malformed value yields no purposes rather than the ones before the defect; later calls read one purpose each, so a walk is linear in the extension's size (checking whole on every call made a maximal one take 7.8 seconds). |
 | `gcert_selftest` | A DER header and a PEM round trip. The parsers with no writer are in `check_foundation.py`'s `SELFTEST_EXCLUDED`, with the reason: their known answers are fixtures and vector files. |
+| `gcert_cms_parse`, `gcert_cms_signed_data`, `gcert_cms_free` | A CMS SignedData message, RFC 5652 5, in BER or DER, taken apart. Nothing is verified. The message is copied, so the view lives as long as the `GCERT_Cms`. See "CMS SignedData". |
 | `gcert_allocator_default`, `gcert_limits_default`, `gcert_result_string`, `gcert_version_string`, `gcert_version_number` | As in every library of the suite. |
 
 The public umbrella is `certificate.h`.
@@ -1514,6 +1515,54 @@ Sizes are what SLH-DSA changes. A signature is 7,856 to 49,856 bytes.
 Verification allocates nothing and takes milliseconds. Signing with a small
 ("s") set takes up to seconds.
 
+### CMS SignedData
+
+`gcert_cms_parse` reads the ContentInfo of a SignedData and everything in it:
+digest algorithms, the encapsulated content or its absence, the certificates
+and revocation information in each of their choices (an OCSP response as RFC
+5940 carries it among them), and every SignerInfo with its signer identifier
+and its signed and unsigned attributes. Another content type is
+`GCERT_ERR_FORMAT`, and a SignedData version other than 1, 3, 4 or 5 is
+`GCERT_ERR_UNSUPPORTED`. A SignerInfo of an unknown version whose layout is not
+the known one is listed with `understood` zero, so it does not hide the others.
+The version RFC 5652 5.1 would give is reported beside the one stated, and
+they are not required to agree.
+
+**BER.** CMS allows it, and signers of documents write indefinite lengths. The
+reader behind the parser (internal, X.690) is bounded: `max_cms_bytes`,
+`max_cms_depth`, `max_cms_elements` (every header read counts, the ones read
+again to find the end of an indefinite length included, so the bound is on
+work) and `max_cms_entries`. An indefinite length's end is found with a
+counter, not by recursion. `gcert_der_tlv` is not involved and stays strict.
+
+**What a signature covers.** With signed attributes it is their DER encoding
+as a SET OF (RFC 5652 5.4), not the `[0]` they are sent under, and that is
+`signed_input`: definite lengths, strings whole, sets in DER order. When the
+attributes arrived otherwise (BER, or out of order), `signed_attributes_der`
+is 0 and `signed_received` is them as they arrived under the SET tag, because
+some signers sign what they send (OpenSSL 3.5.7's `cms -verify` accepts
+attributes signed out of order). Which of the two to accept is the caller's
+decision; RFC 5652 names the first. A string behind a context tag inside an
+attribute value cannot be known to be one and is left in the form it has.
+Without signed attributes the signature is over the content's octets.
+
+**Padding.** A signature in a PDF file is a field of fixed size, filled out
+with zero bytes. `GCERT_CMS_ZERO_PADDED` accepts them, and only zeros;
+without the flag any byte after the message is `GCERT_ERR_CORRUPT`.
+`encoded_len` is the message's own length. A message whose final
+end-of-contents octets were cut off is completed by the padding, with the same
+bytes it would have had.
+
+**What is judged, and what is left.** The signed attributes are checked
+against RFC 5652 11 and what is wrong is reported in `faults` (no content type
+or message digest, a mismatch, a repeat, a value of the wrong shape, an
+attribute in the wrong one of the two sets) rather than refusing the message,
+so that a verifier can say why it refuses one signer and go on to the next.
+Certificates and CRLs are handed over as encoded and are not parsed here.
+Verifying a signature, matching a signer to a certificate, and building a path
+are not done by these calls. `examples/cms.c` lists a message and takes it
+apart.
+
 ## 3. The stack an embedder has to have
 
 Everything but the certificate-policy tree, which comes from the caller's
@@ -1547,8 +1596,10 @@ where the difference is declared in `tools/oracle/openssl_kat.py` and happens (s
 
 The fuzz targets under `tests/fuzz/` are libFuzzer with ASan and UBSan, one for
 each parser and one each for names, identities, distinguished-name equality,
-name constraints, the trust store, path building and key loading. Several
-check properties: a built path is accepted by the path check, under
+name constraints, the trust store, path building and key loading, and one for
+CMS and the BER reader under it. Several
+check properties: what CMS accepts is accepted again from exactly the bytes it
+was measured to take, and the DER written of a BER value is its own DER form; a built path is accepted by the path check, under
 certificate-policy inputs the input chooses, with the same policy set and
 explicit-policy indicator; name equality is reflexive on well-formed names,
 symmetric and transitive; a name-constraint verdict is the same when asked

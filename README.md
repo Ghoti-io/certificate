@@ -116,6 +116,7 @@ includes every one of them.
 | Read or decrypt a PKCS#8 key without the wrapper | [`pkcs8.h`](include/ghoti.io/certificate/pkcs8.h) | `gcert_pkcs8_parse()`, `gcert_pkcs8_decrypt()` |
 | Read a revocation list (CRL) | [`crl.h`](include/ghoti.io/certificate/crl.h) | `gcert_crl_parse()` |
 | Read an OCSP response, or build the request for one | [`ocsp.h`](include/ghoti.io/certificate/ocsp.h) | `gcert_ocsp_parse()`, `gcert_ocsp_request_build()` |
+| Take apart a CMS (PKCS#7) signed message, as in signed mail and signed PDF files | [`cms.h`](include/ghoti.io/certificate/cms.h) | `gcert_cms_parse()` |
 | Walk raw DER | [`der.h`](include/ghoti.io/certificate/der.h) | `gcert_der_tlv()` |
 
 Keys can be RSA (up to 4096 bits), P-256, P-384, P-521, Ed25519, ML-DSA-44, -65 or

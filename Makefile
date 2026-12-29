@@ -1081,12 +1081,13 @@ $(eval $(call fuzz-rule,fuzz_names,names))
 $(eval $(call fuzz-rule,fuzz_identity,identity))
 $(eval $(call fuzz-rule,fuzz_trust,trust))
 $(eval $(call fuzz-rule,fuzz_chain,chain))
+$(eval $(call fuzz-rule,fuzz_cms,cms))
 $(eval $(call fuzz-rule,fuzz_key,key))
 $(eval $(call fuzz-rule,fuzz_dn,dn))
 $(eval $(call fuzz-rule,fuzz_constraints,constraints))
 $(eval $(call fuzz-rule,fuzz_revocation_signed,revocation_signed))
 
-FUZZERS := chain constraints crl der dn identity key names ocsp pem pkcs12 pkcs8 \
+FUZZERS := chain cms constraints crl der dn identity key names ocsp pem pkcs12 pkcs8 \
     revocation_signed trust x509
 
 fuzz: $(addprefix fuzz-run-,$(FUZZERS)) ## Build and run every fuzzer
@@ -1114,14 +1115,14 @@ oracle-build: ## Build the pinned openssl image
 oracle-version: ## Print which reference would answer, and fail if none would
 	@GHOTI_ORACLE_REQUIRED=1 $(ORACLE_RUN) openssl -- true
 
-check-oracle: $(APP_DIR)/examples/x509$(EXE_EXTENSION) 		$(APP_DIR)/examples/pem$(EXE_EXTENSION) 		$(APP_DIR)/examples/pkcs8$(EXE_EXTENSION) 		$(APP_DIR)/examples/pkcs12$(EXE_EXTENSION) 		$(APP_DIR)/examples/crl$(EXE_EXTENSION) 		$(APP_DIR)/examples/ocsp$(EXE_EXTENSION) 		$(APP_DIR)/examples/der$(EXE_EXTENSION) \
+check-oracle: $(APP_DIR)/examples/cms$(EXE_EXTENSION) $(APP_DIR)/examples/x509$(EXE_EXTENSION) 		$(APP_DIR)/examples/pem$(EXE_EXTENSION) 		$(APP_DIR)/examples/pkcs8$(EXE_EXTENSION) 		$(APP_DIR)/examples/pkcs12$(EXE_EXTENSION) 		$(APP_DIR)/examples/crl$(EXE_EXTENSION) 		$(APP_DIR)/examples/ocsp$(EXE_EXTENSION) 		$(APP_DIR)/examples/der$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/names$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/chain$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/signature$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/issue$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/revoke$(EXE_EXTENSION) \
 		$(APP_DIR)/testCrl$(EXE_EXTENSION) ## Fail if OpenSSL and this library disagree
-	@GHOTI_ORACLE_REQUIRED=1 		GCERT_X509_BIN="$(APP_DIR)/examples/x509$(EXE_EXTENSION)" 		GCERT_PEM_BIN="$(APP_DIR)/examples/pem$(EXE_EXTENSION)" 		GCERT_PKCS8_BIN="$(APP_DIR)/examples/pkcs8$(EXE_EXTENSION)" 		GCERT_PKCS12_BIN="$(APP_DIR)/examples/pkcs12$(EXE_EXTENSION)" 		GCERT_CRL_BIN="$(APP_DIR)/examples/crl$(EXE_EXTENSION)" 		GCERT_OCSP_BIN="$(APP_DIR)/examples/ocsp$(EXE_EXTENSION)" 		GCERT_DER_BIN="$(APP_DIR)/examples/der$(EXE_EXTENSION)" \
+	@GHOTI_ORACLE_REQUIRED=1 	GCERT_CMS_BIN="$(APP_DIR)/examples/cms$(EXE_EXTENSION)" 		GCERT_X509_BIN="$(APP_DIR)/examples/x509$(EXE_EXTENSION)" 		GCERT_PEM_BIN="$(APP_DIR)/examples/pem$(EXE_EXTENSION)" 		GCERT_PKCS8_BIN="$(APP_DIR)/examples/pkcs8$(EXE_EXTENSION)" 		GCERT_PKCS12_BIN="$(APP_DIR)/examples/pkcs12$(EXE_EXTENSION)" 		GCERT_CRL_BIN="$(APP_DIR)/examples/crl$(EXE_EXTENSION)" 		GCERT_OCSP_BIN="$(APP_DIR)/examples/ocsp$(EXE_EXTENSION)" 		GCERT_DER_BIN="$(APP_DIR)/examples/der$(EXE_EXTENSION)" \
 		GCERT_NAMES_BIN="$(APP_DIR)/examples/names$(EXE_EXTENSION)" \
 		GCERT_CHAIN_BIN="$(APP_DIR)/examples/chain$(EXE_EXTENSION)" \
 		GCERT_SIGNATURE_BIN="$(APP_DIR)/examples/signature$(EXE_EXTENSION)" \

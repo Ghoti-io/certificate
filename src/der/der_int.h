@@ -38,6 +38,15 @@ int gcert_der_is(const GCERT_Der * v, unsigned tag_class, unsigned constructed,
     unsigned number);
 
 /**
+ * Read the identifier octets at @p p, of @p n bytes: the class, the
+ * constructed bit and the tag number, and in @p used how many octets they are.
+ * X.690 8.1.2 makes these the same in BER and DER: the short form for numbers
+ * to 30, and no more octets than the number needs.
+ */
+GCERT_Result gcert_der_read_tag(const unsigned char * p, size_t n, unsigned * used,
+    unsigned * tag_class, unsigned * constructed, unsigned * number);
+
+/**
  * Put a DER identifier and length in front of the @p n content bytes at
  * @p buf, moving them up. The buffer must hold @p n plus
  * ::GCERT_DER_HEAD_MAX bytes. Returns the length of the whole value.

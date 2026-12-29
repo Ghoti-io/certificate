@@ -117,6 +117,22 @@ GCERT_API const char * gcert_result_string(GCERT_Result result);
  * ::GCERT_Pkcs12 holds, each in an encrypted part of its own, and the key. */
 #define GCERT_PKCS12_DECRYPTIONS_DEFAULT 9u
 
+/** Default for ::GCERT_Limits::max_cms_bytes: 64 MiB. */
+#define GCERT_CMS_BYTES_DEFAULT (64u * 1024u * 1024u)
+
+/** Default for ::GCERT_Limits::max_cms_depth. */
+#define GCERT_CMS_DEPTH_DEFAULT 64u
+
+/** The most ::GCERT_Limits::max_cms_depth is taken as: a larger value is this
+ * one, so that no setting lets a message exhaust the stack. */
+#define GCERT_CMS_DEPTH_MAX 128u
+
+/** Default for ::GCERT_Limits::max_cms_elements. */
+#define GCERT_CMS_ELEMENTS_DEFAULT 4000000u
+
+/** Default for ::GCERT_Limits::max_cms_entries. */
+#define GCERT_CMS_ENTRIES_DEFAULT 16384u
+
 /**
  * @brief Caps on quantities a file can ask the library to spend.
  *
@@ -238,6 +254,36 @@ typedef struct GCERT_Limits {
    * default. Reached, it is enforced as @p max_store_bytes is.
    */
   uint32_t max_store_entries;
+  /**
+   * Largest input ::gcert_cms_parse takes, in bytes, padding included.
+   * Default ::GCERT_CMS_BYTES_DEFAULT; 0 means the default. Larger is
+   * ::GCERT_ERR_LIMIT.
+   */
+  uint32_t max_cms_bytes;
+  /**
+   * Deepest nesting ::gcert_cms_parse reads in a CMS message, the outermost
+   * value being 1: the values it takes apart, and those of indefinite length
+   * it walks to find their end. Default ::GCERT_CMS_DEPTH_DEFAULT; 0 means
+   * the default; more than ::GCERT_CMS_DEPTH_MAX means that. Deeper is
+   * ::GCERT_ERR_LIMIT.
+   */
+  uint32_t max_cms_depth;
+  /**
+   * Most value headers ::gcert_cms_parse reads, counting each time one is
+   * read: an indefinite length is found by walking what it holds, so nested
+   * ones are walked more than once. This is what bounds the time a hostile
+   * message can take. Default ::GCERT_CMS_ELEMENTS_DEFAULT; 0 means the
+   * default. More is ::GCERT_ERR_LIMIT.
+   */
+  uint32_t max_cms_elements;
+  /**
+   * Most list members ::gcert_cms_parse keeps, all lists together: digest
+   * algorithms, certificates, CRLs, signers, attributes and attribute
+   * values. This is what bounds the memory a message of many small members
+   * can take. Default ::GCERT_CMS_ENTRIES_DEFAULT; 0 means the default. More
+   * is ::GCERT_ERR_LIMIT.
+   */
+  uint32_t max_cms_entries;
 } GCERT_Limits;
 
 /**

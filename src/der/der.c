@@ -56,7 +56,7 @@ int gcert_der_eq(const unsigned char * a, size_t a_len, const unsigned char * b,
   return diff == 0;
 }
 
-static GCERT_Result read_tag(const unsigned char * p, size_t n, unsigned * used,
+GCERT_Result gcert_der_read_tag(const unsigned char * p, size_t n, unsigned * used,
     unsigned * tag_class, unsigned * constructed, unsigned * number) {
   unsigned b;
   unsigned i;
@@ -162,7 +162,7 @@ static GCERT_Result tlv_read(const unsigned char * p, size_t len, GCERT_Der * ou
   if (len == 0) {
     return GCERT_ERR_CORRUPT;
   }
-  result = read_tag(p, len, &tag_used, &out->tag_class, &out->constructed,
+  result = gcert_der_read_tag(p, len, &tag_used, &out->tag_class, &out->constructed,
       &out->number);
   if (result != GCERT_OK) {
     return result;
@@ -352,7 +352,7 @@ GCERT_Result gcert_der_set_sorted(const GCERT_Der * set) {
     size_t n;
 
     /* Headers only. A nested SET is checked when that value is read. */
-    result = read_tag(cursor, remain, &tag_used, &tag_class, &constructed,
+    result = gcert_der_read_tag(cursor, remain, &tag_used, &tag_class, &constructed,
         &number);
     if (result != GCERT_OK) {
       return result;

@@ -50,7 +50,7 @@ SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 # when that comparison actually runs, and finish() fails if one did not.
 COVERED = (
     "der", "pem", "pkcs8", "x509", "crl", "ocsp", "pkcs12",
-    "x509_verify", "ip", "chain", "policy", "key", "revocation",
+    "x509_verify", "ip", "chain", "policy", "key", "revocation", "cms",
 )
 SEEN = set()
 
@@ -95,7 +95,8 @@ def main():
         # A development aid: run just these comparisons. It never reports
         # success for the target, because coverage is not checked.
         known = {"names": diff_names, "chain": diff_chain, "policy": diff_policy,
-                 "signature": diff_signature, "revocation": diff_revocation}
+                 "signature": diff_signature, "revocation": diff_revocation,
+                 "cms": diff_cms}
         for name in only:
             if known[name]() != 0:
                 return 1
@@ -251,9 +252,190 @@ def diff_certs():
     if diff_pkcs8_encrypted() != 0 or diff_pkcs12() != 0 \
             or diff_crl() != 0 or diff_ocsp() != 0 or diff_names() != 0 \
             or diff_chain() != 0 or diff_policy() != 0 or diff_signature() != 0 \
-            or diff_revocation() != 0 or diff_issue() != 0 or diff_key_write() != 0:
+            or diff_revocation() != 0 or diff_issue() != 0 or diff_key_write() != 0 \
+            or diff_cms() != 0:
         return 1
     return finish()
+
+
+CMS_SIGNERS = {
+    "rsa": (["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], "sha256"),
+    "p256": (["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"], "sha384"),
+    "p521": (["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521"], "sha512"),
+    "ed25519": (["-algorithm", "ED25519"], "sha512"),
+}
+
+
+def read_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def diff_cms():
+    """OpenSSL signs. This library takes the message apart, and OpenSSL
+    verifies each signature over what this library says it covers."""
+    saw("cms")
+    binary = os.path.abspath(os.environ["GCERT_CMS_BIN"])
+    checked = 0
+    with tempfile.TemporaryDirectory() as scratch:
+        def path(name):
+            return os.path.join(scratch, name)
+
+        message = b"".join(b"line %d of what is signed\n" % i for i in range(400))
+        with open(path("message"), "wb") as handle:
+            handle.write(message)
+        serials = {}
+        ders = {}
+        for name, (genpkey, _) in CMS_SIGNERS.items():
+            must(ossl(["genpkey"] + genpkey + ["-out", path(name + ".key")], scratch),
+                 "genpkey")
+            must(ossl(["req", "-x509", "-new", "-key", path(name + ".key"),
+                       "-subj", "/CN=cms " + name, "-days", "30",
+                       "-out", path(name + ".pem")], scratch), "req -x509")
+            to_der(scratch, path(name + ".pem"), path(name + ".der"))
+            ders[name] = read_bytes(path(name + ".der"))
+            out = must(ossl(["x509", "-in", path(name + ".pem"), "-noout",
+                             "-serial", "-pubkey"], scratch), "x509 -serial")
+            text = out.stdout.decode("ascii")
+            serials[name] = bytes.fromhex(
+                text.split("=", 1)[1].split("\n", 1)[0]).lstrip(b"\0").hex()
+            write(path(name + ".pub"), text.split("\n", 1)[1])
+
+        def take_apart(message_path, out_dir):
+            os.mkdir(out_dir)
+            done = subprocess.run([binary, "extract", message_path, out_dir],
+                                  capture_output=True)
+            if done.returncode != 0:
+                raise SystemExit("cms extract failed on %s: %s" % (
+                    message_path, done.stderr.decode("utf-8", "replace")))
+            signers = []
+            for line in done.stdout.decode("ascii").splitlines():
+                word, _, rest = line.partition(" ")
+                if word == "signer":
+                    signers.append({"index": int(rest.split()[0])})
+                elif signers:
+                    signers[-1].setdefault(word, rest)
+            return done.stdout.decode("ascii"), signers
+
+        def verifies(name, digest, signed_path, signature_path):
+            if name == "ed25519":
+                args = ["pkeyutl", "-verify", "-rawin", "-pubin", "-inkey",
+                        path(name + ".pub"), "-in", signed_path,
+                        "-sigfile", signature_path]
+            else:
+                args = ["dgst", "-" + digest, "-verify", path(name + ".pub"),
+                        "-signature", signature_path, signed_path]
+            return ossl(args, scratch).returncode == 0
+
+        forms = (("detached", []), ("attached", ["-nodetach"]),
+                 ("streamed", ["-nodetach", "-stream"]), ("keyid", ["-keyid"]),
+                 ("noattr", ["-noattr"]), ("cades", ["-cades"]))
+        cases = [([name], form, args) for name in CMS_SIGNERS
+                 for form, args in forms
+                 if not (name == "ed25519" and form == "noattr")]
+        cases.append((["rsa", "p256"], "two", ["-nodetach", "-stream"]))
+        for number, (names, form, args) in enumerate(cases):
+            label = "%s %s" % ("+".join(names), form)
+            signed = path("case%d.p7" % number)
+            command = ["cms", "-sign", "-binary", "-in", path("message"),
+                       "-outform", "DER", "-out", signed,
+                       "-md", CMS_SIGNERS[names[0]][1]] + args
+            for name in names:
+                command += ["-signer", path(name + ".pem"),
+                            "-inkey", path(name + ".key")]
+            must(ossl(command, scratch), "cms -sign " + label)
+            out_dir = path("case%d" % number)
+            listing, signers = take_apart(signed, out_dir)
+
+            def part(name):
+                return read_bytes(os.path.join(out_dir, name))
+
+            attached = "-nodetach" in args
+            if attached != os.path.exists(os.path.join(out_dir, "content")):
+                raise SystemExit("cms %s: detached or not is misread" % label)
+            if attached and part("content") != message:
+                raise SystemExit("cms %s: the content differs" % label)
+            certs = sorted(part(n) for n in os.listdir(out_dir)
+                           if n.startswith("cert"))
+            if certs != sorted(ders[name] for name in names):
+                raise SystemExit("cms %s: the certificates differ" % label)
+            if len(signers) != len(names):
+                raise SystemExit("cms %s: %d signers" % (label, len(signers)))
+            matched = set()
+            for signer in signers:
+                prefix = os.path.join(out_dir, "signer%d" % signer["index"])
+                if form == "keyid":
+                    name = names[0]
+                else:
+                    name = [n for n in names if serials[n] == signer["serial"]][0]
+                matched.add(name)
+                # One digest for every signer of a message.
+                digest = CMS_SIGNERS[names[0]][1]
+                if form == "noattr":
+                    ok = verifies(name, digest, path("message"),
+                                  prefix + ".signature")
+                else:
+                    ok = (verifies(name, digest, prefix + ".input",
+                                   prefix + ".signature") and
+                          read_bytes(prefix + ".digest") ==
+                          hashlib.new(digest, message).digest())
+                if not ok:
+                    raise SystemExit("cms %s: the signature of %s does not verify "
+                                     "over what was reported" % (label, name))
+                checked += 1
+            if matched != set(names):
+                raise SystemExit("cms %s: signers %s" % (label, sorted(matched)))
+
+        # Signed attributes out of DER order, signed as they are sent. The
+        # two forms this library reports must tell them apart.
+        signed = path("case0.p7")
+        listing, signers = take_apart(signed, path("order"))
+        whole = read_bytes(signed)
+        sorted_set = read_bytes(path("order/signer0.input"))
+        signature = read_bytes(path("order/signer0.signature"))
+        members = []
+        body = sorted_set[2:] if sorted_set[1] < 128 else sorted_set[2 + (sorted_set[1] & 127):]
+        head = len(sorted_set) - len(body)
+        while body:
+            if body[1] < 128:
+                size = 2 + body[1]
+            else:
+                k = body[1] & 127
+                size = 2 + k + int.from_bytes(body[2:2 + k], "big")
+            members.append(body[:size])
+            body = body[size:]
+        turned = sorted_set[:head] + b"".join([members[1], members[0]] + members[2:])
+        with open(path("turned"), "wb") as handle:
+            handle.write(turned)
+        must(ossl(["dgst", "-" + CMS_SIGNERS["rsa"][1], "-sign", path("rsa.key"),
+                   "-out", path("turned.sig"), path("turned")], scratch), "dgst -sign")
+        new_signature = read_bytes(path("turned.sig"))
+        implicit = b"\xa0" + sorted_set[1:]
+        if whole.count(implicit) != 1 or whole.count(signature) != 1:
+            raise SystemExit("cms: cannot find what to replace")
+        spliced = whole.replace(implicit, b"\xa0" + turned[1:]).replace(
+            signature, new_signature)
+        with open(path("turned.p7"), "wb") as handle:
+            handle.write(spliced)
+        listing, signers = take_apart(path("turned.p7"), path("turned.out"))
+        prefix = path("turned.out/signer0")
+        if "der 0" not in signers[0]["signed-attributes"]:
+            raise SystemExit("cms: misordered attributes are reported as DER")
+        if read_bytes(prefix + ".input") != sorted_set:
+            raise SystemExit("cms: the DER form of misordered attributes differs")
+        if read_bytes(prefix + ".received") != turned:
+            raise SystemExit("cms: the received attributes differ")
+        if not verifies("rsa", "sha256", prefix + ".received", prefix + ".signature"):
+            raise SystemExit("cms: the received form does not verify")
+        if verifies("rsa", "sha256", prefix + ".input", prefix + ".signature"):
+            raise SystemExit("cms: a signature over another order verified")
+        theirs = ossl(["cms", "-verify", "-binary", "-noverify", "-inform", "DER",
+                       "-in", path("turned.p7"), "-content", path("message"),
+                       "-out", os.devnull], scratch).returncode == 0
+        print("cms: %d signatures verified over the reported octets; openssl cms "
+              "-verify %s attributes signed out of DER order" % (
+                  checked, "accepts" if theirs else "refuses"))
+    return 0
 
 
 def diff_pkcs8_encrypted():

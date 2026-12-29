@@ -25,7 +25,7 @@
  *
  * The encodings a certificate and its key travel in: strict DER, PEM, PKCS#8
  * including PBES2, PBES1 and the PKCS#12 PBE, PKCS#12, X.509 including path
- * validation and issuance, CRLs, and basic OCSP. The cryptography under them
+ * validation and issuance, CRLs, basic OCSP, and reading CMS SignedData. The cryptography under them
  * is `security`'s. The handshake is not here. See documentation/design.md.
  */
 
@@ -34,6 +34,7 @@
 
 #include <ghoti.io/certificate/allocator.h>
 #include <ghoti.io/certificate/chain.h>
+#include <ghoti.io/certificate/cms.h>
 #include <ghoti.io/certificate/core.h>
 #include <ghoti.io/certificate/crl.h>
 #include <ghoti.io/certificate/der.h>
