@@ -521,3 +521,74 @@ size_t gcert_der_wrap(unsigned char * buf, size_t n, unsigned char tag) {
   }
   return head + n;
 }
+
+static void two_digits(unsigned char * p, int v) {
+  p[0] = (unsigned char)('0' + v / 10);
+  p[1] = (unsigned char)('0' + v % 10);
+}
+
+static void civil_from_days(int64_t z, int * year, int * month, int * day) {
+  int64_t era;
+  unsigned doe;
+  unsigned yoe;
+  unsigned doy;
+  unsigned mp;
+  int64_t y;
+
+  z += 719468;
+  era = (z >= 0 ? z : z - 146096) / 146097;
+  doe = (unsigned)(z - era * 146097);
+  yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+  y = (int64_t)yoe + era * 400;
+  doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+  mp = (5u * doy + 2u) / 153u;
+  *day = (int)(doy - (153u * mp + 2u) / 5u + 1u);
+  *month = (int)(mp < 10u ? mp + 3u : mp - 9u);
+  y += (*month <= 2);
+  *year = (int)y;
+}
+
+size_t gcert_der_time_write(int64_t unix_time,
+    unsigned char out[GCERT_DER_TIME_MAX]) {
+  int64_t days;
+  int64_t rem;
+  int year;
+  int month;
+  int day;
+  unsigned char * text = out + 2;
+  size_t n;
+
+  days = unix_time / 86400;
+  rem = unix_time % 86400;
+  if (rem < 0) {
+    rem += 86400;
+    days -= 1;
+  }
+  /* Far outside what a year of four digits holds, before the arithmetic on
+   * the year can overflow. */
+  if (days < -1000000 || days > 4000000) {
+    return 0;
+  }
+  civil_from_days(days, &year, &month, &day);
+  if (year < 1950 || year > 9999) {
+    return 0;
+  }
+  if (year <= 2049) {
+    out[0] = 0x17;
+    two_digits(text, year % 100);
+    n = 2;
+  } else {
+    out[0] = 0x18;
+    two_digits(text, year / 100);
+    two_digits(text + 2, year % 100);
+    n = 4;
+  }
+  two_digits(text + n, month);
+  two_digits(text + n + 2, day);
+  two_digits(text + n + 4, (int)(rem / 3600));
+  two_digits(text + n + 6, (int)((rem % 3600) / 60));
+  two_digits(text + n + 8, (int)(rem % 60));
+  text[n + 10] = 'Z';
+  out[1] = (unsigned char)(n + 11u);
+  return n + 13u;
+}

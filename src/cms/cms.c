@@ -31,6 +31,7 @@
 #include "../ber/ber_int.h"
 #include "../core/allocator_int.h"
 #include "../der/der_int.h"
+#include "cms_int.h"
 
 #include <string.h>
 
@@ -433,12 +434,14 @@ static size_t single_type(const unsigned char * oid, size_t oid_len) {
  * value: there is none to prefer. */
 static GCERT_Result known_attributes(Parse * p, GCERT_CmsSigner * s) {
   Known known[SINGLE_COUNT];
+  Known archival;
   GCERT_Ber set;
   GCERT_BerCursor c;
   GCERT_Result result;
   size_t i;
 
   memset(known, 0, sizeof known);
+  memset(&archival, 0, sizeof archival);
   result = gcert_ber_read(&p->ber, s->signed_input, s->signed_input_len, 1, &set);
   if (result != GCERT_OK) {
     return result;
@@ -467,7 +470,12 @@ static GCERT_Result known_attributes(Parse * p, GCERT_CmsSigner * s) {
       s->faults |= GCERT_CMS_FAULT_MISPLACED_ATTRIBUTE;
     }
     i = single_type(oid, oid_len);
-    if (i < SINGLE_COUNT) {
+    if (gcert_cms_oid_is(oid, oid_len, gcert_cms_oid_revocation_archival)) {
+      result = known_read(p, &inner, &archival);
+      if (result != GCERT_OK) {
+        return result;
+      }
+    } else if (i < SINGLE_COUNT) {
       result = known_read(p, &inner, &known[i]);
       if (result != GCERT_OK) {
         return result;
@@ -483,6 +491,13 @@ static GCERT_Result known_attributes(Parse * p, GCERT_CmsSigner * s) {
             !is(&k->value, GCERT_DER_UNIVERSAL, 1, SEQUENCE))) {
       s->faults |= GCERT_CMS_FAULT_BAD_ATTRIBUTE_VALUE;
     }
+  }
+  /* Not a fault of the signer's: nothing about the signature turns on it. */
+  if (archival.seen == 1 && !archival.bad) {
+    s->revocation_archival = archival.value.start;
+    s->revocation_archival_len = archival.value.total_len;
+  } else {
+    s->revocation_archival_bad = archival.seen != 0;
   }
   if (known[TYPE_CONTENT].seen == 0) {
     s->faults |= GCERT_CMS_FAULT_NO_CONTENT_TYPE;

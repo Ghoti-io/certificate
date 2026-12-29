@@ -296,7 +296,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-symbols is right to reject in a shipping library.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-secret check-harden \
 	check-depfiles check-analyzer check-foundation check-fixture-options check-lifetime-anchors check-fuzz-ub check-sanitizer-build \
-	check-ct examples check-example-pkcs8
+	check-ct examples check-example-pkcs8 check-example-cms
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1 --suppressions=tests/valgrind.supp
 
@@ -428,7 +428,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(CERTLIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing
-.PHONY: check-lifetime-anchors check-container-lifetime check-ct check-example-pkcs8 check-secret check-foundation check-fixture-options check-fuzz-ub check-harden check-depfiles check-sanitizer-build test-tsan
+.PHONY: check-lifetime-anchors check-container-lifetime check-ct check-example-pkcs8 check-example-cms check-secret check-foundation check-fixture-options check-fuzz-ub check-harden check-depfiles check-sanitizer-build test-tsan
 .PHONY: check-analyzer analyze
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -629,6 +629,25 @@ ifeq ($(OS_NAME), Linux)
 	printf 'check-example-pkcs8: keys are written for their owner, and bad hex is refused\n'
 else
 	@printf 'check-example-pkcs8: SKIPPED (Linux only)\n'
+endif
+
+# What the cms example's exit status promises: success only for a signature
+# that verifies over intact content with nothing weak about it.
+EXAMPLE_CMS := $(APP_DIR)/examples/cms$(EXE_EXTENSION)
+
+check-example-cms: $(EXAMPLE_CMS)
+ifeq ($(OS_NAME), Linux)
+	@run() { LD_LIBRARY_PATH="$(TEST_LD_PATH)" $(EXAMPLE_CMS) verify "tests/data/cms/$$1" >/dev/null 2>&1; }; \
+	run attached.der || { \
+		printf 'check-example-cms: a good signature was not accepted\n' >&2; exit 1; }; \
+	for weak in md5.der ecsha1.der rsa1024.der bundle.der; do \
+		status=0; run $$weak || status=$$?; \
+		[ $$status = 1 ] || { \
+			printf 'check-example-cms: exit %s for %s, not 1\n' "$$status" "$$weak" >&2; exit 1; }; \
+	done; \
+	printf 'check-example-cms: weak and unsigned messages do not exit 0\n'
+else
+	@printf 'check-example-cms: SKIPPED (Linux only)\n'
 endif
 
 check-secret: ## Fail if src/, include/ or examples/ call a variable-time compare, a userspace generator or an output function

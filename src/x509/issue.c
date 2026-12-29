@@ -27,6 +27,7 @@
 
 #include <ghoti.io/certificate/macros.h>
 #include "../core/sec_result.h"
+#include "../der/der_int.h"
 #include "../pqsig/pqsig_int.h"
 #include "signed.h"
 
@@ -140,76 +141,15 @@ static void add_uint(Buf * o, const unsigned char * be, size_t n) {
   add_tlv(o, 0x02, be + i, n - i);
 }
 
-static void two_digits(unsigned char * p, int v) {
-  p[0] = (unsigned char)('0' + v / 10);
-  p[1] = (unsigned char)('0' + v % 10);
-}
-
-static void civil_from_days(int64_t z, int * year, int * month, int * day) {
-  int64_t era;
-  unsigned doe;
-  unsigned yoe;
-  unsigned doy;
-  unsigned mp;
-  int64_t y;
-
-  z += 719468;
-  era = (z >= 0 ? z : z - 146096) / 146097;
-  doe = (unsigned)(z - era * 146097);
-  yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-  y = (int64_t)yoe + era * 400;
-  doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-  mp = (5u * doy + 2u) / 153u;
-  *day = (int)(doy - (153u * mp + 2u) / 5u + 1u);
-  *month = (int)(mp < 10u ? mp + 3u : mp - 9u);
-  y += (*month <= 2);
-  *year = (int)y;
-}
-
 static void add_time(Buf * o, int64_t unix_time) {
-  int64_t days;
-  int64_t rem;
-  int year;
-  int month;
-  int day;
-  int hour;
-  int minute;
-  int second;
-  unsigned char text[16];
-  size_t n;
-  unsigned char tag;
+  unsigned char time[GCERT_DER_TIME_MAX];
+  size_t n = gcert_der_time_write(unix_time, time);
 
-  days = unix_time / 86400;
-  rem = unix_time % 86400;
-  if (rem < 0) {
-    rem += 86400;
-    days -= 1;
-  }
-  civil_from_days(days, &year, &month, &day);
-  hour = (int)(rem / 3600);
-  minute = (int)((rem % 3600) / 60);
-  second = (int)(rem % 60);
-  if (year < 1950 || year > 9999) {
+  if (n == 0) {
     o->bad = 1;
     return;
   }
-  if (year <= 2049) {
-    tag = 0x17;
-    two_digits(text, year % 100);
-    n = 2;
-  } else {
-    tag = 0x18;
-    two_digits(text, year / 100);
-    two_digits(text + 2, year % 100);
-    n = 4;
-  }
-  two_digits(text + n, month);
-  two_digits(text + n + 2, day);
-  two_digits(text + n + 4, hour);
-  two_digits(text + n + 6, minute);
-  two_digits(text + n + 8, second);
-  text[n + 10] = 'Z';
-  add_tlv(o, tag, text, n + 11u);
+  add(o, time, n);
 }
 
 static void add_oid(Buf * o, const unsigned char * oid, size_t n) {

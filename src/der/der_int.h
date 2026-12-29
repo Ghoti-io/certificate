@@ -75,4 +75,16 @@ GCERT_Result gcert_der_set_sorted(const GCERT_Der * v);
 
 GCERT_Result gcert_der_time(const GCERT_Der * v, int64_t * unix_time);
 
+/** The most ::gcert_der_time_write writes. */
+#define GCERT_DER_TIME_MAX 17u
+
+/**
+ * Write @p unix_time as the Time of RFC 5280 4.1.2.5: a UTCTime from 1950
+ * through 2049 and a GeneralizedTime from 2050 through 9999, tag and length
+ * included. The number of octets written, or 0 for a time outside 1950 to
+ * 9999.
+ */
+size_t gcert_der_time_write(int64_t unix_time,
+    unsigned char out[GCERT_DER_TIME_MAX]);
+
 #endif /* GHOTI_IO_GCERT_DER_INT_H */

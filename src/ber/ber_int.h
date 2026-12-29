@@ -112,6 +112,13 @@ GCERT_Result gcert_ber_next(GCERT_BerContext * context, GCERT_BerCursor * cursor
 GCERT_Result gcert_ber_string(GCERT_BerContext * context, const GCERT_Ber * value,
     unsigned char * out, size_t cap, size_t * out_len);
 
+/**
+ * Put the values that lie end to end in @p p, each well formed, into the order
+ * of a SET OF (X.690 11.6). ::GCERT_ERR_OOM leaves them as they were.
+ */
+GCERT_Result gcert_ber_sort(const GCERT_Allocator * allocator,
+    unsigned char * p, size_t len);
+
 /** Encode @p value as a SET OF, whatever its tag: see ::gcert_ber_to_der. */
 #define GCERT_BER_AS_SET 1u
 

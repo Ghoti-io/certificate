@@ -24,7 +24,10 @@
  *
  * Beyond running them, it traps when what was accepted does not stay
  * accepted: the message read again from the bytes it was measured to take,
- * and the DER written of a BER value, which must be its own DER form.
+ * and the DER written of a BER value, which must be its own DER form. Every
+ * signer is verified, where a signature that is said to verify must have no
+ * problem against it, and an unsigned attribute is added, after which as many
+ * signatures must verify as did before.
  */
 
 #include <cstddef>
@@ -128,6 +131,79 @@ static void rewrite(const uint8_t * data, size_t size) {
   gcert_wiped_free(gcert_allocator_default(), der);
 }
 
+/* Verify the first few signers, with and without content, and walk what is
+ * carried for later. Returns how many signatures verify. */
+static size_t verify_all(const GCERT_Cms * cms) {
+  const GCERT_CmsSignedData * d = gcert_cms_signed_data(cms);
+  GCERT_CmsVerifyInput input;
+  size_t good = 0;
+
+  std::memset(&input, 0, sizeof input);
+  if (d->detached) {
+    input.content = "content";
+    input.content_len = 7;
+  }
+  for (size_t i = 0; i < d->signer_count && i < 4; i++) {
+    GCERT_CmsSignerReport r;
+    REQUIRE(gcert_cms_verify_signer(cms, i, &input, &r) == GCERT_OK);
+    touch(r.certificate, r.certificate_len);
+    if (r.signature == GCERT_CMS_SIGNATURE_VERIFIES) {
+      REQUIRE(r.problems == 0 ||
+          r.problems == GCERT_CMS_PROBLEM_CONTENT_MISSING);
+      REQUIRE(r.certificate != nullptr && d->signers[i].faults == 0);
+      good++;
+    }
+    if (r.integrity == GCERT_CMS_INTEGRITY_INTACT) {
+      REQUIRE(d->signers[i].signed_attribute_count != 0 ||
+          r.signature == GCERT_CMS_SIGNATURE_VERIFIES);
+    }
+    size_t cursor = 0;
+    const GCERT_CmsAttribute * stamp = nullptr;
+    while (gcert_cms_signature_timestamp_next(&d->signers[i], &cursor,
+               &stamp) == GCERT_OK) {
+      touch(stamp->type, stamp->type_len);
+    }
+    cursor = 0;
+    GCERT_CmsRevocation revocation;
+    while (gcert_cms_archived_revocation_next(&d->signers[i], &cursor,
+               &revocation) == GCERT_OK) {
+      touch(revocation.value, revocation.value_len);
+      touch(revocation.format, revocation.format_len);
+    }
+  }
+  return good;
+}
+
+static void add_attribute(const uint8_t * data, size_t size,
+    const GCERT_Cms * cms, size_t good, const GCERT_Limits * limits) {
+  static const unsigned char type[] = {0x2a, 0x03};
+  static const unsigned char value[] = {0x02, 0x01, 0x07};
+  const GCERT_CmsSignedData * d = gcert_cms_signed_data(cms);
+  GCERT_CmsNewAttribute attribute = {type, sizeof type, value, sizeof value};
+  unsigned char * out = nullptr;
+  size_t n = 0;
+  GCERT_Cms * after = nullptr;
+
+  if (d->signer_count == 0 || d->signer_count > 4) {
+    return;
+  }
+  GCERT_Result result = gcert_cms_add_unsigned_attribute(nullptr, data, size,
+      0, &attribute, limits, &out, &n);
+  if (result != GCERT_OK) {
+    REQUIRE(result == GCERT_ERR_UNSUPPORTED || result == GCERT_ERR_LIMIT ||
+        result == GCERT_ERR_CORRUPT);
+    return;
+  }
+  GCERT_Limits wider = *limits;
+  wider.max_cms_elements = limits->max_cms_elements * 2u;
+  wider.max_cms_entries = limits->max_cms_entries * 2u;
+  REQUIRE(gcert_cms_parse(nullptr, out, n, 0, &wider, &after) == GCERT_OK);
+  REQUIRE(gcert_cms_signed_data(after)->signer_count == d->signer_count);
+  REQUIRE(verify_all(after) == good);
+  gcert_cms_free(after);
+  gcert_cms_encoding_free(nullptr, out);
+}
+
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   GCERT_Limits limits;
   GCERT_Cms * cms = nullptr;
@@ -162,6 +238,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   REQUIRE(e->revocation_count == d->revocation_count);
   REQUIRE(e->content_len == d->content_len);
   gcert_cms_free(again);
+  add_attribute(data, size, cms, verify_all(cms), &limits);
   gcert_cms_free(cms);
   return 0;
 }

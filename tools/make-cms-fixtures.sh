@@ -15,6 +15,8 @@
 #                      encoding cuts it into several segments
 #   ca.der, rsa.der, p256.der, ed25519.der   the certificates (no keys are kept)
 #   crl.der            a CRL from that CA
+#   serialc8.der       a certificate whose serial number is 200, one octet with
+#                      its high bit set behind a zero
 #   <name>.der         DER messages; <name>.ber the streamed ones, which have
 #                      indefinite lengths and carry the content
 #
@@ -97,5 +99,21 @@ default_crl_days=36500
 CNF
 q openssl ca -config ca.cnf -gencrl -keyfile ca.key -cert ca.pem -out crl.pem
 q openssl crl -in crl.pem -outform DER -out "$OUT/crl.der"
+q openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout serial.key -subj "/O=Ghoti.io/CN=serial 200" -set_serial 200 \
+  -days 36500 -outform DER -out "$OUT/serialc8.der"
 q openssl crl2pkcs7 -in crl.pem -certfile ca.pem -certfile rsa.pem \
   -outform DER -out "$OUT/bundle.der"
+
+# What a verifier has to read and no signer should make now, and the
+# post-quantum signatures. OpenSSL has no default digest for the latter.
+leaf rsa1024 -algorithm RSA -pkeyopt rsa_keygen_bits:1024
+sign rsa1024.der -signer rsa1024.pem -inkey rsa1024.key -nodetach -md sha1
+sign md5.der "${RSA[@]}" -nodetach -md md5
+sign ecsha1.der "${EC[@]}" -nodetach -md sha1
+leaf mldsa -algorithm ML-DSA-65
+sign mldsa.der -signer mldsa.pem -inkey mldsa.key -nodetach -md sha512
+leaf slhsha2 -algorithm SLH-DSA-SHA2-128f
+sign slhsha2.der -signer slhsha2.pem -inkey slhsha2.key -nodetach -md sha256
+leaf slhshake -algorithm SLH-DSA-SHAKE-128f
+sign slhshake.der -signer slhshake.pem -inkey slhshake.key -nodetach -md sha512

@@ -21,7 +21,8 @@
 /**
  * @file
  *
- * List what a CMS SignedData message holds, and take parts of it out.
+ * List what a CMS SignedData message holds, take parts of it out, verify its
+ * signers and make one.
  *
  *   cms show <file>          print the message's parts
  *   cms extract <file> <dir> also write them as files in the directory:
@@ -30,20 +31,44 @@
  *                            encoding of the signed attributes),
  *                            signerN.received (them as they arrived) and
  *                            signerN.digest (the message-digest attribute)
+ *   cms verify <file> [--content <file>] [--anchors <pem>]
+ *                            the three answers for every signer: whether the
+ *                            content is what was signed, whether the signature
+ *                            verifies, and, with anchors, whether the signer's
+ *                            certificate has a path to one of them now. The
+ *                            exit status is 0 when every signer's content is
+ *                            intact and signature verifies with no weakness
+ *                            (MD5, SHA-1, a short RSA key and the like), and,
+ *                            with anchors, every certificate has a path.
+ *                            Without anchors nothing is said about who the
+ *                            signer is
+ *   cms sign <certificate.der> <key.pem> <content> <out> [option...]
+ *                            sign as CAdES-B-B asks: a signing time and a
+ *                            signing certificate attribute. The options are
+ *                            detached, pss, key-id and no-attributes
+ *   cms attach <file> <signer> <token> <out>
+ *                            add a time-stamp token, made elsewhere, to a
+ *                            signer as its signature-time-stamp attribute
  *
  * The file is BER or DER, and may be followed by zero padding, as the value of
- * a signature in a PDF file is. Nothing is verified.
+ * a signature in a PDF file is. show and extract verify nothing. Revocation
+ * is not looked at here; see gcert_revocation_check_path.
  */
 
 #include <ghoti.io/certificate/macros.h>
 
+#include <ghoti.io/certificate/chain.h>
 #include <ghoti.io/certificate/cms.h>
+#include <ghoti.io/certificate/trust.h>
+#include <ghoti.io/security/secret.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define FILE_MAX (8u * 1024u * 1024u)
+#define POOL_MAX 32u
 
 static void hex(const char * name, const unsigned char * p, size_t n) {
   size_t i;
@@ -171,22 +196,305 @@ static int report(const GCERT_CmsSignedData * data, const char * dir) {
   return ok;
 }
 
+/* The whole of a file, in memory the caller frees; NULL when it cannot be
+ * read or is larger than FILE_MAX. */
+static unsigned char * slurp(const char * path, size_t * n) {
+  unsigned char * bytes = (unsigned char *)malloc(FILE_MAX);
+  FILE * in = bytes != NULL ? fopen(path, "rb") : NULL;
+
+  *n = 0;
+  if (in == NULL) {
+    free(bytes);
+    return NULL;
+  }
+  *n = fread(bytes, 1, FILE_MAX, in);
+  if (ferror(in) || !feof(in)) {
+    free(bytes);
+    bytes = NULL;
+  }
+  (void)fclose(in);
+  return bytes;
+}
+
+static const char * integrity_name(GCERT_CmsIntegrity i) {
+  return i == GCERT_CMS_INTEGRITY_INTACT ? "intact"
+      : i == GCERT_CMS_INTEGRITY_ALTERED ? "altered" : "not-checkable";
+}
+
+static const char * signature_name(GCERT_CmsSignature s) {
+  return s == GCERT_CMS_SIGNATURE_VERIFIES ? "verifies"
+      : s == GCERT_CMS_SIGNATURE_FAILS ? "fails"
+      : s == GCERT_CMS_SIGNATURE_UNSUPPORTED ? "unsupported" : "not-checked";
+}
+
+/* The third answer: a path from the signer's certificate to an anchor, through
+ * the certificates the message carries. */
+static int trusted(const GCERT_TrustStore * store,
+    const GCERT_CmsSignedData * data, const GCERT_CmsSignerReport * found) {
+  const void * pool[POOL_MAX];
+  size_t lens[POOL_MAX];
+  size_t count = 0;
+  size_t i;
+  GCERT_Chain chain;
+
+  if (found->certificate == NULL) {
+    return 0;
+  }
+  for (i = 0; i < data->certificate_count && count < POOL_MAX; i++) {
+    if (data->certificates[i].kind == GCERT_CMS_CERTIFICATE) {
+      pool[count] = data->certificates[i].encoding;
+      lens[count] = data->certificates[i].encoding_len;
+      count++;
+    }
+  }
+  return gcert_chain_build(store, found->certificate, found->certificate_len,
+      pool, lens, count, (int64_t)time(NULL), 0, NULL, &chain) == GCERT_OK;
+}
+
+static int verify(const GCERT_Cms * cms, const char * content_path,
+    const char * anchors) {
+  const GCERT_CmsSignedData * data = gcert_cms_signed_data(cms);
+  GCERT_CmsVerifyInput input;
+  GCERT_TrustStore * store = NULL;
+  unsigned char * content = NULL;
+  size_t i;
+  int status = 0;
+
+  memset(&input, 0, sizeof input);
+  if (content_path != NULL) {
+    content = slurp(content_path, &input.content_len);
+    if (content == NULL) {
+      /* check-secret: allow printf -- parts of a public message, never a private key */
+      fprintf(stderr, "cms: cannot read %s\n", content_path);
+      return 2;
+    }
+    input.content = content;
+  }
+  if (anchors != NULL &&
+      (gcert_trust_new(NULL, NULL, &store) != GCERT_OK ||
+          gcert_trust_add_file(store, anchors, NULL, NULL) != GCERT_OK)) {
+    /* check-secret: allow printf -- parts of a public message, never a private key */
+    fprintf(stderr, "cms: no trust anchors in %s\n", anchors);
+    gcert_trust_free(store);
+    free(content);
+    return 2;
+  }
+  /* A message with no signer verifies nothing, and says so. */
+  if (data->signer_count == 0) {
+    /* check-secret: allow printf -- parts of a public message, never a private key */
+    printf("no signers\n");
+    status = 1;
+  }
+  for (i = 0; i < data->signer_count; i++) {
+    GCERT_CmsSignerReport found;
+    size_t cursor = 0;
+    size_t stamps = 0;
+    const GCERT_CmsAttribute * stamp = NULL;
+
+    if (gcert_cms_verify_signer(cms, i, &input, &found) != GCERT_OK) {
+      status = 2;
+      break;
+    }
+    while (gcert_cms_signature_timestamp_next(&data->signers[i], &cursor,
+               &stamp) == GCERT_OK) {
+      stamps++;
+    }
+    /* check-secret: allow printf -- a verdict on a public message */
+    printf("signer %zu integrity %s signature %s problems %x weaknesses %x "
+        "notes %x time-stamps %zu\n", i, integrity_name(found.integrity),
+        signature_name(found.signature), found.problems, found.weaknesses,
+        found.notes, stamps);
+    if (found.integrity != GCERT_CMS_INTEGRITY_INTACT ||
+        found.signature != GCERT_CMS_SIGNATURE_VERIFIES ||
+        found.weaknesses != 0) {
+      status = 1;
+    }
+    if (found.weaknesses != 0) {
+      /* check-secret: allow printf -- a verdict on a public message */
+      printf("signer %zu weak: the signature does not count as proof\n", i);
+    }
+    if (store != NULL) {
+      int ok = trusted(store, data, &found);
+      /* check-secret: allow printf -- a verdict on a public message */
+      printf("signer %zu trust %s\n", i, ok ? "path-found" : "no-path");
+      status |= !ok;
+    } else {
+      /* check-secret: allow printf -- a verdict on a public message */
+      printf("signer %zu trust not-checked\n", i);
+    }
+  }
+  gcert_trust_free(store);
+  free(content);
+  return status;
+}
+
+static int write_file(const char * path, const unsigned char * p, size_t n) {
+  FILE * file = fopen(path, "wb");
+  int ok;
+
+  if (file == NULL) {
+    return 0;
+  }
+  /* check-secret: allow write -- a signed message, which is public */
+  ok = fwrite(p, 1, n, file) == n;
+  return fclose(file) == 0 && ok;
+}
+
+/* id-aa-signatureTimeStampToken, 1.2.840.113549.1.9.16.2.14. */
+static const unsigned char kTimeStamp[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x02, 0x0e};
+
+static int attach(char ** argv) {
+  GCERT_CmsNewAttribute attribute;
+  unsigned char * message;
+  unsigned char * token;
+  unsigned char * out = NULL;
+  size_t message_len = 0;
+  size_t out_len = 0;
+  GCERT_Result result = GCERT_ERR_IO;
+
+  memset(&attribute, 0, sizeof attribute);
+  message = slurp(argv[0], &message_len);
+  token = slurp(argv[2], &attribute.value_len);
+  if (message != NULL && token != NULL) {
+    attribute.type = kTimeStamp;
+    attribute.type_len = sizeof kTimeStamp;
+    attribute.value = token;
+    result = gcert_cms_add_unsigned_attribute(NULL, message, message_len,
+        (size_t)strtoul(argv[1], NULL, 10), &attribute, NULL, &out, &out_len);
+  }
+  if (result == GCERT_OK && !write_file(argv[3], out, out_len)) {
+    result = GCERT_ERR_IO;
+  }
+  if (result != GCERT_OK) {
+    /* check-secret: allow printf -- a result name */
+    fprintf(stderr, "cms: %s\n", gcert_result_string(result));
+  }
+  gcert_cms_encoding_free(NULL, out);
+  free(message);
+  free(token);
+  return result == GCERT_OK ? 0 : 1;
+}
+
+static int sign(char ** argv, int detached, unsigned flags) {
+  GCERT_CmsNewSigner signer;
+  GCERT_CmsNewMessage message;
+  GCERT_Key * key = NULL;
+  unsigned char * certificate;
+  unsigned char * pem;
+  unsigned char * content;
+  unsigned char * out = NULL;
+  size_t pem_len = 0;
+  size_t out_len = 0;
+  GCERT_Result result = GCERT_ERR_IO;
+
+  memset(&signer, 0, sizeof signer);
+  memset(&message, 0, sizeof message);
+  certificate = slurp(argv[0], &signer.certificate_len);
+  pem = slurp(argv[1], &pem_len);
+  content = slurp(argv[2], &message.content.data_len);
+  if (certificate != NULL && pem != NULL && content != NULL) {
+    result = gcert_key_from_pem(NULL, pem, pem_len, NULL, 0, NULL, &key);
+  }
+  if (result == GCERT_OK) {
+    signer.certificate = certificate;
+    signer.key = key;
+    signer.flags = flags;
+    /* The signing time is a signed attribute, so it goes when they do. */
+    signer.has_signing_time = (flags & GCERT_CMS_SIGN_NO_ATTRIBUTES) == 0;
+    signer.signing_time = (int64_t)time(NULL);
+    message.content.data = content;
+    message.content.detached = detached;
+    message.signers = &signer;
+    message.signer_count = 1;
+    result = gcert_cms_sign(NULL, &message, &out, &out_len);
+  }
+  if (result == GCERT_OK && !write_file(argv[3], out, out_len)) {
+    result = GCERT_ERR_IO;
+  }
+  if (result != GCERT_OK) {
+    /* check-secret: allow printf -- a result name */
+    fprintf(stderr, "cms: %s\n", gcert_result_string(result));
+  }
+  if (pem != NULL) {
+    gsec_wipe(pem, FILE_MAX);
+  }
+  gcert_cms_encoding_free(NULL, out);
+  gcert_key_free(key);
+  free(pem);
+  free(certificate);
+  free(content);
+  return result == GCERT_OK ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
   static unsigned char file[FILE_MAX];
   GCERT_Cms * cms = NULL;
   const char * dir = NULL;
+  const char * content_path = NULL;
+  const char * anchors = NULL;
+  int checking = 0;
   GCERT_Result result;
   size_t n;
   FILE * in;
   int status;
 
   /* check-secret: allow strcmp -- command-line word, never secret */
+  if (argc >= 6 && strcmp(argv[1], "sign") == 0) {
+    int detached = 0;
+    unsigned flags = 0;
+    int i;
+    for (i = 6; i < argc; i++) {
+      /* check-secret: allow strcmp -- command-line word, never secret */
+      if (strcmp(argv[i], "detached") == 0) {
+        detached = 1;
+        /* check-secret: allow strcmp -- command-line word, never secret */
+      } else if (strcmp(argv[i], "pss") == 0) {
+        flags |= GCERT_CMS_SIGN_PSS;
+        /* check-secret: allow strcmp -- command-line word, never secret */
+      } else if (strcmp(argv[i], "key-id") == 0) {
+        flags |= GCERT_CMS_SIGN_BY_KEY_ID;
+        /* check-secret: allow strcmp -- command-line word, never secret */
+      } else if (strcmp(argv[i], "no-attributes") == 0) {
+        flags |= GCERT_CMS_SIGN_NO_ATTRIBUTES;
+      } else {
+        break;
+      }
+    }
+    if (i == argc) {
+      return sign(argv + 2, detached, flags);
+    }
+  }
+  /* check-secret: allow strcmp -- command-line word, never secret */
+  if (argc == 6 && strcmp(argv[1], "attach") == 0) {
+    return attach(argv + 2);
+  }
+  /* check-secret: allow strcmp -- command-line word, never secret */
+  if (argc >= 3 && strcmp(argv[1], "verify") == 0) {
+    int i;
+    for (i = 3; i + 1 < argc; i += 2) {
+      /* check-secret: allow strcmp -- command-line word, never secret */
+      if (strcmp(argv[i], "--content") == 0) {
+        content_path = argv[i + 1];
+        /* check-secret: allow strcmp -- command-line word, never secret */
+      } else if (strcmp(argv[i], "--anchors") == 0) {
+        anchors = argv[i + 1];
+      } else {
+        break;
+      }
+    }
+    checking = i == argc;
+  }
+  /* check-secret: allow strcmp -- command-line word, never secret */
   if (argc == 4 && strcmp(argv[1], "extract") == 0) {
     dir = argv[3];
   /* check-secret: allow strcmp -- command-line word, never secret */
-  } else if (argc != 3 || strcmp(argv[1], "show") != 0) {
-    /* check-secret: allow printf -- parts of a public message, never a private key */
-    fprintf(stderr, "usage: cms show <file> | cms extract <file> <dir>\n");
+  } else if (!checking && (argc != 3 || strcmp(argv[1], "show") != 0)) {
+    /* check-secret: allow printf -- the usage line */
+    fprintf(stderr, "usage: cms show <file> | cms extract <file> <dir>\n"
+        "       cms verify <file> [--content <file>] [--anchors <pem>]\n"
+        "       cms sign <certificate.der> <key.pem> <content> <out> [option...]\n"
+        "       cms attach <file> <signer> <token> <out>\n");
     return 2;
   }
   in = fopen(argv[2], "rb");
@@ -203,7 +511,8 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "cms: %s\n", gcert_result_string(result));
     return 1;
   }
-  status = report(gcert_cms_signed_data(cms), dir) ? 0 : 1;
+  status = checking ? verify(cms, content_path, anchors)
+      : report(gcert_cms_signed_data(cms), dir) ? 0 : 1;
   gcert_cms_free(cms);
   return status;
 }

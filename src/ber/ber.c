@@ -355,32 +355,22 @@ static int member_order(const void * a, const void * b) {
   return x->len < y->len ? -1 : x->len > y->len ? 1 : 0;
 }
 
-/* The next of the DER values written between `p` and `end`. */
+/* The length of the whole value at `p`, one of a run of values that have
+ * already been read or were written here. */
 static size_t written_length(const unsigned char * p, size_t n) {
-  unsigned used;
-  unsigned tag_class;
-  unsigned constructed;
-  unsigned number;
-  size_t at;
-  size_t length;
-  unsigned i;
+  GCERT_BerContext context;
+  GCERT_Ber value;
 
-  (void)gcert_der_read_tag(p, n, &used, &tag_class, &constructed, &number);
-  at = used;
-  length = p[at++];
-  if (length >= 128u) {
-    unsigned count = (unsigned)length & 0x7fu;
-    length = 0;
-    for (i = 0; i < count; i++) {
-      length = (length << 8) | p[at++];
-    }
+  context.elements = UINT32_MAX;
+  context.max_depth = UINT32_MAX / 2u;
+  if (gcert_ber_read(&context, p, n, 0, &value) != GCERT_OK) {
+    return n;
   }
-  return at + length;
+  return value.total_len;
 }
 
-/* Put the members written from `from` on into the order of a SET OF. */
-static GCERT_Result sort_members(Writer * w, size_t from) {
-  size_t end = w->at;
+GCERT_Result gcert_ber_sort(const GCERT_Allocator * allocator,
+    unsigned char * p, size_t len) {
   size_t count = 0;
   size_t at;
   size_t i;
@@ -389,8 +379,8 @@ static GCERT_Result sort_members(Writer * w, size_t from) {
   Member * members;
   unsigned char * copy;
 
-  for (at = from; at < end; at += previous.len) {
-    Member m = {w->out + at, written_length(w->out + at, end - at)};
+  for (at = 0; at < len; at += previous.len) {
+    Member m = {p + at, written_length(p + at, len - at)};
     if (count != 0 && member_order(&previous, &m) > 0) {
       sorted = 0;
     }
@@ -400,26 +390,26 @@ static GCERT_Result sort_members(Writer * w, size_t from) {
   if (sorted) {
     return GCERT_OK;
   }
-  members = (Member *)gcert_wiped_calloc(w->allocator, count, sizeof *members);
-  copy = (unsigned char *)gcert_wiped_calloc(w->allocator, end - from, 1);
+  members = (Member *)gcert_wiped_calloc(allocator, count, sizeof *members);
+  copy = (unsigned char *)gcert_wiped_calloc(allocator, len, 1);
   if (members == NULL || copy == NULL) {
-    gcert_wiped_free(w->allocator, members);
-    gcert_wiped_free(w->allocator, copy);
+    gcert_wiped_free(allocator, members);
+    gcert_wiped_free(allocator, copy);
     return GCERT_ERR_OOM;
   }
-  memcpy(copy, w->out + from, end - from);
+  memcpy(copy, p, len);
   for (at = 0, i = 0; i < count; i++) {
     members[i].p = copy + at;
-    members[i].len = written_length(copy + at, end - from - at);
+    members[i].len = written_length(copy + at, len - at);
     at += members[i].len;
   }
   qsort(members, count, sizeof *members, member_order);
-  for (at = from, i = 0; i < count; i++) {
-    memcpy(w->out + at, members[i].p, members[i].len);
+  for (at = 0, i = 0; i < count; i++) {
+    memcpy(p + at, members[i].p, members[i].len);
     at += members[i].len;
   }
-  gcert_wiped_free(w->allocator, members);
-  gcert_wiped_free(w->allocator, copy);
+  gcert_wiped_free(allocator, members);
+  gcert_wiped_free(allocator, copy);
   return GCERT_OK;
 }
 
@@ -539,7 +529,7 @@ static GCERT_Result encode(Writer * w, const GCERT_Ber * value, unsigned flags) 
       }
     }
     if (as_set || (universal && number == UNIVERSAL_SET)) {
-      result = sort_members(w, from);
+      result = gcert_ber_sort(w->allocator, w->out + from, w->at - from);
       if (result != GCERT_OK) {
         return result;
       }

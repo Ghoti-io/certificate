@@ -1541,10 +1541,14 @@ as a SET OF (RFC 5652 5.4), not the `[0]` they are sent under, and that is
 attributes arrived otherwise (BER, or out of order), `signed_attributes_der`
 is 0 and `signed_received` is them as they arrived under the SET tag, because
 some signers sign what they send (OpenSSL 3.5.7's `cms -verify` accepts
-attributes signed out of order). Which of the two to accept is the caller's
-decision; RFC 5652 names the first. A string behind a context tag inside an
+attributes signed out of order). RFC 5652 names the first; which the verifier
+takes is below. A string behind a context tag inside an
 attribute value cannot be known to be one and is left in the form it has.
-Without signed attributes the signature is over the content's octets.
+Without signed attributes the signature is over the content's octets. RFC
+8419 and RFC 9882 allow that form for EdDSA and ML-DSA, and it is read and
+written here; OpenSSL 3.5.7's `cms` command neither writes nor verifies it for
+a key that takes no digest first, so a message meant for it keeps its
+attributes.
 
 **Padding.** A signature in a PDF file is a field of fixed size, filled out
 with zero bytes. `GCERT_CMS_ZERO_PADDED` accepts them, and only zeros;
@@ -1578,9 +1582,124 @@ attribute allowed once, a value of the wrong shape, an attribute in the wrong
 one of the two sets, a version that does not match the signer identifier) rather than refusing the message,
 so that a verifier can say why it refuses one signer and go on to the next.
 Certificates and CRLs are handed over as encoded and are not parsed here.
-Verifying a signature, matching a signer to a certificate, and building a path
-are not done by these calls. `examples/cms.c` lists a message and takes it
-apart.
+`examples/cms.c` lists a message, takes it apart, verifies it and makes one;
+its `verify` exits 0 only when every signature verifies over intact content
+with no weakness, and says when trust was not looked at.
+
+### Verifying a signer
+
+`gcert_cms_verify_signer` answers for one signer, and there is no call that
+answers for a whole message: whether all signers must be good, or one, is the
+caller's policy. It gives two answers and leaves the third to the path check.
+
+- **Integrity** (`intact`, `altered`, `not checkable`): the content against
+  the signed message-digest attribute. Without signed attributes there is no
+  digest to compare, and the content is intact only when the signature over it
+  verifies.
+- **Signature** (`verifies`, `fails`, `unsupported`, `not checked`): the
+  signature with the certificate the signer names. `fails` includes the rules
+  that make a signature invalid; `unsupported` says nothing about it.
+- **Trust** is `gcert_chain_build` on the certificate reported, which the
+  caller runs with the anchors, time and purpose it chooses, and revocation
+  after it.
+
+`verifies` alone never means that the caller's content was signed: with
+signed attributes the signature is over them, and verifies whatever the
+content is, or with none given. Ask for `intact` too. Content or a content
+digest the caller gave that cannot be what is asked about, because the
+message carries its own content or the digest is under another algorithm, is
+not passed over: the integrity is `not checkable` and the signature
+`not checked`, so that a good signature of the message is never read as one
+of the caller's file.
+
+Every doubt is a bit in the report, and none is settled in silence.
+
+**Weak is not failed.** MD5, SHA-1 and RSA under 2048 bits verify, so that an
+old signature can be told from a forged one, and are reported in
+`weaknesses`. The path check still refuses them in a certificate chain. ECDSA
+with MD5 is not an algorithm and is `unsupported`.
+
+**The certificate.** RFC 5652 names it by issuer and serial number or by key
+identifier, and neither is unique by construction. When different
+certificates match, a signingCertificate attribute that names exactly one of
+them decides, and otherwise nothing is checked (`ambiguous`): the caller says
+which in `signer_certificate`. Trying each until one verifies would let
+whoever can add a certificate to a message choose among keys.
+
+**Signing certificate (RFC 5035).** The first certificate identifier of each
+attribute present must be the certificate used, by its hash and, when given,
+its issuer and serial number. A hash this library does not compute is
+`unsupported`: the binding cannot be checked. Further identifiers restrict the
+certificates a path may use; they are counted, and the path check does not
+apply them.
+
+**CMSAlgorithmProtection (RFC 6211)** must hold the SignerInfo's two
+algorithms. Absent and NULL parameters are the same, and so are RSASSA-PSS
+defaults whether written or not.
+
+**Algorithms that disagree fail.** A signature algorithm that names a digest
+must name digestAlgorithm's (RFC 5754), an RSASSA-PSS hash likewise (RFC
+4056), and Ed25519 requires SHA-512 (RFC 8419). For ML-DSA and SLH-DSA with
+signed attributes, a digest shorter than the key's level is reported as a
+weakness, not refused: RFC 9882 lets a verifier choose.
+
+**Attributes out of DER order.** RFC 5652 5.3 requires DER and 5.4 computes
+the signature over it, so that is tried first. When it fails and the
+attributes did not arrive as DER, the received form is tried, and success is
+marked `GCERT_CMS_NOTE_SIGNED_AS_SENT`. Both forms hold the same attributes,
+so the second accepts nothing a signer did not sign; it is taken because
+signatures made that way exist and OpenSSL accepts them.
+`GCERT_CMS_VERIFY_STRICT_DER` turns it off.
+
+**What one call costs.** The signed attributes are read once, and each
+certificate offered is parsed once, compared by serial number and by a digest
+of its issuer's name, and hashed at most twice, so a call is linear in the
+message and the certificates given with it, whatever they repeat. A caller
+that verifies every signer of a message pays that once per signer, and content
+that is not given as a digest is hashed once per signer too: bound
+`signer_count` before looping over a message from a stranger.
+
+**Stripped attributes.** A signature over signed attributes can be presented
+as a signature without them over content that is the attributes' encoding. A
+signer without signed attributes whose content reads as a set of attributes
+with content-type and message-digest is failed for it. The content is read as
+BER, not only DER: a signer whose attributes are not DER signs the octets it
+sends, out of order or with any BER length or string form, and those are what
+would be passed off.
+
+**Not supported**, and reported so: SHA-224, SHA-3 and SHAKE digests
+(`security` offers none; RFC 9814 names SHAKE for the SHAKE sets of SLH-DSA,
+so such a signer's signed attributes cannot be checked when it used it), DSA,
+Ed448, and RSA over 4096 bits. Countersignatures are listed as unsigned
+attributes and not verified. A time-stamp token is found
+(`gcert_cms_signature_timestamp_next`) and not verified; the Adobe
+revocationInfoArchival attribute is read
+(`gcert_cms_archived_revocation_next`) and what it holds is left to the path
+check. The parse notes where that attribute's value is, and the cursor is an
+offset into it, so going through its items is linear in them.
+
+### Building
+
+`gcert_cms_sign` writes DER: detached or attached, any number of signers,
+with a key, a caller's function that signs a digest, or a signature made
+earlier over what `gcert_cms_signed_attributes` returned. The second phase
+keeps no state: the attributes are a function of the content and the signer,
+so they are made again. The attributes are those of CAdES baseline B-B (EN
+319 122-1): content-type, message-digest, signingCertificateV2 without
+issuerSerial, a signing time when the caller gives one (PAdES forbids it), and
+CMSAlgorithmProtection (RFC 8933), which can be left out. MD5 and SHA-1 are
+not signed with, and ML-DSA without signed attributes names SHA-512 (RFC 9882
+3.3). Certificates, CRLs and OCSP responses to be carried have to be DER and
+have to be read as what they are given as, by the parsers the path check
+uses. The finished message is read back and every signer verified
+before it is returned, so a signature that does not match, from a callback or
+a second phase, is an error and not a file.
+
+`gcert_cms_add_unsigned_attribute` adds a time-stamp, say, to a message
+already made. It rewrites the four encodings that enclose the change and
+copies the rest, so the signed attributes keep their octets. Attributes that
+may only be signed are refused, and the value is carried as given, BER
+included.
 
 ## 3. The stack an embedder has to have
 

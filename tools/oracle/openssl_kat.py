@@ -435,6 +435,254 @@ def diff_cms():
         print("cms: %d signatures verified over the reported octets; openssl cms "
               "-verify %s attributes signed out of DER order" % (
                   checked, "accepts" if theirs else "refuses"))
+    return diff_cms_verify(binary)
+
+
+# Keys OpenSSL makes for the verdicts: name, genpkey arguments, the digest
+# `openssl cms -sign` is told (it has none of its own for the last three), and
+# the options this library signs with besides detached and attached.
+CMS_VERDICT_KEYS = (
+    ("rsa", ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], "sha256",
+     ([], ["pss"], ["key-id"], ["no-attributes"])),
+    ("p256", CMS_SIGNERS["p256"][0], "sha256", ([], ["key-id"], ["no-attributes"])),
+    ("p384", ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"], "sha384",
+     ([],)),
+    ("p521", CMS_SIGNERS["p521"][0], "sha512", ([],)),
+    ("ed25519", CMS_SIGNERS["ed25519"][0], "sha512", ([], ["no-attributes"])),
+    ("mldsa44", ["-algorithm", "ML-DSA-44"], "sha512", ([], ["no-attributes"])),
+    ("mldsa87", ["-algorithm", "ML-DSA-87"], "sha512", ([],)),
+    ("slhsha2", ["-algorithm", "SLH-DSA-SHA2-128f"], "sha256", ([],)),
+    ("slhshake", ["-algorithm", "SLH-DSA-SHAKE-128f"], "sha512", ([],)),
+)
+
+
+# The key types of CMS_VERDICT_KEYS whose signature takes no digest first.
+CMS_PURE = ("ed25519", "mldsa44")
+
+
+def diff_cms_verify(binary):
+    """The verdicts, both ways: what OpenSSL signs this library verifies and
+    what this library signs OpenSSL verifies; and what is changed afterwards,
+    both refuse."""
+    made = refused = 0
+    with tempfile.TemporaryDirectory() as scratch:
+        def path(name):
+            return os.path.join(scratch, name)
+
+        message = b"".join(b"line %d of what is signed\n" % i for i in range(400))
+        for name in ("message", "other"):
+            with open(path(name), "wb") as handle:
+                handle.write(message if name == "message"
+                             else message.replace(b"line", b"Line"))
+
+        def ours(signed, content=None):
+            command = [binary, "verify", signed]
+            if content is not None:
+                command += ["--content", path(content)]
+            done = subprocess.run(command, capture_output=True)
+            return done.returncode, done.stdout.decode("ascii", "replace")
+
+        def theirs(signed, anchor, content=None, extra=()):
+            command = ["cms", "-verify", "-binary", "-inform", "DER", "-in",
+                       signed, "-CAfile", anchor, "-purpose", "any", "-out",
+                       path("out")] + list(extra)
+            if content is not None:
+                command += ["-content", path(content)]
+            done = ossl(command, scratch)
+            return done.returncode == 0
+
+        def intact(label, result):
+            code, text = result
+            if code != 0 or "integrity intact signature verifies problems 0 " \
+                    not in text:
+                raise SystemExit("cms %s: this library says %r" % (label, text))
+
+        def not_good(label, result, *words):
+            code, text = result
+            if code == 0 or not all(word in text for word in words):
+                raise SystemExit("cms %s: this library says %r" % (label, text))
+
+        for name, genpkey, digest, options in CMS_VERDICT_KEYS:
+            key, pem, der = (path(name + ".key"), path(name + ".pem"),
+                             path(name + ".der"))
+            must(ossl(["genpkey"] + genpkey + ["-out", key], scratch), "genpkey")
+            must(ossl(["req", "-x509", "-new", "-key", key, "-subj",
+                       "/CN=cms " + name, "-days", "30", "-addext",
+                       "keyUsage=critical,digitalSignature", "-addext",
+                       "basicConstraints=critical,CA:true", "-out", pem],
+                      scratch), "req -x509")
+            to_der(scratch, pem, der)
+
+            # Theirs to ours.
+            for form, args in (("detached", []), ("attached", ["-nodetach"]),
+                               ("streamed", ["-nodetach", "-stream"]),
+                               ("cades", ["-cades", "-nodetach"])):
+                signed = path("theirs.p7")
+                must(ossl(["cms", "-sign", "-binary", "-in", path("message"),
+                           "-outform", "DER", "-out", signed, "-md", digest,
+                           "-signer", pem, "-inkey", key] + args, scratch),
+                     "cms -sign %s %s" % (name, form))
+                intact("%s theirs %s" % (name, form),
+                       ours(signed, None if "-nodetach" in args else "message"))
+                made += 1
+
+            # Ours to theirs.
+            for option in options:
+                for detached in ([], ["detached"]):
+                    label = "%s ours %s" % (name, " ".join(option + detached))
+                    signed = path("ours.p7")
+                    done = subprocess.run(
+                        [binary, "sign", der, key, path("message"), signed]
+                        + option + detached, capture_output=True)
+                    if done.returncode != 0:
+                        raise SystemExit("cms %s: %s" % (label, done.stderr))
+                    content = "message" if detached else None
+                    intact(label, ours(signed, content))
+                    # -cades checks the signing certificate attribute too.
+                    extra = [] if "no-attributes" in option else ["-cades"]
+                    if "key-id" in option:
+                        extra += ["-certfile", pem]
+                    made += 1
+                    # OpenSSL's `cms` command neither signs nor verifies a
+                    # message without signed attributes under a key that
+                    # takes no digest, though RFC 8419 and RFC 9882 allow
+                    # one. The declared difference: it still refuses, and the
+                    # signature is judged over the content itself instead.
+                    if "no-attributes" in option and name in CMS_PURE:
+                        if theirs(signed, pem, content, extra):
+                            raise SystemExit("cms %s: OpenSSL now takes it; "
+                                             "remove the declared difference"
+                                             % label)
+                        parts = tempfile.mkdtemp(dir=scratch, prefix="parts")
+                        must(subprocess.run([binary, "extract", signed, parts],
+                                            capture_output=True), "extract")
+                        public = path(name + ".pub")
+                        must(ossl(["x509", "-in", pem, "-pubkey", "-noout",
+                                   "-out", public], scratch), "x509 -pubkey")
+                        must(ossl(["pkeyutl", "-verify", "-rawin", "-pubin",
+                                   "-inkey", public, "-in", path("message"),
+                                   "-sigfile", os.path.join(
+                                       parts, "signer0.signature")], scratch),
+                             "pkeyutl -verify " + label)
+                        continue
+                    if not theirs(signed, pem, content, extra):
+                        raise SystemExit("cms %s: OpenSSL refuses it" % label)
+                    if content is None and read_bytes(path("out")) != message:
+                        raise SystemExit("cms %s: the content differs" % label)
+
+                    # A time-stamp added afterwards disturbs nothing.
+                    stamped = path("stamped.p7")
+                    with open(path("token"), "wb") as handle:
+                        handle.write(b"\x30\x03\x02\x01\x07")
+                    done = subprocess.run(
+                        [binary, "attach", signed, "0", path("token"), stamped],
+                        capture_output=True)
+                    if done.returncode != 0:
+                        raise SystemExit("cms %s: attach %s" % (label, done.stderr))
+                    intact(label + " stamped", ours(stamped, content))
+                    if "time-stamps 1" not in ours(stamped, content)[1]:
+                        raise SystemExit("cms %s: the time-stamp is lost" % label)
+                    if not theirs(stamped, pem, content, extra):
+                        raise SystemExit("cms %s: OpenSSL refuses it stamped" % label)
+
+                    if detached:
+                        # Other content.
+                        not_good(label + " other content", ours(signed, "other"))
+                        if theirs(signed, pem, "other", extra):
+                            raise SystemExit("cms %s: OpenSSL takes other content" % label)
+                        # One bit of the signature.
+                        parts = tempfile.mkdtemp(dir=scratch, prefix="parts")
+                        must(subprocess.run([binary, "extract", signed, parts],
+                                            capture_output=True), "extract")
+                        signature = read_bytes(os.path.join(parts, "signer0.signature"))
+                        whole = read_bytes(signed)
+                        broken = bytearray(signature)
+                        broken[len(broken) // 2] ^= 4
+                        with open(path("broken.p7"), "wb") as handle:
+                            handle.write(whole.replace(signature, bytes(broken)))
+                        not_good(label + " broken", ours(path("broken.p7"), content),
+                                 "signature fails")
+                        if theirs(path("broken.p7"), pem, content, extra):
+                            raise SystemExit("cms %s: OpenSSL takes a broken signature" % label)
+                        refused += 2
+
+            # Weak digests verify here and are called weak.
+            if name in ("rsa", "p256"):
+                for weak in ("sha1", "md5") if name == "rsa" else ("sha1",):
+                    signed = path("weak.p7")
+                    must(ossl(["cms", "-sign", "-binary", "-in", path("message"),
+                               "-outform", "DER", "-out", signed, "-md", weak,
+                               "-nodetach", "-signer", pem, "-inkey", key],
+                              scratch), "cms -sign " + weak)
+                    # Verifies, and the example exits 1 for the weakness.
+                    code, text = ours(signed)
+                    if code != 1 or "integrity intact signature verifies " \
+                            "problems 0 " not in text:
+                        raise SystemExit("cms %s %s: this library says %r"
+                                         % (name, weak, text))
+                    if "weaknesses 1 " not in text:
+                        raise SystemExit("cms %s %s: not called weak" % (name, weak))
+                    made += 1
+
+        # Parts moved between two messages of one signer over two contents.
+        swapped = []
+        for content in ("message", "other"):
+            signed = path(content + ".p7")
+            must(ossl(["cms", "-sign", "-binary", "-in", path(content),
+                       "-outform", "DER", "-out", signed, "-md", "sha256",
+                       "-signer", path("rsa.pem"), "-inkey", path("rsa.key")],
+                      scratch), "cms -sign")
+            parts = path(content + ".parts")
+            os.mkdir(parts)
+            must(subprocess.run([binary, "extract", signed, parts],
+                                capture_output=True), "extract")
+            swapped.append((read_bytes(signed),
+                            b"\xa0" + read_bytes(parts + "/signer0.input")[1:],
+                            read_bytes(parts + "/signer0.signature")))
+        (first, first_attributes, first_signature) = swapped[0]
+        (_, other_attributes, other_signature) = swapped[1]
+        if len(first_attributes) != len(other_attributes):
+            raise SystemExit("cms: the two attribute sets differ in length")
+        for label, whole, words in (
+                ("attributes swapped",
+                 first.replace(first_attributes, other_attributes),
+                 ("signature fails",)),
+                ("attributes and signature swapped",
+                 first.replace(first_attributes, other_attributes)
+                 .replace(first_signature, other_signature),
+                 ("integrity altered", "signature verifies"))):
+            with open(path("swap.p7"), "wb") as handle:
+                handle.write(whole)
+            not_good(label, ours(path("swap.p7"), "message"), *words)
+            if theirs(path("swap.p7"), path("rsa.pem"), "message"):
+                raise SystemExit("cms %s: OpenSSL takes it" % label)
+            refused += 1
+
+        # The certificate replaced by another of the same key, name and serial:
+        # only the signing certificate attribute can tell.
+        serial = "0x1234"
+        for name, days in (("first", "30"), ("second", "40")):
+            must(ossl(["req", "-x509", "-new", "-key", path("rsa.key"), "-subj",
+                       "/CN=cms twin", "-set_serial", serial, "-days", days,
+                       "-out", path(name + ".pem")], scratch), "req -x509")
+            to_der(scratch, path(name + ".pem"), path(name + ".der"))
+        must(subprocess.run([binary, "sign", path("first.der"), path("rsa.key"),
+                             path("message"), path("twin.p7")],
+                            capture_output=True), "cms sign")
+        intact("twin", ours(path("twin.p7")))
+        whole = read_bytes(path("twin.p7"))
+        first_cert = read_bytes(path("first.der"))
+        second_cert = read_bytes(path("second.der"))
+        if len(first_cert) != len(second_cert) or whole.count(first_cert) != 1:
+            raise SystemExit("cms: cannot put the twin certificate in")
+        with open(path("twinned.p7"), "wb") as handle:
+            handle.write(whole.replace(first_cert, second_cert))
+        not_good("twin", ours(path("twinned.p7")), "signature fails", "problems 800 ")
+        if theirs(path("twinned.p7"), path("second.pem"), None, ["-cades"]):
+            raise SystemExit("cms twin: OpenSSL -cades takes the other certificate")
+        refused += 1
+    print("cms: %d messages verified in both directions' verdicts, %d altered "
+          "ones refused by both" % (made, refused))
     return 0
 
 
