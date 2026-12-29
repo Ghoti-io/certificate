@@ -15,14 +15,14 @@
 
 TEST(Pem, RoundTrip) {
   static const unsigned char raw[] = {0x01, 0x02, 0x03, 0xff};
-  char armour[128];
+  char armor[128];
   unsigned char back[8];
   char label[32];
   size_t n = 0;
 
-  ASSERT_EQ(gcert_pem_encode("CERTIFICATE", raw, sizeof raw, armour,
-      sizeof armour, &n), GCERT_OK);
-  ASSERT_EQ(gcert_pem_decode(armour, n, back, sizeof back, &n, label,
+  ASSERT_EQ(gcert_pem_encode("CERTIFICATE", raw, sizeof raw, armor,
+      sizeof armor, &n), GCERT_OK);
+  ASSERT_EQ(gcert_pem_decode(armor, n, back, sizeof back, &n, label,
       sizeof label), GCERT_OK);
   EXPECT_EQ(n, sizeof raw);
   EXPECT_EQ(std::memcmp(back, raw, sizeof raw), 0);
@@ -56,14 +56,14 @@ int main(int argc, char ** argv) {
 
 namespace {
 
-std::string armour_with(const std::string & label) {
+std::string armor_with(const std::string & label) {
   return "-----BEGIN " + label + "-----\nAQID\n-----END " + label + "-----\n";
 }
 
 }  // namespace
 
 TEST(Pem, TheLabelIsNulTerminated) {
-  const std::string pem = armour_with("CERTIFICATE");
+  const std::string pem = armor_with("CERTIFICATE");
   unsigned char der[8];
   char label[GCERT_PEM_LABEL_MAX + 1u];
   size_t n = 0;
@@ -81,7 +81,7 @@ TEST(Pem, TheLabelIsNulTerminated) {
 }
 
 TEST(Pem, TheLabelCapacityCountsTheNul) {
-  const std::string pem = armour_with("CERTIFICATE");
+  const std::string pem = armor_with("CERTIFICATE");
   unsigned char der[8];
   char label[GCERT_PEM_LABEL_MAX + 1u];
   size_t n = 0;
@@ -96,8 +96,8 @@ TEST(Pem, TheLabelCapacityCountsTheNul) {
 
 TEST(Pem, ALabelOfTheMaximumLengthFitsItsBuffer) {
   const std::string longest(GCERT_PEM_LABEL_MAX, 'A');
-  const std::string pem = armour_with(longest);
-  const std::string too_long = armour_with(longest + "A");
+  const std::string pem = armor_with(longest);
+  const std::string too_long = armor_with(longest + "A");
   unsigned char der[8];
   char label[GCERT_PEM_LABEL_MAX + 1u];
   size_t n = 0;
@@ -121,7 +121,7 @@ TEST(Pem, TheLabelIsWrittenOnlyOnSuccess) {
       &n, label, sizeof label), GCERT_ERR_CORRUPT);
   EXPECT_EQ(label[0], 'X');
   // A body too big for out is a failure too, and leaves the label alone.
-  const std::string pem = armour_with("CERTIFICATE");
+  const std::string pem = armor_with("CERTIFICATE");
   EXPECT_EQ(gcert_pem_decode(pem.data(), pem.size(), der, 1, &n, label,
       sizeof label), GCERT_ERR_LIMIT);
   EXPECT_EQ(label[0], 'X');
@@ -248,7 +248,7 @@ TEST(Pem, TheWalkAnswersEveryDamagedBundleAsRfc7468Reads) {
 /* A block with no END of its own is damaged, whatever its length: one too
  * long for `out` is not reported as a block that a larger buffer would hold. */
 TEST(Pem, ABlockWithoutAnEndIsDamagedHoweverLong) {
-  const std::string text = "-----BEGIN A-----\nAQIDAQIDAQID\n" + armour_with("A");
+  const std::string text = "-----BEGIN A-----\nAQIDAQIDAQID\n" + armor_with("A");
   unsigned char der[4];
   char label[GCERT_PEM_LABEL_MAX + 1u];
   size_t n = 0;

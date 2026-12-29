@@ -54,16 +54,16 @@ GCERT_Result gcert_selftest(void) {
   /* PEM, which has a writer, so its self test is a round trip. */
   {
     static const unsigned char der[] = {0x30, 0x03, 0x02, 0x01, 0x01};
-    unsigned char armour[128];
+    unsigned char armor[128];
     unsigned char back[16];
     char label[GCERT_PEM_LABEL_MAX + 1u];
-    size_t armour_len = 0;
+    size_t armor_len = 0;
     size_t back_len = 0;
 
-    result = gcert_pem_encode("TEST", der, sizeof der, armour, sizeof armour,
-        &armour_len);
+    result = gcert_pem_encode("TEST", der, sizeof der, armor, sizeof armor,
+        &armor_len);
     if (result == GCERT_OK) {
-      result = gcert_pem_decode(armour, armour_len, back, sizeof back,
+      result = gcert_pem_decode(armor, armor_len, back, sizeof back,
           &back_len, label, sizeof label);
     }
     if (result == GCERT_OK && (back_len != sizeof der ||

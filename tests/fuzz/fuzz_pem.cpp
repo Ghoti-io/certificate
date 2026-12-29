@@ -16,7 +16,7 @@
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   unsigned char der[256];
-  char armour[512];
+  char armor[512];
   char label[80];
   size_t n = 0;
   GCERT_Result result;
@@ -29,11 +29,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   if (size > 48) {
     return 0;
   }
-  result = gcert_pem_encode("TEST", data, size, armour, sizeof armour, &n);
+  result = gcert_pem_encode("TEST", data, size, armor, sizeof armor, &n);
   if (result != GCERT_OK) {
     __builtin_trap();
   }
-  result = gcert_pem_decode(armour, n, der, sizeof der, &n, nullptr, 0);
+  result = gcert_pem_decode(armor, n, der, sizeof der, &n, nullptr, 0);
   if (result != GCERT_OK || n != size) {
     __builtin_trap();
   }

@@ -367,7 +367,7 @@ TEST(Negative, DerShapesAStrictReaderRefuses) {
   }
 }
 
-TEST(Negative, PemRefusesWhatIsNotArmour) {
+TEST(Negative, PemRefusesWhatIsNotArmor) {
   auto pem = load("p256-leaf.pem");
   unsigned char out[4096];
   size_t out_len = 0;

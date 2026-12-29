@@ -26,8 +26,6 @@
  * Every exported symbol carries a per-version token so that two versions of
  * this library can be loaded into one process without the dynamic linker
  * binding one caller to the other version's implementation.
- *
- * See CONVENTIONS.md section 4.
  */
 
 #ifndef GHOTI_IO_GCERT_LIBVER_H
