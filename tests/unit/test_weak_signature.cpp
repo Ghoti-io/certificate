@@ -30,6 +30,7 @@
 #include "test_helpers.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -320,6 +321,7 @@ struct PathAnswer {
 struct With {
   int64_t now = kNow;
   const char * pool = nullptr;
+  const char * pool_also = nullptr;
   uint32_t checks = 0;
 };
 
@@ -354,16 +356,20 @@ PathAnswer path_of(const std::string & cert, const std::vector<const char *> & f
   in.fetched_count = answers.size();
   in.policy = &p;
   in.max_revocation_checks = with.checks;
-  std::unique_ptr<Cert> signer;
-  const void * pool[1] = {nullptr};
-  size_t pool_lens[1] = {0};
-  if (with.pool != nullptr) {
-    signer.reset(new Cert(with.pool));
-    pool[0] = signer->der.data();
-    pool_lens[0] = signer->der.size();
-    in.pool = pool;
-    in.pool_lens = pool_lens;
-    in.pool_count = 1;
+  std::vector<std::unique_ptr<Cert>> signers;
+  std::vector<const void *> pool;
+  std::vector<size_t> pool_lens;
+  for (const char * n : {with.pool, with.pool_also}) {
+    if (n != nullptr) {
+      signers.emplace_back(new Cert(n));
+      pool.push_back(signers.back()->der.data());
+      pool_lens.push_back(signers.back()->der.size());
+    }
+  }
+  if (!pool.empty()) {
+    in.pool = pool.data();
+    in.pool_lens = pool_lens.data();
+    in.pool_count = pool.size();
   }
   GCERT_RevocationResult * out = nullptr;
   EXPECT_EQ(gcert_revocation_check_path(&in, with.now, &out), GCERT_OK);
@@ -680,6 +686,126 @@ TEST(WeakSignature, ALiftedHoldThatOnlyWeakEvidenceStatesIsWeak) {
   EXPECT_EQ(r.status, GCERT_OUTCOME_REVOKED);
   EXPECT_EQ(r.weak, 1);
   EXPECT_EQ(r.reason_code, 6);
+}
+
+/* A CRL signer that may not vouch for the certificate may revoke and do nothing
+ * else: what it lists changes neither the reason nor the date the CA gives, on
+ * a fresh list or a stale one. Its signature is not weak. */
+TEST(WeakSignature, ASignerThatMayOnlyRevokeRewritesNoRevocation) {
+  Cert ca("ca");
+  Cert mid("mid");
+  Cert signer("mid-signer");
+  GCERT_RevocationPolicy p = policy(0);
+  const void * pool[2] = {signer.der.data(), mid.der.data()};
+  const size_t pool_lens[2] = {signer.der.size(), mid.der.size()};
+  GCERT_CrlOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.policy = &p;
+  opt.anchor = ca.der.data();
+  opt.anchor_len = ca.der.size();
+  opt.pool = pool;
+  opt.pool_lens = pool_lens;
+  opt.pool_count = 2;
+  With w;
+  w.pool = "mid-signer";
+  w.pool_also = "mid";
+  struct Case {
+    const char * of_ca;
+    const char * of_signer;
+    int reason_code;
+    int weak;
+    int stale;
+  };
+  const Case cases[] = {{"mid-revoked", "mid-signer-hold", 1, 0, 0},
+      {"mid-revoked", "mid-signer-early", 1, 0, 0},
+      {"mid-revoked-old", "mid-signer-hold", 1, 0, 1},
+      {"mid-revoked-old", "mid-signer-early", 1, 0, 1},
+      /* Alone, it revokes, and the result says on what. */
+      {nullptr, "mid-signer-hold", 6, 1, 0}};
+  for (const Case & c : cases) {
+    SCOPED_TRACE(std::string(c.of_ca != nullptr ? c.of_ca : "-") + " " + c.of_signer);
+    std::vector<const char *> names = {"mid-empty", c.of_signer};
+    if (c.of_ca != nullptr) {
+      names.push_back(c.of_ca);
+    }
+    std::vector<std::unique_ptr<List>> lists;
+    std::vector<GCERT_CrlCandidate> cands;
+    std::vector<std::string> files;
+    for (const char * n : names) {
+      lists.emplace_back(new List(n));
+      cands.push_back({&lists.back()->crl, nullptr});
+      files.push_back(std::string(n) + ".crl");
+    }
+    GCERT_Revocation out;
+    ASSERT_EQ(gcert_crl_check(&mid.x, &ca.x, cands.data(), cands.size(), &opt, kNow, &out),
+        GCERT_OK);
+    EXPECT_EQ(out.status, GCERT_REVOCATION_REVOKED) << "reason " << out.reason;
+    EXPECT_EQ(out.reason_code, c.reason_code);
+    EXPECT_EQ(out.weak, c.weak);
+    EXPECT_EQ(out.stale, c.stale);
+    std::vector<const char *> fetched;
+    for (const std::string & f : files) {
+      fetched.push_back(f.c_str());
+    }
+    const PathAnswer a = path_of("mid", fetched, nullptr, 0, w);
+    EXPECT_EQ(a.status, GCERT_OUTCOME_REVOKED) << "reason " << a.reason;
+    EXPECT_EQ(a.reason_code, c.reason_code);
+    EXPECT_EQ(a.weak, c.weak);
+    EXPECT_EQ(a.stale, c.stale);
+  }
+}
+
+/* The store's limit (documentation/design.md): weak entries take room from
+ * each other, and from no strong one. */
+TEST(WeakSignature, InAFullStoreWeakEntriesCompeteOnlyWithEachOther) {
+  GCERT_Limits lim;
+  gcert_limits_default(&lim);
+  lim.max_store_entries = 1;
+  const Bytes loaded = load("good-sha1.ocsp");
+  {
+    Store s(&lim);
+    ASSERT_EQ(gcert_revstore_add_ocsp(s.s, loaded.data(), loaded.size(), GCERT_STORE_LOADED, kNow,
+                  nullptr),
+        GCERT_OK);
+    EXPECT_EQ(path("bad", {"list-sha1.crl"}, s.s).status, GCERT_OUTCOME_REVOKED);
+    EXPECT_EQ(path("bad", {}, s.s).status, GCERT_OUTCOME_UNCHECKED);
+  }
+  {
+    Store s(&lim);
+    ASSERT_EQ(gcert_revstore_add_ocsp(s.s, loaded.data(), loaded.size(), GCERT_STORE_LOADED, kNow,
+                  nullptr),
+        GCERT_OK);
+    EXPECT_EQ(path("bad", {"list-sha256.crl"}, s.s).status, GCERT_OUTCOME_REVOKED);
+    const PathAnswer a = path("bad", {}, s.s);
+    EXPECT_EQ(a.status, GCERT_OUTCOME_REVOKED);
+    EXPECT_EQ(a.weak, 0);
+  }
+}
+
+/* gcert_crl_check verifies each signature once, however many of its readings
+ * look at it: hundreds of lists of each kind would otherwise cost their
+ * product in verifications. Each copy is a list of its own. The strong ones are
+ * the newest, list the certificate and carry damaged signatures, so that every
+ * reading tries them all. */
+TEST(WeakSignature, ManyListsOfBothKindsAreVerifiedOnceEach) {
+  Cert ca("ca");
+  Cert good("good");
+  std::vector<std::unique_ptr<List>> lists;
+  std::vector<GCERT_CrlCandidate> cands;
+  for (int i = 0; i < 800; i++) {
+    lists.emplace_back(new List(i % 2 != 0 ? "empty-sha1" : "newer-sha256"));
+    if (i % 2 == 0) {
+      lists.back()->der.back() ^= 1;
+    }
+    cands.push_back({&lists.back()->crl, nullptr});
+  }
+  GCERT_Revocation out;
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_EQ(gcert_crl_check(&good.x, &ca.x, cands.data(), cands.size(), nullptr, kNow, &out),
+      GCERT_OK);
+  /* A fraction of a second; verifying anew in each reading is ten. */
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
+  EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
 }
 
 /* Weak evidence spends verifications of its own: however few are allowed, it

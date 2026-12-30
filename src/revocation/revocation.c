@@ -400,6 +400,7 @@ typedef struct Ctx {
 typedef struct Gather {
   unsigned mask;              /* reasons_mask */
   int revoked;
+  int weak;                   /* the revoking entry is from what may only revoke */
   int doubted;                /* at depth 1: a list whose signer may only revoke says revoked */
   int stale;                  /* the revoking entry is on a list past its freshness */
   int delta_only;             /* ... on a delta with no complete list in force beside it */
@@ -1491,6 +1492,12 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
   return m->signer_why;
 }
 
+/* May what candidate @p i revokes only be reported when nothing else revokes?
+ * Its signer is not one that may vouch, or its signature is weak. */
+static int may_only_revoke(const Ctx * c, size_t i) {
+  return c->memo[i].signer_any || crl_strength(c->crls[i].crl, &c->p) != SIG_FINE;
+}
+
 /* Take @p hit, an entry of candidate @p i or its delta that revokes, into @p g
  * with the times it stands on: those of @p a, and of @p b when it is not NULL,
  * bounded by @p floor. @p alone: it is on a delta with no complete list in force
@@ -1500,10 +1507,16 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
  * of what its lists revoke. The word of a signer that may only revoke is not
  * enough for that, or whoever holds the key of a certificate that such a list
  * revokes would have a way to be rid of it. It leaves the CRL issuer doubted:
- * what its lists revoke still counts, and they say good of nothing. */
+ * what its lists revoke still counts, and they say good of nothing.
+ *
+ * What may only revoke ranks last whatever it states, so that it changes
+ * neither the reason nor the date another entry gives. */
 static void revoke(Ctx * c, Gather * g, size_t i, int depth, const GCERT_CrlEntry * hit,
     int stale, int alone, const GCERT_Crl * a, const GCERT_Crl * b, int64_t floor) {
-  int cmp = g->revoked ? entry_cmp(hit, stale, alone, &g->entry, g->stale, g->delta_only) : -1;
+  const int weak = may_only_revoke(c, i);
+  int cmp = !g->revoked ? -1
+      : weak != g->weak ? weak - g->weak
+      : entry_cmp(hit, stale, alone, &g->entry, g->stale, g->delta_only);
   int k;
   if (depth != 0 && c->memo[i].signer_weak) {
     g->doubted = 1;
@@ -1514,6 +1527,7 @@ static void revoke(Ctx * c, Gather * g, size_t i, int depth, const GCERT_CrlEntr
   }
   if (cmp < 0) {
     g->revoked = 1;
+    g->weak = weak;
     g->stale = stale;
     g->delta_only = alone;
     g->entry = *hit;
@@ -2033,7 +2047,8 @@ static GCERT_Result points_of(Ctx * c, const GCERT_X509 * cert, Gather * g, Poin
  * check that may verify only so many signatures spends them on what can say
  * good and on what revokes now. Then, unless one of those revoked, the stale,
  * and those no certificate now valid signed, latest first, until one revokes:
- * what an older one adds is only another date. */
+ * what an older one adds is only another date. A revocation by what may only
+ * revoke does not end it: a stale list that states more is still read. */
 static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
     GCERT_Revocation * out, GCERT_RevUnread * left, int * doubted) {
   Gather g;
@@ -2081,9 +2096,9 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
       }
     }
   }
-  if (c->error == GCERT_OK && !g.revoked && nlate != 0) {
+  if (c->error == GCERT_OK && (!g.revoked || g.weak) && nlate != 0) {
     qsort(late, nlate, sizeof *late, late_cmp);
-    for (i = 0; i < nlate && !g.revoked; i++) {
+    for (i = 0; i < nlate && (!g.revoked || g.weak); i++) {
       if (c->memo[late[i]->i].rescued_for == cert) {
         continue;
       }
@@ -2112,6 +2127,7 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
     out->status = GCERT_REVOCATION_REVOKED;
     out->stale = g.stale;
     out->delta_only = g.delta_only;
+    out->weak = g.weak;
     out->permanent = g.entry.permanent;
     out->revoked_at = g.entry.revoked_at;
     out->invalidity_date = g.entry.invalidity_date;
@@ -2329,6 +2345,96 @@ static void unread_add(GCERT_RevUnread * to, const GCERT_RevUnread * more) {
   to->deferred |= more->deferred;
 }
 
+/* The signature results of a check nobody else remembers them for, so that
+ * each is verified once however many readings there are. Keyed by where the
+ * signature and the signer's key lie, both in the caller's buffers. */
+typedef struct Verified {
+  const unsigned char * sig;  /* NULL: an empty slot */
+  const unsigned char * key;
+  GCERT_Result result;
+} Verified;
+
+typedef struct Memoized {
+  const GCERT_Allocator * alloc;
+  Verified * slots;
+  size_t capacity;  /* a power of two, or 0 */
+  size_t used;
+} Memoized;
+
+/* The slot of (@p sig, @p key), or the empty one it would take. */
+static Verified * verified_slot(Verified * slots, size_t capacity, const unsigned char * sig,
+    const unsigned char * key) {
+  size_t h = (size_t)(((uintptr_t)sig >> 3) * 2654435761u ^ ((uintptr_t)key >> 3) * 40503u);
+  Verified * v = &slots[h & (capacity - 1)];
+  while (v->sig != NULL && (v->sig != sig || v->key != key)) {
+    h++;
+    v = &slots[h & (capacity - 1)];
+  }
+  return v;
+}
+
+/* Remember @p result. With no room for it, the next one is verified again. */
+static void remember_verified(Memoized * m, const unsigned char * sig, const unsigned char * key,
+    GCERT_Result result) {
+  Verified * v;
+  if (result == GCERT_ERR_OOM) {
+    return;
+  }
+  if (2 * (m->used + 1) > m->capacity) {
+    size_t capacity = m->capacity != 0 ? 2 * m->capacity : 64;
+    size_t i;
+    Verified * slots = (Verified *)m->alloc->calloc_fn(m->alloc->ctx, capacity, sizeof *slots);
+    if (slots == NULL) {
+      return;
+    }
+    for (i = 0; i < m->capacity; i++) {
+      if (m->slots[i].sig != NULL) {
+        *verified_slot(slots, capacity, m->slots[i].sig, m->slots[i].key) = m->slots[i];
+      }
+    }
+    if (m->slots != NULL) {
+      m->alloc->free_fn(m->alloc->ctx, m->slots);
+    }
+    m->slots = slots;
+    m->capacity = capacity;
+  }
+  v = verified_slot(m->slots, m->capacity, sig, key);
+  v->sig = sig;
+  v->key = key;
+  v->result = result;
+  m->used++;
+}
+
+static GCERT_Result memoized_crl_sig(void * ctx, const GCERT_Crl * crl,
+    const GCERT_X509 * signer) {
+  Memoized * m = (Memoized *)ctx;
+  GCERT_Result r;
+  if (m->capacity != 0) {
+    const Verified * v = verified_slot(m->slots, m->capacity, crl->sig, signer->spki);
+    if (v->sig != NULL) {
+      return v->result;
+    }
+  }
+  r = gcert_crl_signed_by(crl, signer);
+  remember_verified(m, crl->sig, signer->spki, r);
+  return r;
+}
+
+static GCERT_Result memoized_cert_sig(void * ctx, const GCERT_X509 * cert,
+    const GCERT_X509 * signer) {
+  Memoized * m = (Memoized *)ctx;
+  GCERT_Result r;
+  if (m->capacity != 0) {
+    const Verified * v = verified_slot(m->slots, m->capacity, cert->sig, signer->spki);
+    if (v->sig != NULL) {
+      return v->result;
+    }
+  }
+  r = gcert_x509_signed_by(cert, signer);
+  remember_verified(m, cert->sig, signer->spki, r);
+  return r;
+}
+
 /* What the readings that take weak candidates in came to. */
 typedef struct Terms {
   GCERT_Revocation best;   /* the revocation reported, when revoked */
@@ -2382,6 +2488,8 @@ static GCERT_Result weighed(const Ctx * in, const GCERT_X509 * cert,
   GCERT_CrlCandidate * set = NULL;   /* the strong, then room for one */
   GCERT_X509 * pool = NULL;
   GCERT_Revocation term;
+  GCERT_RevHook memo;
+  Memoized verified = {in->alloc, NULL, 0, 0};
   Terms t;
   size_t pool_count = 0;
   size_t strong = 0;
@@ -2395,6 +2503,13 @@ static GCERT_Result weighed(const Ctx * in, const GCERT_X509 * cert,
   }
   if (weak == 0) {
     return reading(in, in->crls, in->count, hook, cert, issuer, out, left);
+  }
+  if (hook == NULL) {
+    memset(&memo, 0, sizeof memo);
+    memo.ctx = &verified;
+    memo.crl_sig = memoized_crl_sig;
+    memo.cert_sig = memoized_cert_sig;
+    hook = &memo;
   }
   memset(left, 0, sizeof *left);
   unusable(out, GCERT_REVOCATION_MALFORMED);
@@ -2479,6 +2594,9 @@ static GCERT_Result weighed(const Ctx * in, const GCERT_X509 * cert,
     hook->weighing(hook->ctx, -1);
   }
 done:
+  if (verified.slots != NULL) {
+    in->alloc->free_fn(in->alloc->ctx, verified.slots);
+  }
   if (set != NULL) {
     in->alloc->free_fn(in->alloc->ctx, set);
   }

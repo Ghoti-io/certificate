@@ -134,7 +134,7 @@ who can make a SHA-1 signature pass can then deny, but not accept.
 **The rule weak evidence is held to.** Call evidence signed with neither MD5
 nor, unless the policy allows it, SHA-1 *strong*, and the rest *weak*. Whatever
 the set of evidence, its order, and whether it is handed over or held in a
-store, adding a weak item to it
+store with room for it, adding a weak item to it
 
 - never turns a revoked answer into any other,
 - never changes the reason, the date or anything else of a revocation that
@@ -177,7 +177,12 @@ answer away, so a newer SHA-1 delta that lists nothing changes nothing.
 
 In a store, a weak entry displaces nothing, marks nothing out of date, and
 takes room from no strong one: a strong entry evicts weak ones before any
-other, loaded ones included. So a full store may drop a weak list's
+other, loaded ones included. Weak entries do take room from each other, so the
+rule above does not hold among them in a full store: one that states nothing
+about a certificate can keep out, or be kept in place of, one that revokes it,
+and what a store-only check then finds revoked on weak evidence it may find
+unchecked, or good on what else it holds. What strong evidence states is not
+touched. So a full store may drop a weak list's
 certificateHold without marking older answers out of date, since marking them
 would be the weak list changing what they say. What a check takes from weak
 evidence is remembered as known, so that a permanent revocation is still read
@@ -188,7 +193,8 @@ strong evidence needs; a weak revocation can still go unread when that
 allowance is spent. A certificate that would be good is then unchecked, not
 good, and the outcome says that something was unread
 (`GCERT_RevocationOutcome::unread`). The cost is one reading more for each
-weak list, and one for the reason.
+weak list, and one for the reason; a signature is verified once, however many
+readings look at it.
 `GCERT_RevocationPolicy::allow_sha1`
 restores the ordinary reading, for a private deployment that still signs with
 SHA-1; the CA/Browser Forum Baseline Requirements (7.1.3.2) allow no SHA-1
@@ -952,8 +958,10 @@ has none), every complete list is taken through the steps in order:
 
    A list whose signer has only another path is still read when it names the
    certificate, and **may revoke and do nothing else**: it covers no reason,
-   displaces no list, and is not remembered as accepted. To drop it would lose a
-   revocation for the sake of a doubt about a good answer. One
+   displaces no list, and is not remembered as accepted. What it lists is reported
+   only where nothing else revokes, so that it changes neither the reason nor the
+   date another list gives, and a stale list that states more is still read. To
+   drop it would lose a revocation for the sake of a doubt about a good answer. One
    level down that turns round: to believe such a list that a CRL issuer is
    revoked would drop what that issuer's lists revoke, and the holder of a key they
    revoke would have a way to be rid of them. So it leaves the CRL issuer able to

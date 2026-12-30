@@ -20,7 +20,7 @@
  * - adding a revoked answer (a CRL from the same issuer listing the leaf)
  *   never turns a refused path into an accepted one, under hard and under
  *   soft fail, and never leaves it CHECKED, unless the signed answer is a
- *   list issued after it, which may drop the entry;
+ *   complete list issued after it, which may drop the entry;
  * - every value in the result is a documented one;
  * - the store accepts or refuses the signed answer with a documented result,
  *   and a check through the store agrees with one through a fetch on whether
@@ -538,13 +538,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     trap_unless(agree(a, b));
   }
 
-  /* A revoked answer never accepts. A list issued after the revoking one takes
+  /* A revoked answer never accepts. A complete list issued after the revoking one takes
    * its place (RFC 5280 6.3), and need not list the leaf. */
   GCERT_Crl signed_crl_view;
   const bool later = mode == 0 &&
       gcert_crl_parse(signed_item.der.data(), signed_item.der.size(), nullptr,
           &signed_crl_view) == GCERT_OK &&
-      signed_crl_view.this_update > kNow - 3600;
+      !signed_crl_view.delta && signed_crl_view.this_update > kNow - 3600;
   for (bool soft : {false, true}) {
     Seen before = run({signed_item}, soft, nullptr, nullptr);
     Seen after = run({signed_item, revoking}, soft, nullptr, nullptr);

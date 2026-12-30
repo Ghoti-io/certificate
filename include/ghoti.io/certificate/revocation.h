@@ -191,7 +191,8 @@ typedef struct GCERT_RevocationPolicy {
    * responder whose certificate is signed with it, **may only revoke**. A
    * revocation they state is believed, as it can only refuse; they call
    * nothing good (::GCERT_REVOCATION_WEAK_SIGNATURE). Adding such evidence to
-   * any set, in a check or in a store, never turns a revoked answer into
+   * any set, in a check or in a store with room for it (weak entries take room from
+   * each other, and from nothing else), never turns a revoked answer into
    * another, never changes what evidence signed with a stronger hash says of a
    * revocation, and never turns an answer that is not good into a good one.
    * The CA/Browser Forum Baseline Requirements (7.1.3.2) list no
@@ -378,7 +379,8 @@ typedef struct GCERT_Revocation {
    * 1 with ::GCERT_REVOCATION_REVOKED when the revocation rests on evidence
    * that may only revoke: a SHA-1 signature the policy does not allow
    * (GCERT_RevocationPolicy::allow_sha1), on a list, a response or a
-   * delegated responder's certificate. Where evidence that does not rest on it
+   * delegated responder's certificate, or a CRL signer that may not vouch.
+   * Where evidence that does not rest on it
    * revokes too, that evidence is the whole answer and this is 0; anyone who
    * merges results from gcert_crl_check() and gcert_ocsp_check() should report
    * one with @p weak 0 over one with @p weak 1. 0 otherwise.

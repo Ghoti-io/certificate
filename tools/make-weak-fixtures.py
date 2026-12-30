@@ -298,6 +298,39 @@ def main():
         ocsp("delegated-revoked-short-sha1", "sha1", 0x11, True, "resp",
              [short["sha1"]])
 
+        # "mid", a CA under the CA, and a certificate of the CA's name that
+        # mid certifies to sign lists: through mid it may not vouch for mid.
+        def issued_by(serial, issuer, issuer_key, subject, key, extensions):
+            tbs = seq(tlv(0xa0, integer(2)), integer(serial),
+                      ALGORITHMS["sha256"], issuer,
+                      seq(utc(NOW - 30 * DAY), utc(NOW + 3650 * DAY)),
+                      subject, spki[key], tlv(0xa3, seq(*extensions)))
+            return seq(tbs, ALGORITHMS["sha256"],
+                       signature(issuer_key, "sha256", tbs))
+
+        mid_name = name("weak mid")
+        save("mid.der", issued_by(0x40, ca_name, "ca", mid_name, "leaf", [
+            extension("2.5.29.19", seq(tlv(0x01, b"\xff")), True),
+            extension("2.5.29.15", tlv(0x03, b"\x01\x06"), True)]))
+        save("mid-signer.der", issued_by(
+            0x41, mid_name, "leaf", ca_name, "resp",
+            [extension("2.5.29.15", tlv(0x03, b"\x01\x02"), True)]))
+        # mid's own list, about that signer: it is not revoked.
+        tbs = seq(integer(1), ALGORITHMS["sha256"], mid_name, utc(NOW - HOUR),
+                  utc(NOW + DAY),
+                  tlv(0xa0, seq(extension("2.5.29.20", integer(1)))))
+        save("mid-empty.crl", seq(tbs, ALGORITHMS["sha256"],
+                                  signature("leaf", "sha256", tbs)))
+        # The CA revokes mid, on a fresh list and on a stale one; that signer
+        # says another reason, or another date.
+        crl("mid-revoked", "sha256", [(0x40, compromise)], 5)
+        crl("mid-revoked-old", "sha256", [(0x40, compromise, NOW - 6 * DAY)],
+            4, issued=NOW - 10 * DAY, until=NOW - 5 * DAY)
+        crl("mid-signer-early", "sha256", [(0x40, None, NOW - 9 * DAY)], 6,
+            signer="resp")
+        crl("mid-signer-hold", "sha256", [(0x40, hold, NOW - 60)], 6,
+            signer="resp")
+
 
 if __name__ == "__main__":
     main()
