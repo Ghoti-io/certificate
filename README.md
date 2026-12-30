@@ -98,6 +98,7 @@ includes every one of them.
 | Check that a certificate leads to one of them | [`chain.h`](include/ghoti.io/certificate/chain.h) | `gcert_chain_build()` |
 | Check that it is for this host, address, mailbox or URI | [`names.h`](include/ghoti.io/certificate/names.h) | `gcert_x509_verify_host()` |
 | Check that it has not been revoked | [`revocation.h`](include/ghoti.io/certificate/revocation.h) | `gcert_revocation_check_path()` |
+| Ask whether it was revoked at a past moment, from the lists and responses a signed document carries | [`revocation.h`](include/ghoti.io/certificate/revocation.h) | `gcert_revocation_check_path()` with `at` set |
 | Ask who a certificate belongs to | [`identity.h`](include/ghoti.io/certificate/identity.h) | `gcert_x509_san_next()`, `gcert_x509_name_attr()` |
 
 ### Read and write

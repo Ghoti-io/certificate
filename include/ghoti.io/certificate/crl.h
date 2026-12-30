@@ -135,6 +135,8 @@ typedef struct GCERT_Crl {
   size_t base_crl_number_len;     ///< Length of @p base_crl_number.
   const unsigned char * freshest_crl; ///< freshestCRL's value, the whole SEQUENCE, or NULL; walk it with ::gcert_crl_freshest_next.
   size_t freshest_crl_len;        ///< Length of @p freshest_crl.
+  int expired_certs_set;          ///< 1 when the list carries expiredCertsOnCRL (X.509 9.5.2.7, id-ce 60).
+  int64_t expired_certs_since;    ///< Its date: entries are kept for certificates that expired at or after it.
   const unsigned char * aia;      ///< authorityInfoAccess's value, the whole SEQUENCE, or NULL; walk it with ::gcert_crl_aia_next.
   size_t aia_len;                 ///< Length of @p aia.
   /**

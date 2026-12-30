@@ -550,6 +550,8 @@ const char * reason_name(GCERT_RevocationReason r) {
     case GCERT_REVOCATION_OWN_KEY: return "own-key";
     case GCERT_REVOCATION_KEY_REFUSED: return "key-refused";
     case GCERT_REVOCATION_WEAK_SIGNATURE: return "weak-signature";
+    case GCERT_REVOCATION_EXPIRED_CERT: return "expired-cert";
+    case GCERT_REVOCATION_UNPROVEN: return "unproven";
   }
   return "?";
 }

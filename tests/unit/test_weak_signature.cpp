@@ -998,6 +998,79 @@ TEST(WeakSignature, NoWeakListChangesWhatTheRestSay) {
   EXPECT_GT(checked, 20000u);
 }
 
+/* The same rule for a check of a past instant: the path check, over every
+ * pair of strong lists with a weak one beside them, then one weak list more. */
+TEST(WeakSignature, NoWeakListChangesWhatAPastInstantWasToldByTheRest) {
+  const std::vector<std::string> strong{"list-sha256", "hold-sha256", "empty-sha256",
+      "old-sha256", "newer-sha256", "plain-sha256", "delta-add-sha256", "delta-lift-sha256"};
+  const std::vector<std::string> weak{"list-sha1", "list-md5", "old-sha1", "empty-sha1",
+      "newer-sha1", "newer-hold-sha1", "delta-add-sha1", "delta-lift-sha1"};
+  Cert ca("ca");
+  Cert good("good");
+  Cert bad("bad");
+  size_t checked = 0;
+  for (const Cert * cert : {&good, &bad}) {
+    const GCERT_X509 path[2] = {cert->x, ca.x};
+    auto read = [&](const std::vector<std::string> & names, int64_t at) {
+      std::vector<Bytes> ders;
+      for (const std::string & n : names) {
+        ders.push_back(load(n + ".crl"));
+      }
+      std::vector<GCERT_RevocationEvidence> e;
+      for (const Bytes & d : ders) {
+        e.push_back({GCERT_EVIDENCE_CRL, d.data(), d.size(), 0});
+      }
+      GCERT_RevocationCheck in;
+      std::memset(&in, 0, sizeof in);
+      in.path = path;
+      in.path_len = 2;
+      in.at = at;
+      in.evidence = e.data();
+      in.evidence_count = e.size();
+      GCERT_RevocationResult * out = nullptr;
+      GCERT_RevocationOutcome o = {};
+      EXPECT_EQ(gcert_revocation_check_path(&in, kNow, &out), GCERT_OK);
+      if (out != nullptr) {
+        o = out->outcomes[0];
+        gcert_revocation_result_free(out);
+      }
+      return o;
+    };
+    for (const int64_t at : {kNow - 3600, kNow - 3 * 86400, kNow}) {
+      for (size_t a = 0; a < strong.size(); a++) {
+        for (size_t b = a; b < strong.size(); b++) {
+          for (size_t w = 0; w <= weak.size(); w++) {
+            std::vector<std::string> names{strong[a], strong[b]};
+            if (w < weak.size()) {
+              names.push_back(weak[w]);
+            }
+            const GCERT_RevocationOutcome without = read(names, at);
+            for (const std::string & more : weak) {
+              std::vector<std::string> with = names;
+              with.push_back(more);
+              const GCERT_RevocationOutcome after = read(with, at);
+              const std::string what = std::string(cert == &good ? "good " : "bad ") +
+                  strong[a] + " " + strong[b] + " " + (w < weak.size() ? weak[w] : "-") +
+                  " +" + more + " at " + std::to_string(at);
+              if (without.status == GCERT_OUTCOME_REVOKED) {
+                ASSERT_EQ(after.status, GCERT_OUTCOME_REVOKED) << what;
+                if (!without.weak) {
+                  ASSERT_EQ(after.revoked_at, without.revoked_at) << what;
+                  ASSERT_EQ(after.reason_code, without.reason_code) << what;
+                }
+              } else if (without.status != GCERT_OUTCOME_GOOD) {
+                ASSERT_NE(after.status, GCERT_OUTCOME_GOOD) << what;
+              }
+              checked++;
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(checked, 10000u);
+}
+
 /* gcert_ocsp_check with the responder's CA lists: every response, under up to
  * two lists, then one weak list more. A weak response is never good. */
 TEST(WeakSignature, NoWeakListChangesWhatAResponseSays) {

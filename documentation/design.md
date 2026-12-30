@@ -893,6 +893,71 @@ Every allocation failure in the revocation code is reached by a failing
 allocator; the nested check of a delegated responder's own CRLs allocates
 from the path check's allocator.
 
+#### A past instant, and the evidence that travels with a document
+
+A long-term signature carries its own revocation evidence: the CMS `crls`
+field (CRLs, and OCSP responses as RFC 5940 holds them), Adobe's
+revocationInfoArchival attribute, and the DSS of a PDF file (ETSI EN 319
+142-1). A verifier asks of it whether each certificate of the path stood at an
+instant, usually the time of a verified time-stamp.
+`GCERT_RevocationCheck::at` and `evidence` ask that of the path check, rather
+than of a second entry point: the judging of a list or a response is the same,
+and so are the pool, local responders, weak-signature rule and budget. A
+past check reads no staple and no store, and writes to none: the store holds
+what was true when it was loaded, and says so of the present.
+
+The specifications read: RFC 5280 3.3 and 6.3, RFC 6960 4.2.2.2 and 4.4.4,
+ETSI EN 319 102-1 V1.4.1 5.2.5, 5.2.6 and 5.6.2, and EN 319 142-1 V1.2.1 and
+142-2 V1.2.1.
+
+- **Evidence issued after the instant counts.** It has to: an entry appears on
+  a list after the revocation. EN 319 102-1 5.2.6.4 takes the latest
+  revocation data there is. Each item is judged at the instant if it was in
+  force then, and otherwise at its own thisUpdate. To require that good
+  evidence postdates the instant is the constraint 5.2.5 leaves to a policy
+  (`evidence_after_at`, a freshness of zero); the default accepts evidence in
+  force at the instant.
+- **A revocation dated after the instant does not revoke.** EN 319 102-1's
+  shell model (5.5.4 step 4a, 5.6.2.2) passes a signature whose time is proven
+  to precede the revocation, whatever its reason. The chain model, which looks
+  at the reason, is not offered. **invalidityDate** (RFC 5280 5.3.2) is not
+  part of EN 319 102-1's step; here the earlier of the two dates counts, since
+  a CA that records one is saying the key was gone by then.
+- **A certificateHold is lifted** by evidence issued after it that says good;
+  any other reason is not undone by a list that omits it. A check of the
+  present lets a newer complete list take an older one's place; a past check
+  also reads each list by itself and keeps what that one revokes for good.
+- **After notAfter a list need not name the certificate.** RFC 5280 3.3 keeps
+  an entry only until it has appeared on one regularly scheduled list beyond
+  the validity, and a responder may forget likewise. Good from evidence issued
+  after notAfter therefore needs expiredCertsOnCRL (X.509, id-ce 60) or the
+  OCSP archive cutoff (RFC 6960 4.4.4) reaching back to it. EN 319 102-1
+  5.6.2.2 NOTE 3 states the same requirement.
+- **A signer whose certificate has ended needs proof of time.** Whoever holds
+  an expired key can date what they sign as they please, so EN 319 102-1 wants
+  a proof of existence of the revocation data from before the end.
+  `GCERT_RevocationEvidence::proven_at` is that proof, which only the caller
+  has (a document time-stamp over the DSS). Without it the signer and the CA
+  above it must be in force by the caller's clock; the anchor and a local
+  responder are the caller's trust. Revocations are believed without it.
+- **Weak evidence** may revoke and nothing else, as in a check of the present.
+
+What the check cannot decide it names twice: `targets` say what to fetch (the
+OCSP request without a nonce, which a stored response could not answer, and
+the URLs), and `unused` says why each item did not serve each certificate
+left undecided. A library building PAdES B-LT fetches the targets, adds the
+answers to the evidence and asks again until nothing is unchecked. For B-LTA
+it passes the time of the document time-stamp as `proven_at`.
+
+A response and the list about its responder's certificate must be in force at
+one instant to be read together: a list issued after the response expired
+does not vouch for it.
+
+Evidence is offered to every certificate, so the cost is bounded as before:
+at most 256 items, `max_revocation_checks` signature verifications, and a
+bounded number of instants (`GCERT_REVOCATION_INSTANTS_MAX`) at which the
+items are read again.
+
 ### CRLs
 
 A certificate revocation list is the one form of revocation a publicly

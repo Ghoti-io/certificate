@@ -42,6 +42,7 @@
 #include "../der/der_int.h"
 #include "../names/dn_int.h"
 #include "../x509/crl_int.h"
+#include "../x509/ocsp_int.h"
 #include "refuse_int.h"
 #include "revocation_int.h"
 #include "store_int.h"
@@ -92,6 +93,8 @@ typedef struct Rec {
   int acknowledged;               /* the same of one that may only revoke (acknowledged) */
   int outdated;                   /* what the store said of @p entry, for a Rec */
   int known;                      /* detached from it (refuse_keys) */
+  int64_t proven_at;              /* a past check's evidence: existed by then */
+  unsigned char * wrapped;        /* the response around a bare BasicOCSPResponse */
 } Rec;
 
 /* One answer for one certificate. */
@@ -113,6 +116,7 @@ typedef struct ResultImpl {
   GCERT_RevocationOutcome * unrefused;  /* or NULL: @p outcomes are those */
   GCERT_RevocationTarget * targets;
   size_t target_cap;
+  GCERT_RevocationUnused * unused;
 } ResultImpl;
 
 /* A certificate's signature by a key, verified once per check: a delegated
@@ -162,7 +166,12 @@ typedef struct Ctx {
   unsigned char * standings;      /* one per pool certificate: what every list together
                                      found of it as a CRL issuer (hook_standing) */
   ResultImpl * res;
-  GCERT_RevocationCheck apart;    /* refuse_keys: @p in without its store */
+  GCERT_RevocationCheck apart;    /* refuse_keys: @p in without its store; a past
+                                     check: with its evidence as fetched answers */
+  int64_t clock;                  /* the caller's: @p now moves in a past check */
+  int64_t skew;                   /* the policy's clock skew */
+  GCERT_RevocationAnswer * evidence;  /* a past check's, as @p apart takes them */
+  size_t subject;                 /* the path position being checked */
 } Ctx;
 
 /* --- Memory ---------------------------------------------------------------- */
@@ -227,6 +236,7 @@ void gcert_revocation_result_free(GCERT_RevocationResult * result) {
   gcert_wiped_free(r->alloc, r->outcomes);
   gcert_wiped_free(r->alloc, r->unrefused);
   gcert_wiped_free(r->alloc, r->targets);
+  gcert_wiped_free(r->alloc, r->unused);
   gcert_wiped_free(r->alloc, r);
 }
 
@@ -463,6 +473,35 @@ static void hook_standing(void * ctx, const GCERT_X509 * signer, int * revoked, 
   }
 }
 
+/* Is @p later after @p earlier by more than @p skew? */
+static int beyond(int64_t later, int64_t earlier, int64_t skew) {
+  return later > earlier && (uint64_t)later - (uint64_t)earlier > (uint64_t)skew;
+}
+
+/* Had the certificate of @p x ended by @p at? The anchor's end is not asked:
+ * it is trusted as the caller holds it. */
+static int ended_by(const Ctx * c, const GCERT_X509 * x, int64_t at) {
+  const GCERT_X509 * anchor = &c->in->path[c->in->path_len - 1];
+  return !gcert_der_eq(x->der, x->der_len, anchor->der, anchor->der_len) &&
+      beyond(at, x->not_after, c->skew);
+}
+
+/* A past check: could whoever holds @p signer's key, or that of the CA behind
+ * it, have made this after its certificate ended and dated it back? Not when
+ * the certificates were in force at a time it is proven to have existed. */
+static int hook_unproven(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp,
+    const GCERT_X509 * signer) {
+  const Ctx * c = (const Ctx *)ctx;
+  const Rec * rec = crl != NULL ? rec_of(crl, offsetof(Rec, crl))
+                                : rec_of(ocsp, offsetof(Rec, ocsp));
+  const int64_t made = crl != NULL ? rec->crl.this_update : rec->ocsp.produced_at;
+  int64_t by = c->clock;
+  if (rec->proven_at != 0 && !beyond(made, rec->proven_at, c->skew)) {
+    by = rec->proven_at;
+  }
+  return ended_by(c, signer, by) || ended_by(c, &c->in->path[c->subject + 1], by);
+}
+
 /* --- Evidence -------------------------------------------------------------- */
 
 /* Parse @p rec. Evidence that does not parse is unusable, not an error;
@@ -471,6 +510,16 @@ static GCERT_Result rec_parse(Ctx * c, Rec * rec) {
   GCERT_Result r;
   if (rec->kind == GCERT_EVIDENCE_OCSP) {
     rec->parsed = rec->len != 0 && gcert_ocsp_parse(rec->der, rec->len, &rec->ocsp) == GCERT_OK;
+    /* A past check's evidence may be a bare BasicOCSPResponse. */
+    if (!rec->parsed && c->in->at != 0 && rec->len != 0 && rec->len <= GCERT_OCSP_DER_MAX) {
+      const size_t n = gcert_ocsp_wrap_basic(rec->der, rec->len, NULL);
+      rec->wrapped = (unsigned char *)zalloc(c, n, 1);
+      if (rec->wrapped == NULL) {
+        return GCERT_ERR_OOM;
+      }
+      (void)gcert_ocsp_wrap_basic(rec->der, rec->len, rec->wrapped);
+      rec->parsed = gcert_ocsp_parse(rec->wrapped, n, &rec->ocsp) == GCERT_OK;
+    }
     return GCERT_OK;
   }
   if (rec->len == 0 || gcert_crl_parse(rec->der, rec->len, &c->lim, &rec->crl) != GCERT_OK) {
@@ -585,6 +634,10 @@ static int cmp_bytes(const unsigned char * a, size_t a_len, const unsigned char 
 static int report_rank(GCERT_RevocationReason r) {
   switch (r) {
     case GCERT_REVOCATION_RESPONDER_UNCHECKED:
+      return 20;
+    case GCERT_REVOCATION_UNPROVEN:
+      return 19;
+    case GCERT_REVOCATION_EXPIRED_CERT:
       return 18;
     case GCERT_REVOCATION_SIGNER_UNCHECKED:
       return 17;
@@ -1118,6 +1171,9 @@ static int dp_urls(Ctx * c, Urls * urls, const GCERT_X509 * x, unsigned which, u
 
 static int wants_nonce(Ctx * c, const GCERT_X509 * issuer) {
   size_t i;
+  if (c->in->at != 0) {
+    return 0;  /* what is fetched comes back as evidence, which has no nonce */
+  }
   if (c->in->nonce || c->policy.require_nonce) {
     return 1;
   }
@@ -1462,6 +1518,391 @@ done:
   return r;
 }
 
+/* --- A past instant ---------------------------------------------------------- */
+
+/* Half of each kind's instants are the earliest and half the latest: the
+ * first evidence after the instant is the likeliest to be good of it, and a
+ * revocation is on the latest. */
+#define STRONG_TIMES GCERT_REVOCATION_INSTANTS_MAX
+#define WEAK_TIMES (GCERT_REVOCATION_INSTANTS_MAX / 2u)
+
+static int time_cmp(const void * a, const void * b) {
+  return cmp_i64(*(const int64_t *)a, *(const int64_t *)b);
+}
+
+/* Sort @p t, drop repeats, keep at most @p max: the first and the last. */
+static size_t thin(int64_t * t, size_t n, size_t max) {
+  size_t i;
+  size_t m = 0;
+  qsort(t, n, sizeof *t, time_cmp);
+  for (i = 0; i < n; i++) {
+    if (m == 0 || t[m - 1] != t[i]) {
+      t[m++] = t[i];
+    }
+  }
+  if (m > max) {
+    memmove(t + max / 2, t + m - (max - max / 2), (max - max / 2) * sizeof *t);
+    m = max;
+  }
+  return m;
+}
+
+/* The instant evidence issued at @p issued is read at: the one asked about, or
+ * its own issue after that. What the clock says is yet to come is read at the
+ * clock, to be refused for it. */
+static int64_t read_at(const Ctx * c, int64_t issued) {
+  if (issued <= c->in->at) {
+    return c->in->at;
+  }
+  return beyond(issued, c->clock, c->skew) ? c->clock : issued;
+}
+
+/* The instants certificate @p i is read at, the one asked about first. */
+static GCERT_Result instants_of(Ctx * c, size_t i, const CertState * st, int64_t ** out,
+    size_t * count) {
+  const size_t max = st->nc + c->in->fetched_count + 1;
+  int64_t * strong = (int64_t *)zalloc(c, max, sizeof *strong);
+  int64_t * weak = (int64_t *)zalloc(c, max, sizeof *weak);
+  size_t ns = 0;
+  size_t nw = 0;
+  size_t n = 0;
+  size_t k;
+  int64_t * t = (int64_t *)zalloc(c, 1 + STRONG_TIMES + WEAK_TIMES, sizeof *t);
+
+  if (strong == NULL || weak == NULL || t == NULL) {
+    zfree(c, strong);
+    zfree(c, weak);
+    zfree(c, t);
+    return GCERT_ERR_OOM;
+  }
+  for (k = 0; k < st->nc + c->in->fetched_count; k++) {
+    const Rec * rec = k < st->nc ? st->crls[k] : c->fetched_sorted[k - st->nc];
+    int64_t issued;
+    uint32_t hash;
+    uint32_t mgf;
+    if (k < st->nc) {
+      issued = rec->crl.this_update;
+      hash = rec->crl.sig_hash;
+      mgf = rec->crl.sig_pss.mgf_hash;
+    } else {
+      if (rec->kind != GCERT_EVIDENCE_OCSP || !rec->parsed ||
+          gcert_ocsp_answer_time(&rec->ocsp, &c->in->path[i + 1], &c->in->path[i],
+              c->lim.max_ocsp_singles, &issued) != 1) {
+        continue;
+      }
+      hash = rec->ocsp.sig_hash;
+      mgf = rec->ocsp.sig_pss.mgf_hash;
+    }
+    if (issued <= c->in->at || beyond(issued, c->clock, c->skew)) {
+      continue;
+    }
+    if (gcert_revocation_weak(hash, mgf, &c->policy)) {
+      weak[nw++] = issued;
+    } else {
+      strong[ns++] = issued;
+    }
+  }
+  ns = thin(strong, ns, STRONG_TIMES);
+  nw = thin(weak, nw, WEAK_TIMES);
+  t[n++] = c->in->at;
+  memcpy(t + n, strong, ns * sizeof *t);
+  n += ns;
+  memcpy(t + n, weak, nw * sizeof *t);
+  n += nw;
+  zfree(c, strong);
+  zfree(c, weak);
+  *out = t;
+  *count = thin(t, n, 1 + STRONG_TIMES + WEAK_TIMES);
+  return GCERT_OK;
+}
+
+/* One OCSP response about certificate @p i: at the time it counts, and again
+ * at each later instant while only its responder's status is missing, which a
+ * list issued after it can give. */
+static GCERT_Result past_ocsp(Ctx * c, size_t i, Items * items, Rec * rec,
+    const CertState * st, const int64_t * times, size_t count) {
+  const GCERT_X509 * cert = &c->in->path[i];
+  const GCERT_X509 * issuer = &c->in->path[i + 1];
+  int64_t issued = c->in->at;
+  size_t k;
+  GCERT_Result r;
+
+  if (!rec->parsed) {
+    Item * it = item_add(c, items);
+    if (it == NULL) {
+      return GCERT_ERR_OOM;
+    }
+    malformed(it);
+    it->source = GCERT_SOURCE_EVIDENCE;
+    return GCERT_OK;
+  }
+  if (gcert_ocsp_answer_time(&rec->ocsp, issuer, cert, c->lim.max_ocsp_singles, &issued) < 0) {
+    return GCERT_OK;  /* about other certificates */
+  }
+  c->now = read_at(c, issued);
+  r = ocsp_item(c, items, rec, cert, issuer, st->cands, st->nc, GCERT_SOURCE_EVIDENCE, 0, 0);
+  for (k = 0; k < count && r == GCERT_OK &&
+      items->v[items->n - 1].r.reason == GCERT_REVOCATION_RESPONDER_UNCHECKED; k++) {
+    if (times[k] <= c->now) {
+      continue;
+    }
+    c->now = times[k];
+    r = ocsp_item(c, items, rec, cert, issuer, st->cands, st->nc, GCERT_SOURCE_EVIDENCE, 0, 0);
+  }
+  return r;
+}
+
+/* Is @p it a hold that evidence issued since, the newest good at
+ * @p newest_good, has lifted? */
+static int lifted(const Item * it, int64_t newest_good) {
+  return it->r.reason_code == 6 && newest_good > it->r.this_update;
+}
+
+static int before_instant(const Ctx * c, const Item * it) {
+  return gcert_revocation_by(it->r.revoked_at, it->r.invalidity_date, c->in->at, c->skew);
+}
+
+/* What the answers read at every instant come to (revocation.h, "A past
+ * instant"). */
+static GCERT_Result decide_past(Ctx * c, CertState * st, const Items * items,
+    GCERT_RevocationOutcome * out) {
+  const Item * rev = NULL;
+  const Item * later = NULL;
+  const Item * good = NULL;
+  const Item * bad = NULL;
+  const Item * pick = NULL;
+  int64_t newest_good = INT64_MIN;
+  int strong_revocation = 0;
+  int limited = 0;
+  int naming = 0;
+  size_t i;
+
+  st->put_off = 0;
+  st->asked_issuer = NULL;
+  for (i = 0; i < items->n; i++) {
+    const Item * it = &items->v[i];
+    limited |= it->limited;
+    naming |= it->unread.revocation;
+    if (it->r.status == GCERT_REVOCATION_REVOKED) {
+      /* The status is read again below, once every good is known. */
+    } else if (it->r.status == GCERT_REVOCATION_GOOD) {
+      if (it->r.this_update > newest_good) {
+        newest_good = it->r.this_update;
+      }
+      if (good == NULL || good_cmp(it, good) < 0) {
+        good = it;
+      }
+    } else if (!it->limited && (bad == NULL || bad_cmp(it, bad) < 0)) {
+      bad = it;
+    }
+  }
+  for (i = 0; i < items->n; i++) {
+    const Item * it = &items->v[i];
+    strong_revocation |= it->r.status == GCERT_REVOCATION_REVOKED && !it->r.weak &&
+        !lifted(it, newest_good);
+  }
+  for (i = 0; i < items->n; i++) {
+    const Item * it = &items->v[i];
+    if (it->r.status != GCERT_REVOCATION_REVOKED) {
+      continue;
+    }
+    if (it->limited && !it->r.permanent) {
+      naming = 1;  /* what was not read may lift it */
+    } else if (!before_instant(c, it)) {
+      /* Good at the instant: only a statement that could say good now. */
+      if (!it->r.weak && !it->r.stale && !it->r.delta_only &&
+          (later == NULL || rev_cmp(it, later) < 0)) {
+        later = it;
+      }
+    } else if (it->r.weak && strong_revocation) {
+      /* What may only revoke changes nothing that stronger evidence says of a
+       * revocation, its date included. */
+    } else if (lifted(it, newest_good)) {
+      /* A hold that evidence issued since has lifted. */
+    } else if (rev == NULL || rev_cmp(it, rev) < 0) {
+      rev = it;
+    }
+  }
+  memset(out, 0, sizeof *out);
+  out->reason_code = GCERT_REVOCATION_NO_REASON;
+  out->unread = naming ? GCERT_UNREAD_REVOCATION : limited ? GCERT_UNREAD_OTHER
+                                                            : GCERT_UNREAD_NONE;
+  if (rev != NULL) {
+    out->status = GCERT_OUTCOME_REVOKED;
+    pick = rev;
+    out->weak = rev->r.weak;
+  } else if (naming || (good == NULL && later == NULL && limited)) {
+    out->status = GCERT_OUTCOME_UNCHECKED;
+    out->reason = GCERT_REVOCATION_LIMIT;
+  } else if (good != NULL || later != NULL) {
+    out->status = GCERT_OUTCOME_GOOD;
+    pick = later != NULL ? later : good;
+  } else {
+    out->status = GCERT_OUTCOME_UNCHECKED;
+    pick = bad;
+    if (bad != NULL) {
+      out->reason = bad->r.reason;
+    }
+  }
+  if (pick != NULL) {
+    if (pick == rev || pick == later) {
+      out->revoked_at = pick->r.revoked_at;
+      out->reason_code = pick->r.reason_code;
+      out->invalidity_date = pick->r.invalidity_date;
+    }
+    out->source = pick->source;
+    out->expires = pick->r.expires;
+    if (pick->r.responder != NULL) {
+      out->responder = own_copy(c->res, pick->r.responder, pick->r.responder_len);
+      if (out->responder == NULL) {
+        return GCERT_ERR_OOM;
+      }
+      out->responder_len = pick->r.responder_len;
+      st->asked_issuer = pick->r.responder_issuer;
+      st->asked_issuer_len = pick->r.responder_issuer_len;
+    }
+  }
+  return GCERT_OK;
+}
+
+/* Certificate @p i at the instant asked about: every list and response, read
+ * at each time some evidence was issued. */
+static GCERT_Result evaluate_past(Ctx * c, size_t i, CertState * st,
+    GCERT_RevocationOutcome * out) {
+  Items items;
+  int64_t * times = NULL;
+  size_t count = 0;
+  size_t k;
+  GCERT_Result r;
+
+  memset(&items, 0, sizeof items);
+  c->subject = i;
+  c->hook.after_for = c->in->evidence_after_at ? &c->in->path[i] : NULL;
+  c->vouch = c->pool_count - i - 1;
+  if (c->pool_count != 0) {
+    memset(c->standings, 0, c->pool_count);
+  }
+  r = instants_of(c, i, st, &times, &count);
+  for (k = 0; k < count && r == GCERT_OK && st->nc != 0; k++) {
+    c->now = times[k];
+    r = crl_item(c, &items, &c->in->path[i], &c->in->path[i + 1], st->cands, st->nc,
+        GCERT_SOURCE_EVIDENCE);
+  }
+  /* Read together, a newer list takes an older one's place. A revocation
+   * for good is not undone that way, so each list is also read by itself, and
+   * only that is kept of it. */
+  for (k = 0; k < st->nc && r == GCERT_OK; k++) {
+    const size_t before = items.n;
+    c->now = read_at(c, st->cands[k].crl->this_update);
+    r = crl_item(c, &items, &c->in->path[i], &c->in->path[i + 1], &st->cands[k], 1,
+        GCERT_SOURCE_EVIDENCE);
+    if (r == GCERT_OK && !(items.v[before].r.status == GCERT_REVOCATION_REVOKED &&
+            items.v[before].r.permanent)) {
+      items.n = before;
+    }
+  }
+  for (k = 0; k < c->in->fetched_count && r == GCERT_OK; k++) {
+    Rec * f = c->fetched_sorted[k];
+    if (f->kind == GCERT_EVIDENCE_OCSP) {
+      r = past_ocsp(c, i, &items, f, st, times, count);
+    } else if (!f->parsed) {
+      Item * it = item_add(c, &items);
+      if (it == NULL) {
+        r = GCERT_ERR_OOM;
+      } else {
+        malformed(it);
+        it->source = GCERT_SOURCE_EVIDENCE;
+      }
+    }
+  }
+  if (r == GCERT_OK) {
+    r = decide_past(c, st, &items, out);
+  }
+  c->now = c->clock;
+  zfree(c, times);
+  zfree(c, items.v);
+  return r;
+}
+
+/* Why evidence @p rec, alone, does not settle certificate @p i. */
+static GCERT_Result why_unused(Ctx * c, size_t i, const CertState * st, Rec * rec,
+    Items * items, GCERT_RevocationReason * why) {
+  const GCERT_X509 * cert = &c->in->path[i];
+  const GCERT_X509 * issuer = &c->in->path[i + 1];
+  GCERT_Result r;
+  int64_t issued = c->in->at;
+
+  *why = GCERT_REVOCATION_MALFORMED;
+  if (!rec->parsed) {
+    return GCERT_OK;
+  }
+  items->n = 0;
+  c->subject = i;
+  c->hook.after_for = c->in->evidence_after_at ? cert : NULL;
+  c->vouch = c->pool_count - i - 1;
+  if (c->pool_count != 0) {
+    memset(c->standings, 0, c->pool_count);
+  }
+  if (rec->kind == GCERT_EVIDENCE_OCSP) {
+    (void)gcert_ocsp_answer_time(&rec->ocsp, issuer, cert, c->lim.max_ocsp_singles, &issued);
+    c->now = read_at(c, issued);
+    r = ocsp_item(c, items, rec, cert, issuer, st->cands, st->nc, GCERT_SOURCE_EVIDENCE, 0, 0);
+  } else {
+    GCERT_CrlCandidate one;
+    one.crl = &rec->crl;
+    one.index = rec->index;
+    c->now = read_at(c, rec->crl.this_update);
+    r = crl_item(c, items, cert, issuer, &one, 1, GCERT_SOURCE_EVIDENCE);
+  }
+  c->now = c->clock;
+  if (r == GCERT_OK) {
+    const Item * it = &items->v[0];
+    *why = it->limited ? GCERT_REVOCATION_LIMIT
+        : it->r.status == GCERT_REVOCATION_UNUSABLE ? it->r.reason : GCERT_REVOCATION_NONE;
+  }
+  return r;
+}
+
+/* GCERT_RevocationResult::unused, for what the outcomes leave unchecked. */
+static GCERT_Result report_unused(Ctx * c, size_t checked, const CertState * states) {
+  ResultImpl * res = c->res;
+  const size_t evidence = c->in->fetched_count;
+  Items items;
+  size_t unchecked = 0;
+  size_t n = 0;
+  size_t i;
+  size_t e;
+  GCERT_Result r = GCERT_OK;
+
+  for (i = 0; i < checked; i++) {
+    unchecked += res->outcomes[i].status == GCERT_OUTCOME_UNCHECKED;
+  }
+  if (unchecked == 0 || evidence == 0) {
+    return GCERT_OK;
+  }
+  res->unused = (GCERT_RevocationUnused *)gcert_wiped_calloc(c->alloc, unchecked * evidence,
+      sizeof *res->unused);
+  if (res->unused == NULL) {
+    return GCERT_ERR_OOM;
+  }
+  memset(&items, 0, sizeof items);
+  for (i = 0; i < checked && r == GCERT_OK; i++) {
+    if (res->outcomes[i].status != GCERT_OUTCOME_UNCHECKED) {
+      continue;
+    }
+    for (e = 0; e < evidence && r == GCERT_OK; e++) {
+      res->unused[n].position = i;
+      res->unused[n].evidence = e;
+      r = why_unused(c, i, &states[i], &c->fetched[e], &items, &res->unused[n].reason);
+      n++;
+    }
+  }
+  zfree(c, items.v);
+  res->pub.unused = res->unused;
+  res->pub.unused_count = n;
+  return r;
+}
+
 static GCERT_Result validate(const GCERT_RevocationCheck * in, const GCERT_Limits * lim) {
   size_t i;
   size_t j;
@@ -1525,6 +1966,31 @@ static GCERT_Result validate(const GCERT_RevocationCheck * in, const GCERT_Limit
   return GCERT_OK;
 }
 
+/* What a check of a past instant asks of its input, and a check of the present
+ * of its. */
+static GCERT_Result validate_past(const GCERT_RevocationCheck * in, int64_t now,
+    int64_t skew) {
+  size_t i;
+  if (in->at == 0) {
+    return in->evidence_count == 0 ? GCERT_OK : GCERT_ERR_INVALID;
+  }
+  if (in->store != NULL || in->staple_count != 0 || in->fetched_count != 0 ||
+      (in->evidence == NULL && in->evidence_count != 0) || beyond(in->at, now, skew)) {
+    return GCERT_ERR_INVALID;
+  }
+  if (in->evidence_count > GCERT_REVOCATION_ANSWERS_MAX) {
+    return GCERT_ERR_LIMIT;
+  }
+  for (i = 0; i < in->evidence_count; i++) {
+    const GCERT_RevocationEvidence * e = &in->evidence[i];
+    if ((e->kind != GCERT_EVIDENCE_OCSP && e->kind != GCERT_EVIDENCE_CRL) ||
+        (e->der == NULL && e->len != 0) || beyond(e->proven_at, now, skew)) {
+      return GCERT_ERR_INVALID;
+    }
+  }
+  return GCERT_OK;
+}
+
 static void ctx_free(Ctx * c) {
   size_t i;
   if (c->staples != NULL) {
@@ -1535,8 +2001,10 @@ static void ctx_free(Ctx * c) {
   if (c->fetched != NULL) {
     for (i = 0; i < c->in->fetched_count; i++) {
       rec_clear(&c->fetched[i]);
+      zfree(c, c->fetched[i].wrapped);
     }
   }
+  zfree(c, c->evidence);
   zfree(c, c->cmemo);
   zfree(c, c->staples);
   zfree(c, c->fetched);
@@ -1693,7 +2161,7 @@ static GCERT_Result refuse_keys(Ctx * c, size_t checked, CertState * states) {
         (was->status != GCERT_OUTCOME_GOOD && was->staple_status == GCERT_STAPLE_NONE)) {
       continue;
     }
-    r = evaluate(c, i, &states[i], &now);
+    r = in->at != 0 ? evaluate_past(c, i, &states[i], &now) : evaluate(c, i, &states[i], &now);
     if (r == GCERT_OK) {
       gcert_refuse_merge(was, &now, &res->outcomes[i]);
     }
@@ -1736,6 +2204,33 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
     c.policy = *in->policy;
   }
   c.policy.refuse_p256_ca_keys = 0;  /* refuse_keys, once everything is done */
+  c.clock = now;
+  {
+    GCERT_RevocationPolicy resolved;
+    gcert_revocation_policy_resolve(&c.policy, &resolved);
+    c.skew = resolved.clock_skew;
+  }
+  r = validate_past(in, now, c.skew);
+  if (r != GCERT_OK) {
+    return r;
+  }
+  if (in->at != 0) {
+    /* The evidence is read as fetched answers are, whatever position. */
+    c.evidence = (GCERT_RevocationAnswer *)zalloc(&c, in->evidence_count, sizeof *c.evidence);
+    if (c.evidence == NULL) {
+      return GCERT_ERR_OOM;
+    }
+    for (i = 0; i < in->evidence_count; i++) {
+      c.evidence[i].kind = in->evidence[i].kind;
+      c.evidence[i].der = in->evidence[i].der;
+      c.evidence[i].len = in->evidence[i].len;
+    }
+    c.apart = *in;
+    c.apart.fetched = c.evidence;
+    c.apart.fetched_count = in->evidence_count;
+    in = &c.apart;
+    c.in = in;
+  }
   if (in->store != NULL) {
     (void)gcert_revstore_serve(in->store, &c.policy);  /* fails only without a store */
   }
@@ -1752,11 +2247,14 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   c.hook.vouch = &c.vouch;
   c.hook.refused = &c.refused;
   c.hook.weighing = hook_weighing;
+  c.hook.at = in->at;
+  c.hook.unproven = hook_unproven;
   n = in->path_len;
   checked = in->scope == GCERT_SCOPE_LEAF ? (n > 1 ? 1 : 0) : n - 1;
 
   res = (ResultImpl *)gcert_wiped_calloc(c.alloc, 1, sizeof *res);
   if (res == NULL) {
+    zfree(&c, c.evidence);
     return GCERT_ERR_OOM;
   }
   res->alloc = c.alloc;
@@ -1819,6 +2317,7 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
     f->position = in->fetched[i].position;
     f->nonce = in->fetched[i].nonce;
     f->nonce_len = in->fetched[i].nonce_len;
+    f->proven_at = in->at != 0 ? in->evidence[i].proven_at : 0;
     r = rec_parse(&c, f);
     if (r != GCERT_OK) {
       goto fail;
@@ -1835,11 +2334,12 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   /* What is in force for every certificate, before what is stale for any: the
    * budget is one, and stale evidence, of which there may be any amount, must
    * not spend what answers in force need. */
-  c.hook.defer_stale = 1;
+  c.hook.defer_stale = in->at == 0;
   for (i = 0; i < checked; i++) {
     r = collect(&c, i, &states[i]);
     if (r == GCERT_OK) {
-      r = evaluate(&c, i, &states[i], &res->outcomes[i]);
+      r = in->at != 0 ? evaluate_past(&c, i, &states[i], &res->outcomes[i])
+                      : evaluate(&c, i, &states[i], &res->outcomes[i]);
     }
     if (r != GCERT_OK) {
       goto fail;
@@ -1877,6 +2377,13 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
     }
   }
   res->pub.verdict = verdict_of(res->outcomes, checked, c.policy.soft_fail);
+  refuse = refuse && in->policy != NULL && in->policy->refuse_p256_ca_keys;
+  if (in->at != 0 && !refuse) {
+    r = report_unused(&c, checked, states);
+    if (r != GCERT_OK) {
+      goto fail;
+    }
+  }
   res->pub.unrefused_verdict = res->pub.verdict;
   res->pub.unrefused_outcomes = res->outcomes;
   res->pub.checks = c.spent[0] + c.spent[1];
@@ -1887,8 +2394,11 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
     store_fetched(&c, kept);
     res->pub.not_stored = kept->refused;
   }
-  if (refuse && in->policy != NULL && in->policy->refuse_p256_ca_keys) {
+  if (refuse) {
     r = refuse_keys(&c, checked, states);
+    if (r == GCERT_OK && in->at != 0) {
+      r = report_unused(&c, checked, states);
+    }
     if (r != GCERT_OK) {
       goto fail;
     }

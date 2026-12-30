@@ -202,6 +202,10 @@ static int rank(GCERT_RevocationReason r) {
       return 11;
     case GCERT_REVOCATION_SIGNER_UNCHECKED:
       return 12;
+    case GCERT_REVOCATION_EXPIRED_CERT:
+      return 13;
+    case GCERT_REVOCATION_UNPROVEN:
+      return 14;
     default:
       return 0;
   }
@@ -1709,6 +1713,36 @@ static int own_key(const GCERT_X509 * signer, const GCERT_X509 * cert, int self_
   return (self_ok || !is_ca(cert)) && same_key(signer, cert);
 }
 
+int gcert_revocation_by(int64_t revoked_at, int64_t invalidity_date, int64_t at,
+    int64_t skew) {
+  if (invalidity_date != 0 && invalidity_date < revoked_at) {
+    revoked_at = invalidity_date;
+  }
+  return revoked_at == 0 || !past(revoked_at, at, skew);
+}
+
+/* In a check of a past instant, why @p l, signed by @p signer, may not call
+ * @p cert good then, or revoked only later; GCERT_REVOCATION_NONE when it may.
+ * @p issued is its thisUpdate, and @p keeps with @p since whether it says it
+ * keeps certificates that expired at or after @p since. */
+static GCERT_RevocationReason past_refusal(const GCERT_RevHook * hook, const GCERT_X509 * cert,
+    int64_t issued, int keeps, int64_t since, const GCERT_Crl * l, const GCERT_Ocsp * ocsp,
+    const GCERT_X509 * signer) {
+  if (hook == NULL || hook->at == 0) {
+    return GCERT_REVOCATION_NONE;
+  }
+  if (issued > cert->not_after && !(keeps && since <= cert->not_after)) {
+    return GCERT_REVOCATION_EXPIRED_CERT;
+  }
+  if (signer != NULL && hook->unproven != NULL && hook->unproven(hook->ctx, l, ocsp, signer)) {
+    return GCERT_REVOCATION_UNPROVEN;
+  }
+  if (cert == hook->after_for && issued < hook->at) {
+    return GCERT_REVOCATION_STALE;
+  }
+  return GCERT_REVOCATION_NONE;
+}
+
 /* A complete list that is in force, or that a delta may keep in force, through
  * steps 4 to 9. */
 static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
@@ -1797,6 +1831,26 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
     /* Whoever has @p cert's key would say so, the certificate revoked or not. */
     failed(g, GCERT_REVOCATION_SIGNER, l, &c->p, NULL, 0);
     return;
+  }
+  if (c->hook != NULL && c->hook->at != 0) {
+    /* What calls it good, or revoked only later, is the newer of the two,
+     * which is where an entry would have been dropped or removed. A revocation
+     * that stood at the instant is believed whatever states it. */
+    const GCERT_Crl * last = d != NULL ? d : l;
+    if (hit == NULL) {
+      why = past_refusal(c->hook, cert, last->this_update, last->expired_certs_set,
+          last->expired_certs_since, l, NULL, signer);
+    } else if (!gcert_revocation_by(hit->revoked_at, hit->invalidity_date, c->hook->at,
+                   c->p.clock_skew) &&
+        c->hook->unproven != NULL && c->hook->unproven(c->hook->ctx, l, NULL, signer)) {
+      why = GCERT_REVOCATION_UNPROVEN;
+    } else {
+      why = GCERT_REVOCATION_NONE;
+    }
+    if (why != GCERT_REVOCATION_NONE) {
+      failed(g, why, l, &c->p, NULL, 0);
+      return;
+    }
   }
   if (!rescued || hit != NULL) {
     used(c, i, l, signer, depth);
@@ -2905,7 +2959,7 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
  * before it spends one on it. */
 static GCERT_Result find_answer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
     const GCERT_X509 * cert, uint32_t max_singles, GCERT_Ocsp_Single * answer,
-    GCERT_RevocationReason * why) {
+    GCERT_RevocationReason * why, int * keeps, int64_t * since) {
   const unsigned char * names[2];
   size_t name_lens[2];
   size_t name_count;
@@ -2941,6 +2995,10 @@ static GCERT_Result find_answer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issu
     }
   }
   memset(answer, 0, sizeof *answer);
+  if (keeps != NULL) {
+    *keeps = 0;
+    *since = 0;
+  }
   rp = ocsp->responses;
   rleft = ocsp->responses_len;
   while (rleft != 0) {
@@ -2975,6 +3033,17 @@ static GCERT_Result find_answer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issu
         gcert_ocsp_extensions_check(e.extensions, e.extensions_len) != GCERT_OK) {
       *why = GCERT_REVOCATION_MALFORMED;
       return GCERT_OK;
+    }
+    if (keeps != NULL && e.extensions != NULL) {
+      /* Of several entries, the one that keeps the least. */
+      int64_t cutoff = 0;
+      int has = gcert_ocsp_archive_cutoff(e.extensions, e.extensions_len, &cutoff);
+      *keeps = found ? *keeps && has : has;
+      if (has && (!found || cutoff > *since)) {
+        *since = cutoff;
+      }
+    } else if (keeps != NULL) {
+      *keeps = 0;
     }
     if (!found) {
       *answer = e.single;
@@ -3011,6 +3080,25 @@ static GCERT_Result find_answer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issu
   }
   *why = GCERT_REVOCATION_NONE;
   return GCERT_OK;
+}
+
+int gcert_ocsp_answer_time(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
+    const GCERT_X509 * cert, uint32_t max_singles, int64_t * this_update) {
+  GCERT_Ocsp_Single answer;
+  GCERT_RevocationReason why;
+  if (issuer->key_bits == NULL || issuer->subject == NULL || cert->serial == NULL ||
+      !issued_by(cert, issuer) ||
+      find_answer(ocsp, issuer, cert, max_singles, &answer, &why, NULL, NULL) != GCERT_OK) {
+    return 0;
+  }
+  if (why == GCERT_REVOCATION_UNKNOWN_CERT) {
+    return -1;
+  }
+  if (why != GCERT_REVOCATION_NONE) {
+    return 0;
+  }
+  *this_update = answer.this_update;
+  return 1;
 }
 
 /* What @p answer amounts to by its times (step 6): GCERT_REVOCATION_NONE when
@@ -3061,6 +3149,8 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   int stale = 0;
   int outlived = 0;
   int past_freshness = 0;
+  int keeps = 0;
+  int64_t since = 0;
   int64_t vouched_until = INT64_MAX;
   GCERT_Ocsp_Single answer;
   GCERT_RevocationReason says;
@@ -3131,7 +3221,8 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     unusable(out, GCERT_REVOCATION_WEAK_SIGNATURE);
     return GCERT_OK;
   }
-  found = find_answer(ocsp, issuer, cert, lim.max_ocsp_singles, &answer, &says);
+  found = find_answer(ocsp, issuer, cert, lim.max_ocsp_singles, &answer, &says, &keeps,
+      &since);
   if (hook != NULL && hook->defer_stale && found == GCERT_OK && says == GCERT_REVOCATION_NONE &&
       answer_fresh(&answer, now, &p) == GCERT_REVOCATION_STALE) {
     left->deferred = answer.status == GCERT_OCSP_REVOKED &&
@@ -3333,6 +3424,16 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     if (why == GCERT_REVOCATION_NONE && answer.status == GCERT_OCSP_GOOD && hook != NULL &&
         hook->outdated != NULL && hook->outdated(hook->ctx, NULL, ocsp)) {
       why = GCERT_REVOCATION_STALE;
+    }
+  }
+  if (why == GCERT_REVOCATION_NONE && hook != NULL && hook->at != 0) {
+    /* A local responder is the caller's word: no certificate of it is asked. */
+    const GCERT_X509 * asked = kind == GCERT_OCSP_SIGNER_LOCAL ? NULL : signer;
+    if (answer.status == GCERT_OCSP_GOOD) {
+      why = past_refusal(hook, cert, answer.this_update, keeps, since, NULL, ocsp, asked);
+    } else if (!gcert_revocation_by(answer.revoked_at, 0, hook->at, p.clock_skew) &&
+        asked != NULL && hook->unproven != NULL && hook->unproven(hook->ctx, NULL, ocsp, asked)) {
+      why = GCERT_REVOCATION_UNPROVEN;
     }
   }
   /* The issuer's key signed the response, or certified the responder that did:

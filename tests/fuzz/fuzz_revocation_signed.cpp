@@ -170,10 +170,14 @@ Bytes signed_crl(const Keys & k, const Bytes & tbs) {
 }
 
 /* @p delegated: signed by fuzz-resp, which the response carries. */
-Bytes signed_ocsp(const Keys & k, const Bytes & tbs, bool delegated = false) {
-  Bytes basic = delegated
+Bytes signed_basic(const Keys & k, const Bytes & tbs, bool delegated) {
+  return delegated
       ? tlv(0x30, cat({sign_with(k.resp_seed, tbs), tlv(0xa0, tlv(0x30, k.resp_der))}))
       : tlv(0x30, sign(k, tbs));
+}
+
+Bytes signed_ocsp(const Keys & k, const Bytes & tbs, bool delegated = false) {
+  Bytes basic = signed_basic(k, tbs, delegated);
   Bytes rb = tlv(0x30, cat({tlv(0x06, Bytes{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01}),
       tlv(0x04, basic)}));
   return tlv(0x30, cat({Bytes{0x0a, 0x01, 0x00}, tlv(0xa0, rb)}));
@@ -337,8 +341,8 @@ void documented(const GCERT_RevocationResult & r, size_t n) {
     const GCERT_RevocationOutcome & o = r.outcomes[i];
     trap_unless(o.status >= GCERT_OUTCOME_UNCHECKED && o.status <= GCERT_OUTCOME_NOT_CHECKED);
     trap_unless((o.status == GCERT_OUTCOME_NOT_CHECKED) == (i == n - 1));
-    trap_unless(o.source >= GCERT_SOURCE_NONE && o.source <= GCERT_SOURCE_LOCAL_RESPONDER);
-    trap_unless(o.reason >= GCERT_REVOCATION_NONE && o.reason <= GCERT_REVOCATION_LIMIT);
+    trap_unless(o.source >= GCERT_SOURCE_NONE && o.source <= GCERT_SOURCE_EVIDENCE);
+    trap_unless(o.reason >= GCERT_REVOCATION_NONE && o.reason <= GCERT_REVOCATION_UNPROVEN);
     trap_unless(o.bad_staple == 0 || o.bad_staple == 1);
     if (o.status == GCERT_OUTCOME_GOOD || o.status == GCERT_OUTCOME_REVOKED) {
       trap_unless(o.reason == GCERT_REVOCATION_NONE && o.source != GCERT_SOURCE_NONE);
@@ -439,6 +443,61 @@ Seen run(const std::vector<Item> & items, bool soft, GCERT_RevocationStore * sto
     c.revoked_at = o.revoked_at;
     c.invalidity = o.invalidity_date;
     c.expires = o.expires;
+    if (o.responder != nullptr) {
+      c.responder.assign(o.responder, o.responder + o.responder_len);
+    }
+    s.outcomes.push_back(c);
+  }
+  gcert_revocation_result_free(out);
+  return s;
+}
+
+/* The same evidence asked about the instant @p at, as travels with a document:
+ * no staple, store or position. */
+Seen run_past(const std::vector<Item> & items, int64_t at, bool after_at, bool three = false) {
+  const Keys & k = keys();
+  GCERT_X509 path[3] = {k.leaf, k.ca, k.root};
+  size_t n = three ? 3 : 2;
+  std::vector<GCERT_RevocationEvidence> evidence;
+  for (const Item & it : items) {
+    evidence.push_back({it.kind, it.der.empty() ? nullptr : it.der.data(), it.der.size(), 0});
+  }
+  GCERT_RevocationCheck in;
+  std::memset(&in, 0, sizeof in);
+  in.path = path;
+  in.path_len = n;
+  in.at = at;
+  in.evidence_after_at = after_at ? 1 : 0;
+  in.evidence = evidence.empty() ? nullptr : evidence.data();
+  in.evidence_count = evidence.size();
+  GCERT_RevocationResult * out = nullptr;
+  GCERT_Result r = gcert_revocation_check_path(&in, kNow, &out);
+  if (r == GCERT_ERR_OOM) {
+    Seen none;
+    none.oom = true;
+    return none;
+  }
+  trap_unless(r == GCERT_OK && out != nullptr);
+  documented(*out, n);
+  size_t unchecked = 0;
+  for (size_t i = 0; i + 1 < n; i++) {
+    unchecked += out->outcomes[i].status == GCERT_OUTCOME_UNCHECKED;
+  }
+  trap_unless(out->unused_count == unchecked * evidence.size());
+  for (size_t i = 0; i < out->unused_count; i++) {
+    const GCERT_RevocationUnused & u = out->unused[i];
+    trap_unless(u.position < n - 1 && u.evidence < evidence.size());
+    trap_unless(u.reason >= GCERT_REVOCATION_NONE && u.reason <= GCERT_REVOCATION_UNPROVEN);
+  }
+  for (size_t t = 0; t < out->target_count; t++) {
+    trap_unless(out->targets[t].nonce == nullptr);
+  }
+  Seen s;
+  s.verdict = out->verdict;
+  for (size_t i = 0; i < out->outcome_count; i++) {
+    const GCERT_RevocationOutcome & o = out->outcomes[i];
+    Outcome c = {o.status, o.reason, o.source, o.reason_code, o.bad_staple, o.staple_reason,
+        o.stale, o.delta_only, o.unread, o.revoked_at, o.invalidity_date, o.expires, Bytes()};
     if (o.responder != nullptr) {
       c.responder.assign(o.responder, o.responder + o.responder_len);
     }
@@ -560,6 +619,27 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     if (refused(before.verdict)) {
       trap_unless(refused(after.verdict));
     }
+  }
+
+  /* A past instant: before the fixed answers were issued, and after. */
+  for (const int64_t at : {kNow - 7200, kNow - 1800}) {
+    for (const bool after_at : {false, true}) {
+      Seen a = run_past({signed_item, other, junk, root_list}, at, after_at, true);
+      Seen b = run_past({root_list, junk, other, signed_item}, at, after_at, true);
+      trap_unless(agree(a, b));
+      /* The revoking list's entry is a day old, before either instant, and
+       * gives no reason, so nothing lifts it. */
+      Seen c = run_past({signed_item, revoking}, at, after_at);
+      trap_unless(c.oom || c.outcomes[0].status == GCERT_OUTCOME_REVOKED);
+    }
+  }
+
+  /* A BasicOCSPResponse alone says what the response around it says. */
+  if (mode == 1) {
+    Item bare{GCERT_EVIDENCE_OCSP, signed_basic(k, tbs, delegated)};
+    Seen a = run_past({signed_item, root_list}, kNow - 7200, false, true);
+    Seen b = run_past({bare, root_list}, kNow - 7200, false, true);
+    trap_unless(agree(a, b));
   }
 
   /* Through the store. */

@@ -297,7 +297,24 @@ typedef enum GCERT_RevocationReason {
    * ::GCERT_REVOCATION_RESPONDER for a good answer, and its revoked answers
    * are still read.
    */
-  GCERT_REVOCATION_WEAK_SIGNATURE
+  GCERT_REVOCATION_WEAK_SIGNATURE,
+  /**
+   * A check of a past instant only (GCERT_RevocationCheck::at): the evidence
+   * calls the certificate good and was issued after the certificate's
+   * notAfter, when an issuer may have dropped its entry (RFC 5280 3.3). It
+   * counts only if it says it keeps expired certificates: a CRL with
+   * expiredCertsOnCRL, or an OCSP entry with an archive cutoff (RFC 6960
+   * 4.4.4), whose date is no later than that notAfter.
+   */
+  GCERT_REVOCATION_EXPIRED_CERT,
+  /**
+   * A check of a past instant only: the evidence's signer (or the CA behind
+   * it) has a certificate that ended before the time the evidence is proven
+   * to have existed by (GCERT_RevocationEvidence::proven_at), so whoever
+   * holds that key now could have dated it back. A time-stamp over the
+   * evidence, made while the certificate was in force, is what repairs it.
+   */
+  GCERT_REVOCATION_UNPROVEN
 } GCERT_RevocationReason;
 
 /** @brief Which key signed an OCSP response that was used. */
@@ -1233,6 +1250,12 @@ typedef enum GCERT_RevocationScope {
   GCERT_SCOPE_LEAF
 } GCERT_RevocationScope;
 
+/** The most distinct issue times of evidence that a check of a past instant
+ *  (GCERT_RevocationCheck::at) reads at, besides the instant itself, among the
+ *  evidence signed with neither MD5 nor SHA-1; the rest share half as many
+ *  again. */
+#define GCERT_REVOCATION_INSTANTS_MAX 16u
+
 /** GCERT_RevocationAnswer::kind: an OCSP response. */
 #define GCERT_EVIDENCE_OCSP 1u
 /** GCERT_RevocationAnswer::kind: a CRL, complete or delta. */
@@ -1248,6 +1271,47 @@ typedef struct GCERT_RevocationAnswer {
   const unsigned char * nonce; ///< A fetched OCSP answer: the nonce of the request it answers (GCERT_RevocationTarget::nonce), which it must echo; NULL for none. Ignored for anything else.
   size_t nonce_len;            ///< Length of @p nonce, 1 to ::GCERT_OCSP_NONCE_MAX; 0 when @p nonce is NULL.
 } GCERT_RevocationAnswer;
+
+/**
+ * @brief One CRL or OCSP response that travels with a signature or a
+ *   document, for a check of a past instant (GCERT_RevocationCheck::at).
+ *
+ * It is not tied to a certificate: the check finds which ones each is about.
+ * A CMS message carries them in GCERT_CmsSignedData::revocations and in the
+ * Adobe attribute ::gcert_cms_archived_revocation_next reads; a PDF file in
+ * its DSS. ::GCERT_EVIDENCE_OCSP is an OCSPResponse, or a bare
+ * BasicOCSPResponse, which CAdES revocation values and some PDF writers hold.
+ */
+typedef struct GCERT_RevocationEvidence {
+  unsigned kind;              ///< ::GCERT_EVIDENCE_OCSP or ::GCERT_EVIDENCE_CRL.
+  const unsigned char * der;  ///< The DER.
+  size_t len;                 ///< Length of @p der.
+  /**
+   * The earliest time the caller can prove these bytes existed, seconds since
+   * 1970-01-01 UTC: the genTime of a verified, trusted time-stamp over them
+   * (a PDF document time-stamp over the revision that added them). 0 for
+   * none, which is the caller's clock. It decides only whether a signer whose
+   * certificate has since ended can still be believed
+   * (::GCERT_REVOCATION_UNPROVEN). A time before the evidence's own
+   * thisUpdate cannot be that proof and is read as 0.
+   */
+  int64_t proven_at;
+} GCERT_RevocationEvidence;
+
+/**
+ * @brief Why one piece of evidence did not settle one certificate that a
+ *   check of a past instant left unchecked.
+ */
+typedef struct GCERT_RevocationUnused {
+  size_t position;               ///< Which certificate of the path.
+  size_t evidence;               ///< Which of GCERT_RevocationCheck::evidence.
+  /**
+   * Why, judged alone at the instant it would count: ::GCERT_REVOCATION_NONE
+   * for one that does answer by itself and was not enough (something it rests
+   * on was left unread).
+   */
+  GCERT_RevocationReason reason;
+} GCERT_RevocationUnused;
 
 /**
  * @brief Everything ::gcert_revocation_check_path is told. Zeroed, every
@@ -1355,6 +1419,26 @@ typedef struct GCERT_RevocationCheck {
   size_t pool_count;
   const GCERT_Limits * limits;            ///< NULL for the defaults.
   const GCERT_Allocator * alloc;          ///< NULL for ::gcert_allocator_default; the result and the check's working memory come from it.
+  /**
+   * 0 (the default): the check is of the present, at the caller's clock.
+   * Otherwise the instant asked about, seconds since 1970-01-01 UTC, which
+   * must not be after the clock by more than the skew: was each certificate
+   * of the path revoked **then**? See ::gcert_revocation_check_path, "A past
+   * instant". @p store, @p staples and @p fetched must then be empty: what
+   * the check reads is @p evidence.
+   */
+  int64_t at;
+  const GCERT_RevocationEvidence * evidence; ///< CRLs and OCSP responses, for a check with @p at; NULL only when @p evidence_count is 0.
+  size_t evidence_count;                  ///< At most ::GCERT_REVOCATION_ANSWERS_MAX; 0 without @p at.
+  /**
+   * With @p at, nonzero: only evidence issued at or after @p at calls a
+   * certificate good (its thisUpdate). 0 (the default): evidence issued
+   * before @p at and still in force then does too. ETSI EN 319 102-1 5.2.5
+   * leaves the choice to the validation constraints; a caller building a
+   * long-term signature, which wants evidence that postdates the time-stamp,
+   * sets it. It does not change what revokes.
+   */
+  int evidence_after_at;
 } GCERT_RevocationCheck;
 
 /** @brief What was decided about one certificate. */
@@ -1386,7 +1470,8 @@ typedef enum GCERT_EvidenceSource {
   GCERT_SOURCE_STAPLE,          ///< A staple.
   GCERT_SOURCE_STORE,           ///< The store.
   GCERT_SOURCE_FETCHED,         ///< An answer fetched for this check (for CRLs, the fetched lists read together with the store's).
-  GCERT_SOURCE_LOCAL_RESPONDER  ///< An OCSP response signed by a locally trusted responder, from whichever of the three.
+  GCERT_SOURCE_LOCAL_RESPONDER, ///< An OCSP response signed by a locally trusted responder, from whichever of the others.
+  GCERT_SOURCE_EVIDENCE         ///< GCERT_RevocationCheck::evidence, in a check of a past instant.
 } GCERT_EvidenceSource;
 
 /** @brief What a spent budget left unread about a certificate. */
@@ -1590,6 +1675,15 @@ typedef struct GCERT_RevocationResult {
    */
   GCERT_PathVerdict unrefused_verdict;
   const GCERT_RevocationOutcome * unrefused_outcomes; ///< See @p unrefused_verdict.
+  /**
+   * A check of a past instant only: for each certificate left
+   * ::GCERT_OUTCOME_UNCHECKED, one entry for every piece of evidence, saying
+   * why it did not settle that certificate, in order of position and then of
+   * evidence. NULL when @p unused_count is 0. What to fetch for those
+   * certificates is in @p targets.
+   */
+  const GCERT_RevocationUnused * unused;
+  size_t unused_count;
 } GCERT_RevocationResult;
 
 /**
@@ -1646,6 +1740,50 @@ typedef struct GCERT_RevocationResult {
  * error here (GCERT_RevocationResult::not_stored and
  * GCERT_RevocationStoreStats::lost count it).
  *
+ * **A past instant** (GCERT_RevocationCheck::at, say the genTime of a
+ * verified time-stamp over a signature). The path is one validated at that
+ * instant, and the evidence is what travels with the signature: each item is
+ * offered for every certificate, and @p local_responders, @p pool, the policy
+ * and the budget mean what they always do. Each certificate comes out:
+ *
+ * - **revoked** when evidence shows a revocation dated at or before @p at
+ *   (within the skew): the earlier of the revocation date and a CRL entry's
+ *   invalidityDate, so that a key compromised before @p at and revoked after
+ *   it is revoked at @p at. A certificateHold is lifted by evidence issued
+ *   after it that calls the certificate good; no other reason is;
+ * - **good** when evidence shows it, or shows a revocation dated after @p at,
+ *   in which case GCERT_RevocationOutcome::revoked_at and ::reason_code report
+ *   that later revocation;
+ * - **unchecked** otherwise, with @p targets saying what to fetch and
+ *   GCERT_RevocationResult::unused why each piece of evidence did not serve.
+ *
+ * Evidence is read as of the time it would count: at @p at when it was in
+ * force then, and when it was issued after @p at, at its thisUpdate, its
+ * signer authorized and in force then (RFC 6960 4.2.2.2; ETSI EN 319 102-1
+ * 5.2.6.4, the issuance date within the signer's validity). Evidence issued
+ * after @p at therefore counts, which it does not in a check of the present
+ * made at @p at. Three things bound it:
+ *
+ * - good from evidence issued after the certificate's notAfter needs the
+ *   issuer's word that it keeps expired certificates
+ *   (::GCERT_REVOCATION_EXPIRED_CERT);
+ * - good from a signer whose certificate ended before the time the evidence
+ *   is proven to exist by is ::GCERT_REVOCATION_UNPROVEN, so without
+ *   GCERT_RevocationEvidence::proven_at the signer must be in force at
+ *   @p now. The anchor and a local responder are the caller's trust and are
+ *   not held to it;
+ * - with GCERT_RevocationCheck::evidence_after_at, good only from evidence
+ *   issued at or after @p at.
+ *
+ * A revocation dated at or before @p at is believed past all three, since
+ * believing it can only refuse. Evidence signed with what may only revoke
+ * (GCERT_RevocationPolicy::allow_sha1) never makes a certificate good here
+ * either. At most ::GCERT_REVOCATION_INSTANTS_MAX distinct issue times after
+ * @p at are read at, the earliest and the latest of them; a CRL and what
+ * vouches for its signer, or a response and the CRL for its responder, must
+ * have an instant at which both are in force. No request carries a nonce,
+ * no staple or store is read, and nothing is remembered between calls.
+ *
  * The library never fetches and has no clock: @p now is the caller's.
  *
  * @param in What to check. Not NULL.
@@ -1659,7 +1797,9 @@ typedef struct GCERT_RevocationResult {
  *   argument, a count without its array, a certificate without
  *   GCERT_X509::der, a position past the path, two staples for one position,
  *   a staple that is not OCSP, an unknown kind or scope, or a nonce longer
- *   than ::GCERT_OCSP_NONCE_MAX).
+ *   than ::GCERT_OCSP_NONCE_MAX; evidence without GCERT_RevocationCheck::at,
+ *   or with it a store, staples or fetched answers, an instant after @p now,
+ *   or a proven_at after @p now, the skew allowed for in both).
  */
 GCERT_API GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck * in,
     int64_t now, GCERT_RevocationResult ** out);
@@ -1681,7 +1821,8 @@ GCERT_API GCERT_Result gcert_revocation_check_path(const GCERT_RevocationCheck *
  * What a signer signed whose certificate has ended by @p now does not pass,
  * whatever its dates; what passed before that stays, and goes on revoking.
  *
- * @param in Its store must not be NULL.
+ * @param in Its store must not be NULL, so it cannot have
+ *   GCERT_RevocationCheck::at.
  * @param now The caller's clock, in seconds since 1970-01-01 UTC.
  * @param held NULL, or receives how many of the fetched answers passed and are
  *   in the store, held there before or not. One that passed when the store

@@ -54,8 +54,13 @@ static const unsigned char OID_NONCE[] = {
   0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x02
 };
 
+static const unsigned char OID_ARCHIVE_CUTOFF[] = {
+  0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x06
+};
+
 static int known_ext(const GCERT_Der * oid) {
-  return gcert_der_oid_is(oid, OID_NONCE, sizeof OID_NONCE);
+  return gcert_der_oid_is(oid, OID_NONCE, sizeof OID_NONCE) ||
+      gcert_der_oid_is(oid, OID_ARCHIVE_CUTOFF, sizeof OID_ARCHIVE_CUTOFF);
 }
 
 /* Extensions, the SEQUENCE: each one well formed, and none critical that is
@@ -125,6 +130,95 @@ static GCERT_Result walk_extensions(const unsigned char * p, size_t n,
 
 GCERT_Result gcert_ocsp_extensions_check(const unsigned char * p, size_t n) {
   return walk_extensions(p, n, NULL, NULL);
+}
+
+int gcert_ocsp_archive_cutoff(const unsigned char * p, size_t n, int64_t * cutoff) {
+  GCERT_Der seq;
+  const unsigned char * cursor;
+  size_t left;
+  if (p == NULL || gcert_der_tlv(p, n, &seq) != GCERT_OK || seq.total_len != n ||
+      !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return 0;
+  }
+  cursor = seq.value;
+  left = seq.value_len;
+  while (left != 0) {
+    GCERT_Der ext;
+    GCERT_Der oid;
+    GCERT_Der field;
+    GCERT_Der when;
+    const unsigned char * ep;
+    size_t eleft;
+    if (gcert_der_next(&cursor, &left, &ext) != GCERT_OK) {
+      return 0;
+    }
+    ep = ext.value;
+    eleft = ext.value_len;
+    if (gcert_der_next(&ep, &eleft, &oid) != GCERT_OK) {
+      return 0;
+    }
+    if (!gcert_der_oid_is(&oid, OID_ARCHIVE_CUTOFF, sizeof OID_ARCHIVE_CUTOFF)) {
+      continue;
+    }
+    /* The critical flag, when there is one, comes before the value. */
+    do {
+      if (gcert_der_next(&ep, &eleft, &field) != GCERT_OK) {
+        return 0;
+      }
+    } while (gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 1));
+    return gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 4) &&
+        gcert_der_tlv(field.value, field.value_len, &when) == GCERT_OK &&
+        when.total_len == field.value_len &&
+        gcert_der_is(&when, GCERT_DER_UNIVERSAL, 0, 24) &&
+        gcert_der_time(&when, cutoff) == GCERT_OK;
+  }
+  return 0;
+}
+
+/* Identifier and length octets for a constructed or primitive value of @p n
+ * octets, written when @p out is not NULL. */
+static size_t wrap_header(unsigned char * out, unsigned char tag, size_t n) {
+  size_t octets = 0;
+  size_t v;
+  size_t i;
+  for (v = n < 0x80 ? 0 : n; v != 0; v >>= 8) {
+    octets++;
+  }
+  if (out != NULL) {
+    out[0] = tag;
+    out[1] = (unsigned char)(octets == 0 ? n : 0x80 | octets);
+    for (i = 0; i < octets; i++) {
+      out[2 + i] = (unsigned char)(n >> (8 * (octets - 1 - i)));
+    }
+  }
+  return 2 + octets;
+}
+
+size_t gcert_ocsp_wrap_basic(const unsigned char * basic, size_t len, unsigned char * out) {
+  /* responseStatus successful, then [0] { SEQUENCE { id-pkix-ocsp-basic,
+   * OCTET STRING { basic } } }. */
+  size_t octets = wrap_header(NULL, 0x04, len) + len;
+  size_t bytes = 2 + sizeof OID_BASIC + octets;
+  size_t inner = wrap_header(NULL, 0x30, bytes) + bytes;
+  size_t body = 3 + wrap_header(NULL, 0xa0, inner) + inner;
+  size_t total = wrap_header(NULL, 0x30, body) + body;
+  unsigned char * p = out;
+  if (out == NULL) {
+    return total;
+  }
+  p += wrap_header(p, 0x30, body);
+  *p++ = 0x0a;
+  *p++ = 0x01;
+  *p++ = 0x00;
+  p += wrap_header(p, 0xa0, inner);
+  p += wrap_header(p, 0x30, bytes);
+  *p++ = 0x06;
+  *p++ = (unsigned char)sizeof OID_BASIC;
+  memcpy(p, OID_BASIC, sizeof OID_BASIC);
+  p += sizeof OID_BASIC;
+  p += wrap_header(p, 0x04, len);
+  memcpy(p, basic, len);
+  return total;
 }
 
 static int hash_of(const GCERT_Der * alg, uint32_t * hash, size_t * dig) {

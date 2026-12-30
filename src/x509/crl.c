@@ -47,6 +47,7 @@ static const unsigned char OID_IDP[] = {0x55, 0x1d, 0x1c};
 static const unsigned char OID_DELTA[] = {0x55, 0x1d, 0x1b};
 static const unsigned char OID_FRESHEST[] = {0x55, 0x1d, 0x2e};
 static const unsigned char OID_AIA[] = {0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01};
+static const unsigned char OID_EXPIRED_CERTS[] = {0x55, 0x1d, 0x3c};
 static const unsigned char OID_REASON[] = {0x55, 0x1d, 0x15};
 static const unsigned char OID_INVALIDITY[] = {0x55, 0x1d, 0x18};
 static const unsigned char OID_CERT_ISSUER[] = {0x55, 0x1d, 0x1d};
@@ -343,6 +344,13 @@ static GCERT_Result crl_extensions(const GCERT_Der * wrapper, GCERT_Crl * out) {
       result = gcert_ext_dp_list_ok(value.value, value.value_len);
       out->freshest_crl = value.value;
       out->freshest_crl_len = value.value_len;
+    } else if (gcert_der_oid_is(&oid, OID_EXPIRED_CERTS, sizeof OID_EXPIRED_CERTS)) {
+      GCERT_Der when;
+      result = gcert_der_tlv(value.value, value.value_len, &when) == GCERT_OK &&
+              when.total_len == value.value_len &&
+              gcert_der_is(&when, GCERT_DER_UNIVERSAL, 0, 24)
+          ? gcert_der_time(&when, &out->expired_certs_since) : GCERT_ERR_CORRUPT;
+      out->expired_certs_set = result == GCERT_OK;
     } else if (gcert_der_oid_is(&oid, OID_AIA, sizeof OID_AIA)) {
       result = gcert_ext_aia_ok(value.value, value.value_len);
       out->aia = value.value;

@@ -117,7 +117,31 @@ typedef struct GCERT_RevHook {
   const GCERT_Crl * used_only;
   /* Receives what the check left unread; NULL: not told. */
   GCERT_RevUnread * unread;
+  /* A check of the past instant @p at (GCERT_RevocationCheck::at): 0 none.
+   * Then an answer calls a certificate good, or revoked only later, under the
+   * rules revocation.h gives: it may not have been issued after the
+   * certificate expired without saying that such entries are kept, its signer
+   * must be proven (@p unproven), and about @p after_for, the path
+   * certificate being checked (NULL: none), it must be issued at or after
+   * @p at. */
+  int64_t at;
+  const GCERT_X509 * after_for;
+  /* Nonzero: @p signer's certificate, or the one behind it, ended before the
+   * time @p crl or @p ocsp (the other is NULL) is proven to have existed. */
+  int (*unproven)(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp,
+      const GCERT_X509 * signer);
 } GCERT_RevHook;
+
+/* Is a revocation dated @p revoked_at, with @p invalidity_date (0 for none),
+ * one that stood at @p at? An unknown date is. */
+int gcert_revocation_by(int64_t revoked_at, int64_t invalidity_date, int64_t at,
+    int64_t skew);
+
+/* Whether @p ocsp answers about @p cert: -1 when it has no entry for it, 1
+ * with the entry's thisUpdate in @p this_update, and 0 when that cannot be
+ * said (the check says why). */
+int gcert_ocsp_answer_time(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
+    const GCERT_X509 * cert, uint32_t max_singles, int64_t * this_update);
 
 /* @p in with every field that is 0 replaced by gcert_limits_default's; NULL
  * is every default. The one reading of GCERT_Limits for the path check and

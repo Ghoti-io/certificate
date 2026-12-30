@@ -66,6 +66,14 @@ GCERT_Result gcert_ocsp_entry_next(const unsigned char ** p, size_t * left,
  * library does not understand (::GCERT_ERR_UNSUPPORTED). */
 GCERT_Result gcert_ocsp_extensions_check(const unsigned char * p, size_t n);
 
+/* The id-pkix-ocsp-archive-cutoff (RFC 6960 4.4.4) of the singleExtensions
+ * @p p: 1 with @p *cutoff set, 0 when there is none that reads. */
+int gcert_ocsp_archive_cutoff(const unsigned char * p, size_t n, int64_t * cutoff);
+
+/* The OCSPResponse around the BasicOCSPResponse @p basic, as DER, written to
+ * @p out. Returns its length; with @p out NULL, only that. */
+size_t gcert_ocsp_wrap_basic(const unsigned char * basic, size_t len, unsigned char * out);
+
 /* Two INTEGER magnitudes equal, leading zero octets ignored. */
 int gcert_ocsp_same_uint(const unsigned char * a, size_t a_len,
     const unsigned char * b, size_t b_len);

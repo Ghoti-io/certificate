@@ -54,6 +54,10 @@ static inline void gcert_refuse_merge(const GCERT_RevocationOutcome * plain,
       }
     } else {
       out->status = GCERT_OUTCOME_UNCHECKED;
+      /* A past check's good answer may report a later revocation. */
+      out->revoked_at = 0;
+      out->reason_code = GCERT_REVOCATION_NO_REASON;
+      out->invalidity_date = 0;
       out->expires = strict->expires;
       out->reason = strict->status == GCERT_OUTCOME_REVOKED
           ? GCERT_REVOCATION_SIGNER : gcert_refused_reason(strict->reason);
