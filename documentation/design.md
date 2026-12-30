@@ -132,7 +132,23 @@ believed about a revocation only: believing one can only refuse, and a forger
 who can make a SHA-1 signature pass can then deny, but not accept. So such
 evidence calls nothing good, lifts no hold, keeps no stale list in force, and
 such a list takes no stronger one's place, in a check or a store
-(`GCERT_REVOCATION_WEAK_SIGNATURE`). `GCERT_RevocationPolicy::allow_sha1`
+(`GCERT_REVOCATION_WEAK_SIGNATURE`).
+
+It also changes nothing that stronger evidence says, which is the other half of
+"only refuse": a revocation's reason and date are read by callers that judge a
+signature made in the past, and a forged "certificateHold, a minute ago" must
+not replace "keyCompromise, last week". So a weak delta is never the delta that
+applies (it is read for what it adds, and the answer is not good while it is the
+newest); a weak entry is reported only where no other revokes, whatever their
+dates, and `weak` on the result says so to a caller that merges results; a stale
+permanent revocation is still read beside a fresh weak one; and a delegated
+responder that only a weak list revokes loses its good answers and not its
+revoked ones. What a check takes from weak evidence is remembered as known,
+so that a permanent revocation is still read after its signer's certificate
+ends, but not as accepted, which is what lets evidence displace other evidence
+in a store. One thing that follows: a store that is full may drop a weak list's
+certificateHold without marking older answers out of date, since marking them
+would be the weak list changing what they say. `GCERT_RevocationPolicy::allow_sha1`
 restores the ordinary reading, for a private deployment that still signs with
 SHA-1; the CA/Browser Forum Baseline Requirements (7.1.3.2) allow no SHA-1
 signature on a certificate, CRL or OCSP response signed since 2026-09-15. RFC

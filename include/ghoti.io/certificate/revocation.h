@@ -191,8 +191,8 @@ typedef struct GCERT_RevocationPolicy {
    * responder whose certificate is signed with it, **may only revoke**. A
    * revocation they state is believed, as it can only refuse; they call
    * nothing good (::GCERT_REVOCATION_WEAK_SIGNATURE), lift no hold, keep no
-   * stale list in force and take the place of no other evidence, in a check or
-   * in a store. The CA/Browser Forum Baseline Requirements (7.1.3.2) list no
+   * stale list in force, take the place of no other evidence and change
+   * nothing another says, in a check or in a store (GCERT_Revocation::weak). The CA/Browser Forum Baseline Requirements (7.1.3.2) list no
    * SHA-1 algorithm for a certificate, CRL or OCSP response signed since
    * 2026-09-15; older private deployments still sign with it, which is what
    * this is for.
@@ -290,7 +290,9 @@ typedef enum GCERT_RevocationReason {
    * carries a signature too weak for what it says: MD5, which is believed about
    * nothing, or SHA-1 under a policy without
    * GCERT_RevocationPolicy::allow_sha1, which is believed about a revocation
-   * only.
+   * only. A delegated responder that such a list revokes is
+   * ::GCERT_REVOCATION_RESPONDER for a good answer, and its revoked answers
+   * are still read.
    */
   GCERT_REVOCATION_WEAK_SIGNATURE
 } GCERT_RevocationReason;
@@ -370,6 +372,17 @@ typedef struct GCERT_Revocation {
    * the same. A caller that sees 1 lacks a list it should have.
    */
   int delta_only;
+  /**
+   * 1 with ::GCERT_REVOCATION_REVOKED when the revocation rests on evidence
+   * that may only revoke: a SHA-1 signature the policy does not allow
+   * (GCERT_RevocationPolicy::allow_sha1), a delegated responder certified
+   * that way, or a CRL signer that may not vouch. Such evidence is read only
+   * to add a revocation where no other states one: beside a revocation that
+   * does not rest on it, it changes neither the reason nor the date, and
+   * anyone who merges results from gcert_crl_check() and gcert_ocsp_check()
+   * should report one with @p weak 0 over one with @p weak 1. 0 otherwise.
+   */
+  int weak;
   GCERT_OcspSigner signer;        ///< Who signed the OCSP response, set whenever the times are (see above); ::GCERT_OCSP_SIGNER_NONE otherwise, and for a CRL.
   /**
    * The certificate whose own revocation is in question, as DER: with
@@ -663,11 +676,18 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * it, is read as a list whose signer may only revoke: what it lists revokes,
  * and it covers no reason, takes no other list's place and, about a CRL
  * issuer, leaves that issuer's own lists revoking and calling nothing good.
- * Such a delta adds revocations to the complete list, and its removeFromCRL
- * lifts nothing; it keeps no stale list in force; and when it is the delta
- * that applies (the greatest number), the answer is not good, whatever an
- * earlier delta said. Each of these is ::GCERT_REVOCATION_WEAK_SIGNATURE
- * where it is why there is no good answer.
+ * Such a delta is never "the delta that applies": that is the greatest
+ * numbered among the deltas that say all they say, which alone displaces older
+ * evidence and keeps a stale list in force. One that may only revoke, at least
+ * as new as that one, adds its revocations where nothing else states one;
+ * newer than it, the answer is not good. Each of these is
+ * ::GCERT_REVOCATION_WEAK_SIGNATURE where it is why there is no good answer.
+ *
+ * **What may only revoke changes nothing other evidence says.** Where evidence
+ * of both kinds revokes, the reason, the date and the rest are of the evidence
+ * that says all it says, a stale list's permanent revocation before a fresh
+ * one that may only revoke. GCERT_Revocation::weak marks a revocation that
+ * rests on the other kind alone.
  *
  * @param cert The certificate. Not NULL.
  * @param issuer Its issuer, from the validated path. Not NULL.
@@ -1429,6 +1449,7 @@ typedef struct GCERT_RevocationOutcome {
   int64_t expires;                ///< When the deciding evidence stops being fresh; 0 when none decided. Never after the caller's clock when @p stale is 1 (GCERT_Revocation::expires).
   int stale;                      ///< REVOKED: 1 when the revocation reported rests on evidence past its freshness, which no fresh evidence repeated (GCERT_Revocation::stale); 0 otherwise.
   int delta_only;                 ///< REVOKED: 1 when the revocation reported rests on a delta CRL with no complete list in force beside it (GCERT_Revocation::delta_only); 0 otherwise.
+  int weak;                       ///< REVOKED: 1 when nothing but evidence that may only revoke states it (GCERT_Revocation::weak); 0 otherwise.
   /**
    * What GCERT_RevocationCheck::max_revocation_checks left unread about this
    * certificate, whatever @p status is. With ::GCERT_UNREAD_REVOCATION it is

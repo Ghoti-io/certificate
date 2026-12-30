@@ -170,6 +170,9 @@ struct GCERT_RevEntry {
   int in_store;
   int verified;                   /* some key verified its signature, remembered or not */
   int accepted;                   /* a check took it, its signer in force (gcert_revstore_accept) */
+  int acknowledged;               /* a check took a revocation from it, on what may only revoke:
+                                   * known once stale, and nothing gives way to it
+                                   * (gcert_revstore_acknowledge) */
   int outdated;                   /* newer evidence was accepted that is not held (outdate) */
   unsigned char newer[NEWER_MAX][32];  /* the keys that verified such, while none has this entry */
   size_t newer_count;
@@ -1001,7 +1004,8 @@ static int take_place(GCERT_RevocationStore * s, const GCERT_RevEntry * e,
 
 /* gcert_revstore_add, its arguments checked. */
 static GCERT_Result add(GCERT_RevocationStore * s, unsigned kind, const void * der, size_t len,
-    unsigned origin, int64_t now, int * stored, const unsigned char * key, GCERT_RevEntry ** held) {
+    unsigned origin, int64_t now, int * stored, const unsigned char * key, int to_revoke,
+    GCERT_RevEntry ** held) {
   GCERT_RevEntry * e;
   GCERT_RevEntry * dead = NULL;  /* chained through dnext, freed after the unlock */
   Alias * spare_alias = NULL;    /* a CRL's issuer, should it be a new name */
@@ -1058,7 +1062,8 @@ static GCERT_Result add(GCERT_RevocationStore * s, unsigned kind, const void * d
           s->loaded++;
         }
         if (held != NULL) {
-          d->accepted = 1;
+          d->accepted |= !to_revoke;
+          d->acknowledged |= to_revoke;
           d->refs++;
           *held = d;
         }
@@ -1075,7 +1080,8 @@ static GCERT_Result add(GCERT_RevocationStore * s, unsigned kind, const void * d
   {
     unsigned may = pushes_out(s, e, held != NULL, now);
     int superseded = 0;
-    e->accepted = held != NULL;
+    e->accepted = held != NULL && !to_revoke;
+    e->acknowledged = held != NULL && to_revoke;
     if (key != NULL) {
       remember(e, key, 1, time_state(s, e, now));
     }
@@ -1113,7 +1119,7 @@ out:
 
 GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const void * der,
     size_t len, unsigned origin, int64_t now, int * stored, const unsigned char * key,
-    GCERT_RevEntry ** held) {
+    int to_revoke, GCERT_RevEntry ** held) {
   GCERT_Result r;
 
   if (stored != NULL) {
@@ -1127,8 +1133,8 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
       (kind != GCERT_EVIDENCE_CRL && kind != GCERT_EVIDENCE_OCSP)) {
     return GCERT_ERR_INVALID;
   }
-  r = add(s, kind, der, len, origin, now, stored, key, held);
-  if (r != GCERT_OK && held != NULL) {
+  r = add(s, kind, der, len, origin, now, stored, key, to_revoke, held);
+  if (r != GCERT_OK && held != NULL && !to_revoke) {
     outdate_refused(s, kind, der, len, key);
   }
   return r;
@@ -1137,13 +1143,13 @@ GCERT_Result gcert_revstore_add(GCERT_RevocationStore * s, unsigned kind, const 
 GCERT_Result gcert_revstore_add_crl(GCERT_RevocationStore * store, const void * der,
     size_t len, unsigned origin, int64_t now, int * stored) {
   return gcert_revstore_add(store, GCERT_EVIDENCE_CRL, der, len, origin, now, stored, NULL,
-      NULL);
+      0, NULL);
 }
 
 GCERT_Result gcert_revstore_add_ocsp(GCERT_RevocationStore * store, const void * der,
     size_t len, unsigned origin, int64_t now, int * stored) {
   return gcert_revstore_add(store, GCERT_EVIDENCE_OCSP, der, len, origin, now, stored, NULL,
-      NULL);
+      0, NULL);
 }
 
 /* The key that verified @p e, the first remembered; NULL when none has. */
@@ -1918,10 +1924,16 @@ void gcert_revstore_accept(GCERT_RevocationStore * s, GCERT_RevEntry * e, int64_
   free_dead(s, dead);
 }
 
+void gcert_revstore_acknowledge(GCERT_RevocationStore * s, GCERT_RevEntry * e) {
+  GCU_MUTEX_LOCK(s->lock);
+  e->acknowledged = 1;
+  GCU_MUTEX_UNLOCK(s->lock);
+}
+
 int gcert_revstore_known(GCERT_RevocationStore * s, const GCERT_RevEntry * e) {
   int known;
   GCU_MUTEX_LOCK(s->lock);
-  known = e->accepted || e->origin == GCERT_STORE_LOADED;
+  known = e->accepted || e->acknowledged || e->origin == GCERT_STORE_LOADED;
   GCU_MUTEX_UNLOCK(s->lock);
   return known;
 }

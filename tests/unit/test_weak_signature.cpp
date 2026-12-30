@@ -76,7 +76,15 @@ struct Verdict {
   GCERT_RevocationStatus status;
   GCERT_RevocationReason reason;
   int stale;
+  int weak;
+  int permanent;
+  int64_t revoked_at;
+  int reason_code;
 };
+
+Verdict verdict(const GCERT_Revocation & r) {
+  return {r.status, r.reason, r.stale, r.weak, r.permanent, r.revoked_at, r.reason_code};
+}
 
 Verdict crls(const std::string & cert, std::initializer_list<const char *> names,
     int allow_sha1 = 0, bool with_signer = false) {
@@ -105,7 +113,7 @@ Verdict crls(const std::string & cert, std::initializer_list<const char *> names
   GCERT_Revocation out;
   EXPECT_EQ(gcert_crl_check(&c.x, &ca.x, cands.data(), cands.size(), &opt, kNow, &out),
       GCERT_OK);
-  return {out.status, out.reason, out.stale};
+  return verdict(out);
 }
 
 Verdict ocsp(const std::string & cert, const std::string & name, int allow_sha1 = 0,
@@ -134,7 +142,7 @@ Verdict ocsp(const std::string & cert, const std::string & name, int allow_sha1 
   }
   GCERT_Revocation out;
   EXPECT_EQ(gcert_ocsp_check(&r, &ca.x, &c.x, kNow, &opt, &out), GCERT_OK);
-  return {out.status, out.reason, out.stale};
+  return verdict(out);
 }
 
 #define EXPECT_GOOD(v) \
@@ -198,7 +206,7 @@ TEST(WeakSignature, ADeltaSignedWithSha1AddsRevocations) {
 TEST(WeakSignature, ADeltaSignedWithSha1KeepsNoStaleListInForce) {
   EXPECT_GOOD(crls("good", {"old-sha256", "delta-empty-sha256"}));
   EXPECT_EQ(crls("good", {"old-sha256"}).status, GCERT_REVOCATION_UNUSABLE);
-  EXPECT_EQ(crls("good", {"old-sha256", "delta-empty-sha1"}).status, GCERT_REVOCATION_UNUSABLE);
+  EXPECT_WEAK(crls("good", {"old-sha256", "delta-empty-sha1"}));
   EXPECT_GOOD(crls("good", {"old-sha256", "delta-empty-sha1"}, 1));
   /* What it revokes is then read as from a stale list, and not otherwise. */
   EXPECT_EQ(crls("bad", {"old-sha256", "delta-empty-sha256"}).stale, 0);
@@ -290,12 +298,26 @@ namespace {
 struct PathAnswer {
   GCERT_OutcomeStatus status;
   GCERT_RevocationReason reason;
+  int stale;
+  int weak;
+  int64_t revoked_at;
+  int reason_code;
+  GCERT_Unread unread;
+  uint32_t checks;
+};
+
+/* Beyond the path and the evidence: when, with which CRL signers, and how many
+ * signatures may be verified. */
+struct With {
+  int64_t now = kNow;
+  const char * pool = nullptr;
+  uint32_t checks = 0;
 };
 
 /* The path [@p cert, ca], with @p fetched ("name.crl" or "name.ocsp") and
  * @p store. */
 PathAnswer path(const std::string & cert, std::initializer_list<const char *> fetched,
-    GCERT_RevocationStore * store, int allow_sha1 = 0) {
+    GCERT_RevocationStore * store, int allow_sha1 = 0, With with = With()) {
   Cert leaf(cert);
   Cert ca("ca");
   GCERT_X509 chain[2] = {leaf.x, ca.x};
@@ -322,12 +344,26 @@ PathAnswer path(const std::string & cert, std::initializer_list<const char *> fe
   in.fetched = answers.empty() ? nullptr : answers.data();
   in.fetched_count = answers.size();
   in.policy = &p;
+  in.max_revocation_checks = with.checks;
+  std::unique_ptr<Cert> signer;
+  const void * pool[1] = {nullptr};
+  size_t pool_lens[1] = {0};
+  if (with.pool != nullptr) {
+    signer.reset(new Cert(with.pool));
+    pool[0] = signer->der.data();
+    pool_lens[0] = signer->der.size();
+    in.pool = pool;
+    in.pool_lens = pool_lens;
+    in.pool_count = 1;
+  }
   GCERT_RevocationResult * out = nullptr;
-  EXPECT_EQ(gcert_revocation_check_path(&in, kNow, &out), GCERT_OK);
-  PathAnswer r = {GCERT_OUTCOME_UNCHECKED, GCERT_REVOCATION_NONE};
+  EXPECT_EQ(gcert_revocation_check_path(&in, with.now, &out), GCERT_OK);
+  PathAnswer r = {};
   if (out != nullptr) {
     EXPECT_GE(out->outcome_count, 1u);
-    r = {out->outcomes[0].status, out->outcomes[0].reason};
+    const GCERT_RevocationOutcome & o = out->outcomes[0];
+    r = {o.status, o.reason, o.stale, o.weak, o.revoked_at, o.reason_code, o.unread,
+        out->checks};
   }
   gcert_revocation_result_free(out);
   return r;
@@ -381,6 +417,189 @@ TEST(WeakSignature, ARevocationSignedWithSha1StaysInAStore) {
   ASSERT_EQ(path("good", {"good-sha256.ocsp"}, s.s).status, GCERT_OUTCOME_GOOD);
   EXPECT_EQ(path("good", {"revokes-good-sha1.ocsp"}, s.s).status, GCERT_OUTCOME_REVOKED);
   EXPECT_EQ(path("good", {}, s.s).status, GCERT_OUTCOME_REVOKED);
+}
+
+/* --- What may only revoke changes nothing the rest says ---------------------- */
+
+/* A delta of a higher number that may only revoke does not become "the delta
+ * that applies": the entry the other delta adds, or the hold, stands. */
+TEST(WeakSignature, ALaterWeakDeltaDisplacesNoStrongOne) {
+  EXPECT_REVOKED(crls("good", {"list-sha256", "delta-add-sha256", "delta-empty-sha1"}));
+  /* Nor does an older one add what a later strong one does not say. */
+  EXPECT_GOOD(crls("good", {"list-sha256", "delta-later-sha256", "delta-add-sha1"}));
+  /* Where no strong one says otherwise, what a weak one adds is said. */
+  const Verdict added = crls("good", {"list-sha256", "delta-hold-sha1"});
+  EXPECT_EQ(added.status, GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(added.reason_code, 6);
+  EXPECT_EQ(added.weak, 1);
+  /* A weak delta of no higher a number than the strong one takes nothing
+   * from the good that one states. */
+  EXPECT_GOOD(crls("good", {"list-sha256", "delta-empty-sha256", "delta-empty-sha1"}));
+  for (const char * strong : {"delta-add-sha256", "delta-hold-sha256"}) {
+    SCOPED_TRACE(strong);
+    const Verdict v = crls("good", {"list-sha256", strong, "delta-later-sha1"});
+    EXPECT_EQ(v.status, GCERT_REVOCATION_REVOKED) << "reason " << v.reason;
+    EXPECT_EQ(v.weak, 0);
+    EXPECT_EQ(path("good", {"list-sha256.crl", (std::string(strong) + ".crl").c_str(),
+                               "delta-later-sha1.crl", "good-sha256.ocsp"},
+                  nullptr).status,
+        GCERT_OUTCOME_REVOKED);
+  }
+  /* The newest delta calls nothing good when it may only revoke, and a
+   * response that says all it says still does. */
+  EXPECT_WEAK(crls("good", {"list-sha256", "delta-empty-sha256", "delta-later-sha1"}));
+  EXPECT_EQ(path("good", {"list-sha256.crl", "delta-empty-sha256.crl", "delta-later-sha1.crl",
+                             "good-sha256.ocsp"},
+                nullptr).status,
+      GCERT_OUTCOME_GOOD);
+  EXPECT_GOOD(crls("good", {"list-sha256", "delta-empty-sha256", "delta-later-sha1"}, 1));
+}
+
+TEST(WeakSignature, AWeakEntryRewritesNoStrongOne) {
+  for (const char * other : {"delta-rehold-sha1", "newer-hold-sha1"}) {
+    SCOPED_TRACE(other);
+    const Verdict v = crls("bad", {"list-sha256", other});
+    EXPECT_EQ(v.status, GCERT_REVOCATION_REVOKED);
+    EXPECT_EQ(v.reason_code, 1);
+    EXPECT_EQ(v.revoked_at, kNow - 86400);
+    EXPECT_EQ(v.permanent, 1);
+    EXPECT_EQ(v.weak, 0);
+  }
+  /* Nor does a weak permanent one rewrite a strong hold. */
+  const Verdict held = crls("bad", {"hold-sha256", "list-sha1"});
+  EXPECT_EQ(held.reason_code, 6);
+  EXPECT_EQ(held.weak, 0);
+  /* Nor a weak hold in force a strong permanent one that is stale. */
+  const Verdict stale = crls("bad", {"newer-hold-sha1", "old-sha256"});
+  EXPECT_EQ(stale.reason_code, 1);
+  EXPECT_EQ(stale.stale, 1);
+  EXPECT_EQ(stale.weak, 0);
+  /* A weak delta's removal of an entry is no revocation of its own. */
+  const Verdict removed = crls("bad", {"list-sha1", "delta-lift-sha1"});
+  EXPECT_EQ(removed.status, GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(removed.reason_code, 1);
+  /* What a stale weak list revokes is marked as such. */
+  const Verdict old = crls("bad", {"old-sha1"});
+  EXPECT_EQ(old.status, GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(old.stale, 1);
+  EXPECT_EQ(old.weak, 1);
+  /* Alone, it is what is said. */
+  const Verdict alone = crls("bad", {"newer-hold-sha1"});
+  EXPECT_EQ(alone.reason_code, 6);
+  EXPECT_EQ(alone.weak, 1);
+}
+
+TEST(WeakSignature, ThePathCheckPrefersWhatMayDoMoreThanRevoke) {
+  const int64_t listed = kNow - 86400;
+  for (const char * list : {"list-sha256.crl", "old-sha256.crl"}) {
+    SCOPED_TRACE(list);
+    const PathAnswer r = path("bad", {list, "holds-bad-sha1.ocsp"}, nullptr);
+    EXPECT_EQ(r.status, GCERT_OUTCOME_REVOKED);
+    EXPECT_EQ(r.reason_code, 1);
+    EXPECT_EQ(r.revoked_at, listed);
+    EXPECT_EQ(r.weak, 0);
+  }
+  const PathAnswer alone = path("bad", {"holds-bad-sha1.ocsp"}, nullptr);
+  EXPECT_EQ(alone.status, GCERT_OUTCOME_REVOKED);
+  EXPECT_EQ(alone.reason_code, 6);
+  EXPECT_EQ(alone.weak, 1);
+}
+
+/* A list that may only revoke takes a delegated responder's good answer away,
+ * and not its revocation. */
+TEST(WeakSignature, AResponderRevokedBySha1KeepsTheRevocationItStates) {
+  EXPECT_REVOKED(ocsp("bad", "delegated-revoked-checked", 0, nullptr, "list-sha256"));
+  const Verdict strong =
+      ocsp("bad", "delegated-revoked-checked", 0, nullptr, "no-responder-sha256");
+  EXPECT_EQ(strong.status, GCERT_REVOCATION_UNUSABLE);
+  EXPECT_EQ(strong.reason, GCERT_REVOCATION_RESPONDER);
+  EXPECT_REVOKED(ocsp("bad", "delegated-revoked-checked", 0, nullptr, "no-responder-sha1"));
+  const Verdict good =
+      ocsp("good", "delegated-good-checked", 0, nullptr, "no-responder-sha1");
+  EXPECT_EQ(good.status, GCERT_REVOCATION_UNUSABLE);
+  EXPECT_EQ(good.reason, GCERT_REVOCATION_RESPONDER);
+  /* Allowed, SHA-1 says all of it. */
+  EXPECT_EQ(ocsp("bad", "delegated-revoked-checked", 1, nullptr, "no-responder-sha1").reason,
+      GCERT_REVOCATION_RESPONDER);
+}
+
+/* A permanent revocation is still read once the certificate of the CRL signer
+ * or responder that signed it has ended, whatever it was signed with. */
+TEST(WeakSignature, APermanentRevocationOutlivesItsSignerWhenSignedWithSha1) {
+  With then;
+  then.pool = "signer-short";
+  With later = then;
+  later.now = kNow + 7200;
+  for (const char * list : {"short-sha256.crl", "short-sha1.crl"}) {
+    SCOPED_TRACE(list);
+    /* "plain-sha256", the CA's own, is what says the signer stands. */
+    Store s;
+    ASSERT_EQ(path("bad", {list, "plain-sha256.crl"}, s.s, 0, then).status,
+        GCERT_OUTCOME_REVOKED);
+    const PathAnswer r = path("bad", {}, s.s, 0, later);
+    EXPECT_EQ(r.status, GCERT_OUTCOME_REVOKED) << "reason " << r.reason;
+    EXPECT_EQ(r.stale, 1);
+    /* One never taken in time is not: it may have been dated back. */
+    EXPECT_NE(path("bad", {list, "plain-sha256.crl"}, nullptr, 0, later).status,
+        GCERT_OUTCOME_REVOKED);
+  }
+  With after;
+  after.now = kNow + 7200;
+  Store s;
+  ASSERT_EQ(path("bad", {"delegated-revoked-short-sha1.ocsp"}, s.s).status,
+      GCERT_OUTCOME_REVOKED);
+  EXPECT_EQ(path("bad", {}, s.s, 0, after).status, GCERT_OUTCOME_REVOKED);
+}
+
+/* A response that may only revoke takes no stored one's place, though it says
+ * all that one says for longer. */
+TEST(WeakSignature, AWeakResponseReplacesNoStrongOneInAStore) {
+  With later;
+  later.now = kNow + 2 * 86400;
+  for (const char * newer : {"revoked-later-sha256.ocsp", "revoked-later-sha1.ocsp"}) {
+    SCOPED_TRACE(newer);
+    const bool weak = std::strstr(newer, "sha1") != nullptr;
+    Store s;
+    ASSERT_EQ(path("bad", {"revoked-sha256.ocsp"}, s.s).status, GCERT_OUTCOME_REVOKED);
+    ASSERT_EQ(s.entries(), 1u);
+    EXPECT_EQ(path("bad", {newer}, s.s, 0, later).status, GCERT_OUTCOME_REVOKED);
+    EXPECT_EQ(s.entries(), weak ? 2u : 1u);
+  }
+}
+
+/* A list the application added as fetched is known once a check has taken a
+ * revocation from it, SHA-1 or not. */
+TEST(WeakSignature, AWeakListAlreadyInAStoreIsKnownOnceRead) {
+  With then;
+  then.pool = "signer-short";
+  With later = then;
+  later.now = kNow + 7200;
+  for (const char * name : {"short-sha256.crl", "short-sha1.crl"}) {
+    SCOPED_TRACE(name);
+    const Bytes list = load(name);
+    Store s;
+    ASSERT_EQ(gcert_revstore_add_crl(s.s, list.data(), list.size(), GCERT_STORE_FETCHED, kNow,
+                  nullptr),
+        GCERT_OK);
+    ASSERT_EQ(path("bad", {"plain-sha256.crl"}, s.s, 0, then).status, GCERT_OUTCOME_REVOKED);
+    EXPECT_EQ(path("bad", {}, s.s, 0, later).status, GCERT_OUTCOME_REVOKED);
+  }
+}
+
+/* MD5 says nothing, a revocation included: not from a delta, not from one of a
+ * higher number than a usable one, not from anything stale; and it costs no
+ * signature verification. */
+TEST(WeakSignature, Md5EvidenceRevokesNothingAnywhere) {
+  for (int allow : {0, 1}) {
+    EXPECT_GOOD(crls("good", {"list-sha256", "delta-empty-sha256", "delta-later-md5"}, allow));
+    EXPECT_GOOD(crls("good", {"list-sha256", "delta-later-md5"}, allow));
+    EXPECT_NE(crls("good", {"delta-later-md5"}, allow).status, GCERT_REVOCATION_REVOKED);
+    EXPECT_NE(crls("bad", {"old-md5"}, allow).status, GCERT_REVOCATION_REVOKED);
+  }
+  const PathAnswer without = path("good", {"old-sha256.crl"}, nullptr);
+  const PathAnswer with = path("good", {"old-sha256.crl", "delta-later-md5.crl"}, nullptr);
+  EXPECT_EQ(with.status, without.status);
+  EXPECT_EQ(with.checks, without.checks);
 }
 
 int main(int argc, char ** argv) {

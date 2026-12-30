@@ -89,6 +89,7 @@ typedef struct Rec {
   int usable;                     /* its own check made it usable: a fetched answer
                                      may go into the store */
   int accepted;                   /* and its signer's own status was asked (accepted) */
+  int acknowledged;               /* the same of one that may only revoke (acknowledged) */
   int outdated;                   /* what the store said of @p entry, for a Rec */
   int known;                      /* detached from it (refuse_keys) */
 } Rec;
@@ -393,11 +394,22 @@ static void accepted(Ctx * c, Rec * rec) {
   }
 }
 
+/* The same of what may only revoke: it is known from now on, so that what it
+ * revokes for good is read once its signer's certificate ends, and it takes no
+ * other evidence's place. */
+static void acknowledged(Ctx * c, Rec * rec) {
+  rec->acknowledged = 1;
+  if (rec->entry != NULL) {
+    gcert_revstore_acknowledge(c->in->store, rec->entry);
+  }
+}
+
 /* A CRL passed every step and decided: worth keeping, if it was fetched. It is
  * accepted unless its signer may only revoke (@p vouched is 0), or nothing asked
  * how that one stands: @p unasked, when it is no certificate of the path, whose
  * own status the check is about. */
-static void hook_used(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unasked, int vouched) {
+static void hook_used(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unasked,
+    GCERT_Vouched vouched) {
   Ctx * c = (Ctx *)ctx;
   Rec * rec = rec_of(crl, offsetof(Rec, crl));
   size_t i;
@@ -407,8 +419,10 @@ static void hook_used(void * ctx, const GCERT_Crl * crl, const GCERT_X509 * unas
       unasked = NULL;
     }
   }
-  if (unasked == NULL && vouched) {
+  if (unasked == NULL && vouched == GCERT_VOUCHED) {
     accepted(c, rec);
+  } else if (unasked == NULL && vouched == GCERT_VOUCHED_TO_REVOKE) {
+    acknowledged(c, rec);
   }
 }
 
@@ -601,7 +615,11 @@ static int report_rank(GCERT_RevocationReason r) {
 static int rev_cmp(const Item * a, const Item * b) {
   GCERT_RevocationFooting fa = {a->r.permanent, a->r.stale, a->r.delta_only};
   GCERT_RevocationFooting fb = {b->r.permanent, b->r.stale, b->r.delta_only};
-  int c = gcert_revocation_order(fa, fb);
+  /* What may only revoke is reported when nothing else revokes. */
+  int c = a->r.weak - b->r.weak;
+  if (c == 0) {
+    c = gcert_revocation_order(fa, fb);
+  }
   if (c == 0) {
     c = cmp_i64(a->r.revoked_at, b->r.revoked_at);
   }
@@ -815,7 +833,11 @@ static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X50
   if (r == GCERT_OK && (it->r.status == GCERT_REVOCATION_GOOD ||
           it->r.status == GCERT_REVOCATION_REVOKED)) {
     rec->usable |= !it->limited;
-    accepted(c, rec);
+    if (it->r.weak) {
+      acknowledged(c, rec);
+    } else {
+      accepted(c, rec);
+    }
   }
   if (r == GCERT_ERR_LIMIT) {
     return GCERT_OK;  /* the response is unusable: it->r says MALFORMED */
@@ -919,6 +941,7 @@ static GCERT_Result decide(Ctx * c, CertState * st, const Items * items,
   if (rev != NULL) {
     out->status = GCERT_OUTCOME_REVOKED;
     pick = rev;
+    out->weak = rev->r.weak;
     out->stale = rev->r.stale;
     out->delta_only = rev->r.delta_only;
     out->revoked_at = rev->r.revoked_at;
@@ -1517,10 +1540,10 @@ static void store_fetched(Ctx * c, Kept * kept) {
     if (!f->parsed || !f->usable) {
       continue;
     }
-    if (!f->accepted) {
+    if (!f->accepted && !f->acknowledged) {
       /* As an application adds one: a check that reads it there verifies it. */
       r = gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,
-          NULL, NULL, NULL);
+          NULL, NULL, 0, NULL);
       kept->held += r == GCERT_OK;
       kept->refused += r != GCERT_OK;
       if (r != GCERT_OK) {
@@ -1531,7 +1554,7 @@ static void store_fetched(Ctx * c, Kept * kept) {
     for (m = 0; m < f->memo_count && !f->memo[m].ok; m++) {
     }
     r = gcert_revstore_add(c->in->store, f->kind, f->der, f->len, GCERT_STORE_FETCHED, c->now,
-        NULL, m < f->memo_count ? f->memo[m].key : NULL, &e);
+        NULL, m < f->memo_count ? f->memo[m].key : NULL, !f->accepted, &e);
     if (r != GCERT_OK) {
       kept->why = r;
       kept->refused++;
@@ -1785,7 +1808,8 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   c.hook.defer_stale = 0;
   for (i = 0; i < checked; i++) {
     const CertState * st = &states[i];
-    if (!st->put_off || res->outcomes[i].status == GCERT_OUTCOME_REVOKED) {
+    if (!st->put_off || (res->outcomes[i].status == GCERT_OUTCOME_REVOKED &&
+            !res->outcomes[i].weak)) {
       continue;  /* none, or it could change nothing */
     }
     r = evaluate(&c, i, &states[i], &res->outcomes[i]);

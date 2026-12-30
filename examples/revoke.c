@@ -32,7 +32,8 @@
  * `--nonce <64 hex digits>` (the nonce the request carried), `--require-nonce`
  * and `--allow-sha1` (believe a SHA-1 signature about more than a revocation).
  * Prints `good`, `revoked` (`revoked stale` when the evidence has expired,
- * `revoked delta` when the CRL is a delta) or
+ * `revoked delta` when the CRL is a delta, `revoked weak` when only evidence
+ * that may only revoke states it) or
  * `unusable <reason>` and exits 0, 1 or 2. These read each file into a buffer of GCERT_X509_DER_MAX bytes, the response or list being checked into one of GCERT_OCSP_DER_MAX; `revoke path`
  * reads a list of any size.
  *
@@ -46,7 +47,8 @@
  * `good`, `revoked <reason code>` (for the first certificate from the
  * anchor's end that is not good; -1 for no reason given; followed by `stale`
  * when the evidence has expired, and by `delta` when it is a delta CRL with
- * no complete list beside it), `unusable
+ * no complete list beside it, then by `weak` when only evidence that may only
+ * revoke states it), `unusable
  * <reason>` (likewise), or `invalid-path <result>`, and exits 0 for good, 1
  * for revoked and 2 otherwise. `--no-deltas` sets the policy's use_deltas to
  * ignore delta CRLs.
@@ -500,8 +502,8 @@ static int path(int argc, char ** argv) {
     if (out.status == GCERT_REVOCATION_REVOKED) {
       /* A revocation found before an error still stands. */
       /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
-      printf("revoked %d%s%s\n", out.reason_code, out.stale ? " stale" : "",
-          out.delta_only ? " delta" : "");
+      printf("revoked %d%s%s%s\n", out.reason_code, out.stale ? " stale" : "",
+          out.delta_only ? " delta" : "", out.weak ? " weak" : "");
       code = 1;
     } else if (r != GCERT_OK) {
       code = 3;
@@ -678,7 +680,8 @@ int main(int argc, char ** argv) {
   }
   if (out.status == GCERT_REVOCATION_REVOKED) {
     /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
-    printf("revoked%s%s\n", out.stale ? " stale" : "", out.delta_only ? " delta" : "");
+    printf("revoked%s%s%s\n", out.stale ? " stale" : "", out.delta_only ? " delta" : "",
+        out.weak ? " weak" : "");
     return 1;
   }
   /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */

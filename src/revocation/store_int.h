@@ -90,7 +90,9 @@ void gcert_revstore_unref(GCERT_RevocationStore * store, GCERT_RevEntry ** entri
  * @p entry is not NULL it receives a reference to the entry now holding these
  * bytes (the one added, or the one already held), or NULL when none does; it
  * is asked for by a caller whose check verified and accepted them
- * (gcert_revstore_accept), and the entry makes room as a verified one. @p key
+ * (gcert_revstore_accept), and the entry makes room as a verified one. With
+ * @p to_revoke the check took a revocation from them on what may only revoke:
+ * the entry is acknowledged instead (gcert_revstore_acknowledge). @p key
  * is the key that verified them, as
  * gcert_revstore_memo_get takes it, or NULL when it is not at hand. The store
  * remembers it, counts what the entry takes the place of as room, and lets it
@@ -98,7 +100,7 @@ void gcert_revstore_unref(GCERT_RevocationStore * store, GCERT_RevEntry ** entri
  * not added, which is GCERT_OK. */
 GCERT_Result gcert_revstore_add(GCERT_RevocationStore * store, unsigned kind,
     const void * der, size_t len, unsigned origin, int64_t now, int * stored,
-    const unsigned char * key, GCERT_RevEntry ** entry);
+    const unsigned char * key, int to_revoke, GCERT_RevEntry ** entry);
 
 /* An entry's kind (GCERT_EVIDENCE_*), bytes and views. */
 unsigned gcert_reventry_kind(const GCERT_RevEntry * e);
@@ -132,8 +134,13 @@ int gcert_revstore_outdated(GCERT_RevocationStore * store, const GCERT_RevEntry 
  * gcert_revstore_add_crl). */
 void gcert_revstore_accept(GCERT_RevocationStore * store, GCERT_RevEntry * e, int64_t now);
 
-/* Did the caller load @p e, or has a check accepted it in time
- * (gcert_revstore_accept)? */
+/* A check took a revocation from @p e, its signer in force, on evidence that
+ * may only revoke (a SHA-1 signature the policy does not allow). It is known
+ * from then on, and takes no other entry's place. */
+void gcert_revstore_acknowledge(GCERT_RevocationStore * store, GCERT_RevEntry * e);
+
+/* Did the caller load @p e, or has a check accepted or acknowledged it in
+ * time? */
 int gcert_revstore_known(GCERT_RevocationStore * store, const GCERT_RevEntry * e);
 
 /* Did the caller load @p e, or has some key verified its signature? */

@@ -19,6 +19,9 @@
 #                                one key, its certificate signed with <hash>
 #   resp-checked.der             the same without nocheck, signed with SHA-256
 #   signer.der (serial 0x30)     a second key of the CA's name, for CRLs only
+#   signer-short.der (0x31), resp-short-<hash>.der
+#                                the same two keys, certificates that end an
+#                                hour after NOW
 #   <name>.crl, <name>.ocsp      as the table in main() says
 #
 # <hash> is sha256, sha1, md5, or for a CRL and a response also mgf1:
@@ -129,9 +132,10 @@ def main():
 
         ca_name = name("weak ca")
 
-        def certificate(serial, subject, key, how, extensions):
+        def certificate(serial, subject, key, how, extensions,
+                        ends=NOW + 3650 * DAY):
             tbs = seq(tlv(0xa0, integer(2)), integer(serial), ALGORITHMS[how],
-                      ca_name, seq(utc(NOW - 30 * DAY), utc(NOW + 3650 * DAY)),
+                      ca_name, seq(utc(NOW - 30 * DAY), utc(ends)),
                       subject, spki[key], tlv(0xa3, seq(*extensions)))
             return seq(tbs, ALGORITHMS[how], signature("ca", how, tbs))
 
@@ -159,6 +163,17 @@ def main():
         save("signer.der", certificate(0x30, ca_name, "resp", "sha256", [
             extension("2.5.29.15", tlv(0x03, b"\x01\x02"), True)]))
 
+        save("signer-short.der", certificate(0x31, ca_name, "resp", "sha256", [
+            extension("2.5.29.15", tlv(0x03, b"\x01\x02"), True)],
+            ends=NOW + HOUR))
+        short = {}
+        for how in ("sha256", "sha1"):
+            short[how] = certificate(0x32, name("weak responder"), "resp",
+                                     "sha256", [
+                extension("2.5.29.15", tlv(0x03, b"\x07\x80"), True),
+                extension("2.5.29.37", seq(oid("1.3.6.1.5.5.7.3.9"))),
+                extension("1.3.6.1.5.5.7.48.1.5", NULL)], ends=NOW + HOUR)
+
         # A delta is looked for only where the list or the certificate says
         # there may be one.
         freshest = extension("2.5.29.46", seq(seq(tlv(0xa0, tlv(
@@ -166,12 +181,13 @@ def main():
 
         def crl(file_name, how, entries, number, base=None, issued=NOW - HOUR,
                 until=NOW + DAY, signer="ca"):
-            """@p entries: (serial, reason or None)."""
+            """@p entries: (serial, reason or None[, revocationDate])."""
             listed = b""
-            for serial, reason in entries:
+            for serial, reason, *at in entries:
                 ext = b"" if reason is None else seq(extension(
                     "2.5.29.21", tlv(0x0a, bytes([reason]))))
-                listed += seq(integer(serial), utc(NOW - DAY), ext)
+                listed += seq(integer(serial),
+                              utc(at[0] if at else NOW - DAY), ext)
             extensions = [extension("2.5.29.20", integer(number))]
             if base is None:
                 extensions.append(freshest)
@@ -207,6 +223,27 @@ def main():
         # A list of the CA's older than any "no-signer", which lists nobody.
         crl("plain-sha256", "sha256", [], 4)
         crl("by-signer", "sha256", [(0x11, compromise)], 20, signer="resp")
+        # Deltas numbered past "delta-add": an empty one, and one that puts
+        # `bad` on hold at a later date.
+        crl("delta-later-sha1", "sha1", [], 7, base=5)
+        crl("delta-rehold-sha1", "sha1", [(0x11, hold, NOW - 60)], 7, base=5)
+        crl("delta-hold-sha256", "sha256", [(0x10, hold)], 6, base=5)
+        crl("delta-hold-sha1", "sha1", [(0x10, hold)], 6, base=5)
+        crl("delta-later-sha256", "sha256", [], 7, base=5)
+        # A later complete list that puts `bad` on hold.
+        crl("newer-hold-sha1", "sha1", [(0x11, hold, NOW - 60)], 9,
+            issued=NOW - 30)
+        # MD5: a delta of a higher number that revokes `good` for good, and a
+        # list and a delta past their nextUpdate.
+        crl("delta-later-md5", "md5", [(0x10, compromise)], 8, base=5)
+        crl("old-md5", "md5", [(0x11, compromise)], 5,
+            issued=NOW - 10 * DAY, until=NOW - 5 * DAY)
+        # By a CRL signer whose certificate ends before the list does.
+        for how in ("sha256", "sha1"):
+            crl("short-" + how, how, [(0x11, compromise)], 20, signer="resp")
+        # The CA revoking the responder that is checked (0x25).
+        for how in ("sha256", "sha1"):
+            crl("no-responder-" + how, how, [(0x25, compromise)], 5)
 
         def cert_id(serial):
             bits = items(spki["ca"])[1]  # the BIT STRING, header and all
@@ -217,11 +254,11 @@ def main():
                        integer(serial))
 
         def ocsp(file_name, how, serial, revoked, signer="ca", certs=(),
-                 issued=NOW - HOUR):
-            status = (tlv(0xa1, gen(NOW - DAY) + tlv(0xa0, tlv(0x0a, b"\x01")))
+                 issued=NOW - HOUR, reason=1, at=NOW - DAY, until=NOW + DAY):
+            status = (tlv(0xa1, gen(at) + tlv(0xa0, tlv(0x0a, bytes([reason]))))
                       if revoked else tlv(0x80, b""))
             single = seq(cert_id(serial), status, gen(issued),
-                         tlv(0xa0, gen(NOW + DAY)))
+                         tlv(0xa0, gen(until)))
             responder = ca_name if signer == "ca" else name("weak responder")
             tbs = seq(tlv(0xa1, responder), gen(NOW - 60), seq(single))
             basic = seq(tbs, ALGORITHMS[how], signature(signer, how, tbs),
@@ -246,6 +283,14 @@ def main():
         # Later than the good answers, and it revokes `good`.
         for how in ("sha256", "sha1"):
             ocsp("revokes-good-" + how, how, 0x10, True, issued=NOW - 30)
+        ocsp("holds-bad-sha1", "sha1", 0x11, True, reason=hold, at=NOW - 2 * DAY)
+        # Still in force once "revoked-sha256" is not.
+        for how in ("sha256", "sha1"):
+            ocsp("revoked-later-" + how, how, 0x11, True, until=NOW + 3 * DAY)
+        ocsp("delegated-revoked-checked", "sha256", 0x11, True, "resp",
+             [checked])
+        ocsp("delegated-revoked-short-sha1", "sha1", 0x11, True, "resp",
+             [short["sha1"]])
 
 
 if __name__ == "__main__":

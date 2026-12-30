@@ -2320,7 +2320,7 @@ GCERT_RevHook counted_hook(Counted * c) {
   h.cert_sig = [](void *, const GCERT_X509 * cert, const GCERT_X509 * signer) -> GCERT_Result {
     return gcert_x509_signed_by(cert, signer);
   };
-  h.crl_used = [](void * ctx, const GCERT_Crl * crl, const GCERT_X509 *, int) {
+  h.crl_used = [](void * ctx, const GCERT_Crl * crl, const GCERT_X509 *, GCERT_Vouched) {
     static_cast<Counted *>(ctx)->used.push_back(crl->this_update);
   };
   return h;

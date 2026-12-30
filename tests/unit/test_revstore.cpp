@@ -180,7 +180,7 @@ GCERT_RevEntry * add_held(GCERT_RevocationStore * s, const Bytes & der, unsigned
   GCERT_RevEntry * e = nullptr;
   int stored = -1;
   EXPECT_EQ(gcert_revstore_add(s, GCERT_EVIDENCE_CRL, der.data(), der.size(), origin, kNow,
-      &stored, nullptr, &e), GCERT_OK);
+      &stored, nullptr, 0, &e), GCERT_OK);
   EXPECT_EQ(stored, 1);
   EXPECT_NE(e, nullptr);
   held.push_back(e);
@@ -649,7 +649,7 @@ TEST(RevStore, TheOrderInWhichEntriesMakeRoom) {
     GCERT_RevEntry * e = nullptr;
     int stored = 0;
     GCERT_Result r = gcert_revstore_add(s, GCERT_EVIDENCE_CRL, der.data(), der.size(),
-        kind.origin, kNow, &stored, nullptr, kind.verified ? &e : nullptr);
+        kind.origin, kNow, &stored, nullptr, 0, kind.verified ? &e : nullptr);
     if (e != nullptr) {
       gcert_revstore_memo_put(s, e, k, 1, kNow);
       gcert_revstore_unref(s, &e, 1);
@@ -852,7 +852,7 @@ TEST(RevStore, ALaterAnswerReplacesAnExpiredOneThatSaysTheSame) {
     for (int i = 0; i < 2; i++) {
       const Bytes & der = i ? c.then : c.first;
       ASSERT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_OCSP, der.data(), der.size(),
-          GCERT_STORE_FETCHED, kNow, nullptr, nullptr, &e[i]), GCERT_OK);
+          GCERT_STORE_FETCHED, kNow, nullptr, nullptr, 0, &e[i]), GCERT_OK);
       ASSERT_NE(e[i], nullptr);
       gcert_revstore_memo_put(st.s, e[i], k, i ? c.ok : 1, kNow);
     }
@@ -918,7 +918,7 @@ TEST(RevStore, AVerifiedNewcomerInAStoreWithRoomForOne) {
     GCERT_RevEntry * two = nullptr;
     int stored = 9;
     EXPECT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, c.then.data(), c.then.size(),
-        GCERT_STORE_FETCHED, kNow, &stored, c.key, &two), c.result);
+        GCERT_STORE_FETCHED, kNow, &stored, c.key, 0, &two), c.result);
     EXPECT_EQ(stored, c.stored);
     EXPECT_EQ(two != nullptr, c.stored == 1);
     EXPECT_EQ(st.stats().entries, 1u);
@@ -963,7 +963,7 @@ TEST(RevStore, WhoseLaterListCountsIsDecidedWhenTheOlderOneVerifies) {
         for (int n = 1; n <= keys; n++) {
           GCERT_RevEntry * two = nullptr;
           EXPECT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, later.data(), later.size(),
-              GCERT_STORE_FETCHED, kNow, nullptr, key(n).data(), &two), GCERT_ERR_LIMIT);
+              GCERT_STORE_FETCHED, kNow, nullptr, key(n).data(), 0, &two), GCERT_ERR_LIMIT);
         }
       }
       EXPECT_EQ(gcert_revstore_outdated(st.s, one), keys > 4);
@@ -1271,7 +1271,7 @@ TEST(RevStore, SignatureMemo) {
   Bytes der = crlb::build(ca_list());
   GCERT_RevEntry * e = nullptr;
   ASSERT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, der.data(), der.size(),
-      GCERT_STORE_LOADED, kNow, &stored, nullptr, &e), GCERT_OK);
+      GCERT_STORE_LOADED, kNow, &stored, nullptr, 0, &e), GCERT_OK);
   ASSERT_NE(e, nullptr);
   unsigned char k1[32], k2[32];
   std::memset(k1, 1, sizeof k1);
@@ -1296,7 +1296,7 @@ TEST(RevStore, SignatureMemo) {
   /* The same bytes added again hand back the same entry. */
   GCERT_RevEntry * again = nullptr;
   ASSERT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, der.data(), der.size(),
-      GCERT_STORE_FETCHED, kNow, &stored, nullptr, &again), GCERT_OK);
+      GCERT_STORE_FETCHED, kNow, &stored, nullptr, 0, &again), GCERT_OK);
   EXPECT_EQ(stored, 0);
   EXPECT_EQ(again, e);
   GCERT_RevEntry * refs[2] = {e, again};
@@ -1917,14 +1917,14 @@ TEST(RevStore, ARefusedNewcomerMarksWhateverTheStoreRanOutOf) {
           const Bytes & old = again ? then[kind] : first[kind];
           GCERT_RevEntry * one = nullptr;
           GCERT_Result r = gcert_revstore_add(st.s, kinds[kind], old.data(), old.size(),
-              GCERT_STORE_FETCHED, kNow, nullptr, verified ? k : nullptr, &one);
+              GCERT_STORE_FETCHED, kNow, nullptr, verified ? k : nullptr, 0, &one);
           ASSERT_EQ(r, GCERT_OK);
           if (at != 0) {
             live.fail_at = live.calls + at;
           }
           GCERT_RevEntry * two = nullptr;
           r = gcert_revstore_add(st.s, kinds[kind], then[kind].data(), then[kind].size(),
-              GCERT_STORE_FETCHED, kNow, nullptr, verified ? k : nullptr, verified ? &two : nullptr);
+              GCERT_STORE_FETCHED, kNow, nullptr, verified ? k : nullptr, 0, verified ? &two : nullptr);
           live.fail_at = 0;
           if (r != GCERT_OK) {
             EXPECT_EQ(r, at == 0 ? GCERT_ERR_LIMIT : GCERT_ERR_OOM);
@@ -2020,7 +2020,7 @@ TEST(RevStore, WhatNoCheckAcceptedTakesNoPlace) {
     GCERT_RevEntry * between = nullptr;
     const Bytes next = list_no("ca", 4, named, 0);
     EXPECT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, next.data(), next.size(),
-        GCERT_STORE_FETCHED, kNow, nullptr, k, &between), GCERT_OK);
+        GCERT_STORE_FETCHED, kNow, nullptr, k, 0, &between), GCERT_OK);
     EXPECT_NE(between, nullptr);
     if (between != nullptr) {
       held.push_back(between);
@@ -2039,7 +2039,7 @@ TEST(RevStore, WhatNoCheckAcceptedTakesNoPlace) {
     EXPECT_EQ(st.stats().entries, 2u);
     GCERT_RevEntry * again = nullptr;
     ASSERT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_CRL, later.data(), later.size(),
-        GCERT_STORE_FETCHED, kNow, nullptr, k, &again), GCERT_OK);
+        GCERT_STORE_FETCHED, kNow, nullptr, k, 0, &again), GCERT_OK);
     EXPECT_EQ(again, held[1]);
     held.push_back(again);
     gcert_revstore_memo_put(st.s, again, k, 1, kNow);
@@ -2076,7 +2076,7 @@ TEST(RevStore, WhatNoCheckAcceptedTakesNoPlace) {
     Store st;
     GCERT_RevEntry * one = nullptr;
     EXPECT_EQ(gcert_revstore_add(st.s, GCERT_EVIDENCE_OCSP, first.data(), first.size(),
-        GCERT_STORE_FETCHED, kNow, nullptr, k, &one), GCERT_OK);
+        GCERT_STORE_FETCHED, kNow, nullptr, k, 0, &one), GCERT_OK);
     EXPECT_EQ(st.add_ocsp(then, GCERT_STORE_FETCHED, nullptr), GCERT_OK);
     GCERT_RevCertId id;
     ASSERT_EQ(gcert_revstore_cert_id(&w.leaf.x, &w.ca.x, &id), 1);

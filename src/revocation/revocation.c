@@ -297,9 +297,12 @@ typedef struct Memo {
   GCERT_RevocationReason signer_why;
   const GCERT_X509 * signer;
   long pool_at;
-  const GCERT_X509 * delta_signer;  /* the (signer, certificate) step 8 last ran for */
-  const GCERT_X509 * delta_cert;
-  size_t delta;                     /* the candidate it chose, or NONE */
+  /* The (signer, certificate) step 8 last ran for, and the candidate it
+   * chose, or NONE: among the deltas that say all they say, then among those
+   * that may only revoke. */
+  const GCERT_X509 * delta_signer[2];
+  const GCERT_X509 * delta_cert[2];
+  size_t delta[2];
   const GCERT_X509 * rescued_for;   /* the certificate a delta last kept it in force for */
   size_t place;                     /* into Ctx::places */
 } Memo;
@@ -370,6 +373,7 @@ typedef struct Ctx {
 typedef struct Gather {
   unsigned mask;              /* reasons_mask */
   int revoked;
+  int weak;                   /* the revoking entry rests on what may only revoke */
   int doubted;                /* at depth 1: a list whose signer may only revoke says revoked */
   int stale;                  /* the revoking entry is on a list past its freshness */
   int delta_only;             /* ... on a delta with no complete list in force beside it */
@@ -1077,9 +1081,6 @@ static int rescuable(Ctx * c, size_t i, const GCERT_X509 * cert) {
 static void unread(Ctx * c, Gather * g, size_t i, const GCERT_X509 * cert) {
   GCERT_CrlLookup look;
   GCERT_RevocationReason why = list_fresh(c, i);
-  if (crl_strength(c->crls[i].crl, &c->p) == SIG_BROKEN) {
-    return;
-  }
   g->unread.other = 1;
   if (!readable(c, i, cert, &look) || !look.found ||
       look.entry.reason_code == REASON_REMOVE_FROM_CRL) {
@@ -1136,25 +1137,43 @@ static int delta_fits(const GCERT_Crl * d, const GCERT_Crl * l) {
 }
 
 /* Step 8: the delta that applies to candidate @p i, if any, and what it says
- * about @p cert. The greatest number first, so the first that qualifies. */
+ * about @p cert. The greatest number first, so the first that qualifies.
+ *
+ * With @p weak 0, among the deltas that say all they say: one signed with what
+ * may only revoke is never "the delta that applies", so it displaces nothing,
+ * keeps no stale list in force and takes no other delta's place. With @p weak
+ * 1, the latest of those that may only revoke and is at least as new as the
+ * one the first reading chose: for what it adds, and no more. */
 static const GCERT_Crl * find_delta(Ctx * c, size_t i, const GCERT_X509 * signer,
-    const GCERT_X509 * cert, Gather * g, GCERT_CrlLookup * dlook) {
+    const GCERT_X509 * cert, int weak, Gather * g, GCERT_CrlLookup * dlook) {
   const GCERT_Crl * l = c->crls[i].crl;
+  const Strength wanted = weak ? SIG_WEAK : SIG_FINE;
   Memo * m = &c->memo[i];
+  const GCERT_Crl * floor = NULL;
   size_t k;
   size_t end;
 
   if (could_update(c, i) == NULL) {
     return NULL;
   }
-  if (m->delta_signer != signer || m->delta_cert != cert) {
+  if (weak) {
+    GCERT_CrlLookup other;
+    floor = find_delta(c, i, signer, cert, 0, g, &other);
+    if (c->error != GCERT_OK) {
+      return NULL;
+    }
+  }
+  if (m->delta_signer[weak] != signer || m->delta_cert[weak] != cert) {
     size_t found = NONE;
     end = deltas_above(c, &c->places[m->place], l);
     for (k = c->places[m->place].deltas; k < end && found == NONE; k++) {
       size_t j = c->rows[k].i;
+      const GCERT_Crl * d = c->crls[j].crl;
       GCERT_CrlLookup look;
-      if (!delta_fits(c->crls[j].crl, l) || list_fresh(c, j) != GCERT_REVOCATION_NONE ||
-          crl_strength(c->crls[j].crl, &c->p) == SIG_BROKEN) {
+      if (!delta_fits(d, l) || list_fresh(c, j) != GCERT_REVOCATION_NONE ||
+          crl_strength(d, &c->p) != wanted ||
+          (floor != NULL && gcert_crl_number_cmp(d->crl_number, d->crl_number_len,
+                                floor->crl_number, floor->crl_number_len) < 0)) {
         continue;
       }
       if (!signed_by(c, j, signer)) {
@@ -1170,15 +1189,15 @@ static const GCERT_Crl * find_delta(Ctx * c, size_t i, const GCERT_X509 * signer
         return NULL;
       }
     }
-    m->delta_signer = signer;
-    m->delta_cert = cert;
-    m->delta = found;
+    m->delta_signer[weak] = signer;
+    m->delta_cert[weak] = cert;
+    m->delta[weak] = found;
   }
-  if (m->delta == NONE) {
+  if (m->delta[weak] == NONE) {
     return NULL;
   }
-  (void)lookup(c, m->delta, cert, dlook);
-  return c->crls[m->delta].crl;
+  (void)lookup(c, m->delta[weak], cert, dlook);
+  return c->crls[m->delta[weak]].crl;
 }
 
 /* Has a complete list that @p x's key signed, and that could decide for
@@ -1215,7 +1234,7 @@ static int displaced(Ctx * c, size_t i, const GCERT_X509 * x, const GCERT_X509 *
             l->crl_number_len) >= 0) {
       return 1;
     }
-    d = find_delta(c, w.i, w.signer, cert, g, &look);
+    d = find_delta(c, w.i, w.signer, cert, 0, g, &look);
     if (c->error != GCERT_OK) {
       return 0;
     }
@@ -1297,9 +1316,6 @@ static int may_revoke(Ctx * c, size_t i, const GCERT_X509 * cert) {
   const Place * p = &c->places[c->memo[i].place];
   GCERT_CrlLookup look;
   size_t k;
-  if (crl_strength(c->crls[i].crl, &c->p) == SIG_BROKEN) {
-    return 0;
-  }
   if (readable(c, i, cert, &look) && look.found &&
       look.entry.reason_code != REASON_REMOVE_FROM_CRL) {
     return 1;
@@ -1308,8 +1324,7 @@ static int may_revoke(Ctx * c, size_t i, const GCERT_X509 * cert) {
     return 0;
   }
   for (k = p->deltas; k < p->end && c->error == GCERT_OK; k++) {
-    if (crl_strength(c->crls[c->rows[k].i].crl, &c->p) != SIG_BROKEN &&
-        readable(c, c->rows[k].i, cert, &look) && look.found &&
+    if (readable(c, c->rows[k].i, cert, &look) && look.found &&
         look.entry.reason_code != REASON_REMOVE_FROM_CRL) {
       return 1;
     }
@@ -1467,22 +1482,31 @@ static GCERT_RevocationReason find_signer(Ctx * c, size_t i, const GCERT_X509 * 
   return m->signer_why;
 }
 
+/* Does what candidate @p i says rest on what may only revoke: a weak
+ * signature, or a signer that may not vouch? */
+static int may_only_revoke(const Ctx * c, size_t i) {
+  return c->memo[i].signer_any || crl_strength(c->crls[i].crl, &c->p) != SIG_FINE;
+}
+
 /* Take @p hit, an entry of candidate @p i or its delta that revokes, into @p g
  * with the times it stands on: those of @p a, and of @p b when it is not NULL,
  * bounded by @p floor. @p alone: it is on a delta with no complete list in force
- * beside it.
+ * beside it. @p weak: the list the entry is on may only revoke. Such an entry
+ * is reported only while no other revokes, and changes nothing another says,
+ * whatever their dates and reasons.
  *
  * At @p depth 1 the revoked one is a CRL issuer, and to believe it is to let go
  * of what its lists revoke. The word of a signer that may only revoke is not
  * enough for that, or whoever holds the key of a certificate that such a list
  * revokes would have a way to be rid of it. It leaves the CRL issuer doubted:
  * what its lists revoke still counts, and they say good of nothing. */
-static void revoke(Ctx * c, Gather * g, size_t i, int depth, const GCERT_CrlEntry * hit, int stale, int alone,
-    const GCERT_Crl * a, const GCERT_Crl * b, int64_t floor) {
-  int cmp = g->revoked ? entry_cmp(hit, stale, alone, &g->entry, g->stale, g->delta_only) : -1;
+static void revoke(Ctx * c, Gather * g, int depth, int weak, const GCERT_CrlEntry * hit,
+    int stale, int alone, const GCERT_Crl * a, const GCERT_Crl * b, int64_t floor) {
+  int cmp = !g->revoked ? -1
+      : weak != g->weak ? weak - g->weak
+      : entry_cmp(hit, stale, alone, &g->entry, g->stale, g->delta_only);
   int k;
-  if (depth != 0 && (c->memo[i].signer_weak ||
-          crl_strength(c->crls[i].crl, &c->p) != SIG_FINE)) {
+  if (depth != 0 && weak) {
     g->doubted = 1;
     return;
   }
@@ -1491,6 +1515,7 @@ static void revoke(Ctx * c, Gather * g, size_t i, int depth, const GCERT_CrlEntr
   }
   if (cmp < 0) {
     g->revoked = 1;
+    g->weak = weak;
     g->stale = stale;
     g->delta_only = alone;
     g->entry = *hit;
@@ -1512,7 +1537,8 @@ static void revoke(Ctx * c, Gather * g, size_t i, int depth, const GCERT_CrlEntr
 static void used(Ctx * c, size_t i, const GCERT_Crl * l, const GCERT_X509 * signer, int depth) {
   if (c->hook != NULL && c->hook->crl_used != NULL) {
     c->hook->crl_used(c->hook->ctx, l, depth != 0 ? signer : NULL,
-        !c->wide && !c->memo[i].signer_weak && crl_strength(l, &c->p) == SIG_FINE);
+        c->wide || c->memo[i].signer_weak ? GCERT_VOUCHED_NOT
+        : crl_strength(l, &c->p) != SIG_FINE ? GCERT_VOUCHED_TO_REVOKE : GCERT_VOUCHED);
   }
 }
 
@@ -1680,13 +1706,17 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   GCERT_RevocationReason why;
   GCERT_CrlLookup look;
   GCERT_CrlLookup dlook;
+  GCERT_CrlLookup wlook;
   const GCERT_Crl * d = NULL;
+  const GCERT_Crl * w = NULL;   /* a delta that may only revoke, no older than d */
   const GCERT_CrlEntry * hit;
   unsigned interim = in_scope(c, cert, at, i, g);
   int rescued = 0;
   int weak;
   int weak_list;
-  int weak_delta;
+  int weak_hit;
+  int newer;
+  int from_w = 0;
   int64_t floor = INT64_MAX;
 
   if (interim == 0) {
@@ -1722,15 +1752,18 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
    * that does not is read as stale (consider_stale). */
   why = list_fresh(c, i);
   memset(&dlook, 0, sizeof dlook);
+  memset(&wlook, 0, sizeof wlook);
   if (why == GCERT_REVOCATION_STALE) {
-    d = find_delta(c, i, signer, cert, g, &dlook);
-    if (d == NULL || c->error != GCERT_OK) {
+    d = find_delta(c, i, signer, cert, 0, g, &dlook);
+    if (c->error != GCERT_OK) {
       return;
     }
-    if (crl_strength(d, &c->p) != SIG_FINE) {
-      /* It keeps nothing in force: the list is read as stale, and the delta on
-       * its own. */
-      failed(g, GCERT_REVOCATION_WEAK_SIGNATURE, l, &c->p, NULL, 0);
+    if (d == NULL) {
+      /* A delta that may only revoke keeps nothing in force: the list is read
+       * as stale, and that delta on its own. */
+      if (find_delta(c, i, signer, cert, 1, g, &wlook) != NULL) {
+        failed(g, GCERT_REVOCATION_WEAK_SIGNATURE, l, &c->p, NULL, 0);
+      }
       return;
     }
     rescued = 1;
@@ -1754,19 +1787,31 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   }
   /* 8. A delta, unless it was looked for already. */
   if (!rescued) {
-    d = find_delta(c, i, signer, cert, g, &dlook);
+    d = find_delta(c, i, signer, cert, 0, g, &dlook);
     if (c->error != GCERT_OK) {
       return;
     }
   }
+  w = find_delta(c, i, signer, cert, 1, g, &wlook);
+  if (c->error != GCERT_OK) {
+    return;
+  }
   /* 9. The status. Every step before it passed: the list, and its delta,
    * decide. */
-  weak_delta = d != NULL && crl_strength(d, &c->p) != SIG_FINE;
   hit = revoking_entry(&look, d != NULL ? &dlook : NULL);
-  if (hit == NULL && weak_delta) {
-    hit = revoking_entry(&look, NULL);  /* it may revoke, and lifts nothing */
+  weak_hit = c->memo[i].signer_any || (hit == &look.entry && weak_list);
+  /* What may only revoke adds an entry, or rewrites one that is no better:
+   * it lifts nothing. */
+  if (w != NULL && wlook.found && wlook.entry.reason_code != REASON_REMOVE_FROM_CRL &&
+      (hit == NULL || (hit == &look.entry && weak_list))) {
+    hit = &wlook.entry;
+    weak_hit = 1;
+    from_w = 1;
   }
-  if (hit == NULL && (weak_list || weak_delta)) {
+  /* The latest delta says what is not seen here: nothing is called good on it. */
+  newer = w != NULL && (d == NULL || gcert_crl_number_cmp(w->crl_number, w->crl_number_len,
+                                         d->crl_number, d->crl_number_len) > 0);
+  if (hit == NULL && (weak_list || newer)) {
     /* It may only revoke. */
     failed(g, GCERT_REVOCATION_WEAK_SIGNATURE, l, &c->p, NULL, 0);
     return;
@@ -1783,10 +1828,14 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   if (d != NULL) {
     used(c, i, d, signer, depth);
   }
+  if (from_w) {
+    used(c, i, w, signer, depth);
+  }
   if (hit != NULL) {
     /* The list that revoked binds; a complete list also with its delta,
      * which alone binds when the complete list was stale. */
-    revoke(c, g, i, depth, hit, 0, 0, hit == &look.entry && !rescued ? l : NULL, d, floor);
+    revoke(c, g, depth, weak_hit, hit, 0, 0, hit == &look.entry && !rescued ? l : NULL,
+        from_w ? w : d, floor);
     return;
   }
   /* Not revoked on this list: its reasons are covered, unless something later
@@ -1896,7 +1945,7 @@ static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
     alone = !(same_key(c->wins[w].signer, signer) && c->wins[w].cert == cert &&
         delta_fits(l, c->crls[c->wins[w].i].crl));
   }
-  revoke(c, g, i, depth, &look.entry, 1, alone, l, NULL, floor);
+  revoke(c, g, depth, may_only_revoke(c, i), &look.entry, 1, alone, l, NULL, floor);
 }
 
 /* A delta in force read on its own. RFC 5280 6.3.3 looks for the certificate
@@ -1944,7 +1993,7 @@ static void consider_delta(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
     return;
   }
   used(c, i, l, signer, depth);
-  revoke(c, g, i, depth, &look.entry, 0, 1, l, NULL, floor);
+  revoke(c, g, depth, may_only_revoke(c, i), &look.entry, 0, 1, l, NULL, floor);
 }
 
 static void points_free(Ctx * c, Point * points, size_t n) {
@@ -2022,7 +2071,8 @@ static GCERT_Result points_of(Ctx * c, const GCERT_X509 * cert, Gather * g, Poin
  * check that may verify only so many signatures spends them on what can say
  * good and on what revokes now. Then, unless one of those revoked, the stale,
  * and those no certificate now valid signed, latest first, until one revokes:
- * what an older one adds is only another date. */
+ * what an older one adds is only another date. A revocation by what may only
+ * revoke does not end it: a stale list that states more is still read. */
 static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer, int depth,
     GCERT_Revocation * out, GCERT_RevUnread * left, int * doubted) {
   Gather g;
@@ -2070,9 +2120,9 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
       }
     }
   }
-  if (c->error == GCERT_OK && !g.revoked && nlate != 0) {
+  if (c->error == GCERT_OK && (!g.revoked || g.weak) && nlate != 0) {
     qsort(late, nlate, sizeof *late, late_cmp);
-    for (i = 0; i < nlate && !g.revoked; i++) {
+    for (i = 0; i < nlate && (!g.revoked || g.weak); i++) {
       if (c->memo[late[i]->i].rescued_for == cert) {
         continue;
       }
@@ -2099,6 +2149,7 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
   if (g.revoked) {
     unusable(out, GCERT_REVOCATION_NONE);
     out->status = GCERT_REVOCATION_REVOKED;
+    out->weak = g.weak;
     out->stale = g.stale;
     out->delta_only = g.delta_only;
     out->permanent = g.entry.permanent;
@@ -2901,7 +2952,12 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
       if (of_responder.other) {
         left->other = 1;
       }
-      if (verdict.status == GCERT_REVOCATION_REVOKED) {
+      /* A responder revoked by what may only revoke takes a good answer away,
+       * and not a revocation: that would be the weak evidence undoing the
+       * other. */
+      if (verdict.status == GCERT_REVOCATION_REVOKED &&
+          !(verdict.weak && !weak && found == GCERT_OK && says == GCERT_REVOCATION_NONE &&
+              answer.status == GCERT_OCSP_REVOKED)) {
         if (of_responder.other && !verdict.permanent && found == GCERT_OK &&
             says == GCERT_REVOCATION_NONE) {
           answer_unread(&answer, now, &p, left);  /* what was not read may have lifted it */
@@ -3015,6 +3071,7 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     out->status = GCERT_REVOCATION_GOOD;
   } else {
     out->status = GCERT_REVOCATION_REVOKED;
+    out->weak = weak;
     out->stale = stale;
     out->permanent = gcert_crl_reason_permanent(answer.reason_code);
     out->revoked_at = answer.revoked_at;
