@@ -121,6 +121,24 @@ unchecked first, since a fetch repairs it. Ties go to the source
 the evidence is evaluated in an order sorted by its bytes. The result
 never depends on the order the caller passed it in.
 
+**What a weak signature is worth.** A CRL, an OCSP response and a delegated
+responder's certificate are what a revocation check believes, so each is held
+to a digest. MD5 is believed about nothing (RFC 6151: it must not be used for
+digital signatures). SHA-1, as the message digest or the RSASSA-PSS mask's, is
+believed about a revocation only: believing one can only refuse, and a forger
+who can make a SHA-1 signature pass can then deny, but not accept. So such
+evidence calls nothing good, lifts no hold, keeps no stale list in force, and
+such a list takes no stronger one's place, in a check or a store
+(`GCERT_REVOCATION_WEAK_SIGNATURE`). `GCERT_RevocationPolicy::allow_sha1`
+restores the ordinary reading, for a private deployment that still signs with
+SHA-1; the CA/Browser Forum Baseline Requirements (7.1.3.2) allow no SHA-1
+signature on a certificate, CRL or OCSP response signed since 2026-09-15. RFC
+6960 4.3 says a client SHOULD be able to process SHA-1 responses, which the
+flag is how this library does. The flag reaches no certificate of a path, nor
+of a CRL issuer's path, which `gcert_x509_path` holds to SHA-2 or better. A
+delegated responder that sends a SHA-1 certificate and a SHA-2 one is judged
+by the SHA-2 one.
+
 **A delegated responder does not answer for its own key.** A certificate may
 both be a server's and carry id-kp-OCSPSigning, and with
 id-pkix-ocsp-nocheck nobody would ask how it stands: its holder could answer
@@ -1369,7 +1387,9 @@ signature. It is read, and `gcert_x509_signed_by` verifies it, as it does
 sha1WithRSAEncryption. A chain refuses it, and refuses a signature whose mask
 is over SHA-1 whatever digest the message has. CMS reports either as a weak
 digest and does not sign with SHA-1. A CRL or OCSP response signed with SHA-1
-is treated as one under sha1WithRSAEncryption is.
+is treated as one under sha1WithRSAEncryption is (see "What a weak signature is
+worth"). `gcert_crl_signed_by` and `gcert_ocsp_signed_by` verify it: they check
+a signature and decide nothing.
 
 **Signing.** Keys under id-RSASSA-PSS sign under the schemes rsa_pss_pss_sha256,
 _sha384 and _sha512 (RFC 8446 4.2.3) and no other, so a key limited to

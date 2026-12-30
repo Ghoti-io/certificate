@@ -184,6 +184,25 @@ typedef struct GCERT_RevocationPolicy {
    * sets one sets both.
    */
   int refuse_p256_ca_keys;
+  /**
+   * Nonzero: **SHA-1 signatures on revocation evidence count like any other**.
+   * 0, the default: a CRL or an OCSP response signed with SHA-1 (as the
+   * message digest, or as the mask's digest in RSASSA-PSS), and a delegated
+   * responder whose certificate is signed with it, **may only revoke**. A
+   * revocation they state is believed, as it can only refuse; they call
+   * nothing good (::GCERT_REVOCATION_WEAK_SIGNATURE), lift no hold, keep no
+   * stale list in force and take the place of no other evidence, in a check or
+   * in a store. The CA/Browser Forum Baseline Requirements (7.1.3.2) list no
+   * SHA-1 algorithm for a certificate, CRL or OCSP response signed since
+   * 2026-09-15; older private deployments still sign with it, which is what
+   * this is for.
+   *
+   * It does not reach the certificates of a path, or of a CRL issuer that is
+   * not the certificate's issuer: those are refused with SHA-1 whatever it
+   * says, as ::gcert_x509_path refuses them. MD5 is refused whatever it says,
+   * for a revocation too (RFC 6151).
+   */
+  int allow_sha1;
 } GCERT_RevocationPolicy;
 
 /** @brief What a piece of evidence says about the certificate. */
@@ -265,7 +284,15 @@ typedef enum GCERT_RevocationReason {
    * certificate's issuer signed. A revocation by the same key counts, and no
    * revocation is ever reported as this.
    */
-  GCERT_REVOCATION_KEY_REFUSED
+  GCERT_REVOCATION_KEY_REFUSED,
+  /**
+   * The evidence, or the certificate of the delegated responder that signed it,
+   * carries a signature too weak for what it says: MD5, which is believed about
+   * nothing, or SHA-1 under a policy without
+   * GCERT_RevocationPolicy::allow_sha1, which is believed about a revocation
+   * only.
+   */
+  GCERT_REVOCATION_WEAK_SIGNATURE
 } GCERT_RevocationReason;
 
 /** @brief Which key signed an OCSP response that was used. */
@@ -618,6 +645,7 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * failures and ::GCERT_REVOCATION_REASONS (counted as a failure when usable
  * lists covered some reasons but not all), from the highest:
  * ::GCERT_REVOCATION_SIGNER_UNCHECKED, ::GCERT_REVOCATION_SIGNER,
+ * ::GCERT_REVOCATION_WEAK_SIGNATURE, ::GCERT_REVOCATION_KEY_REFUSED,
  * ::GCERT_REVOCATION_BAD_SIGNATURE, ::GCERT_REVOCATION_CANNOT_SIGN,
  * ::GCERT_REVOCATION_STALE, ::GCERT_REVOCATION_NOT_YET_VALID,
  * ::GCERT_REVOCATION_MALFORMED, ::GCERT_REVOCATION_REASONS,
@@ -629,6 +657,17 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * and nextUpdate, then the lesser GCERT_Revocation::responder (none first),
  * so that the result never depends on the order of the candidates. The
  * times are documented with ::GCERT_Revocation.
+ *
+ * **Weak signatures** (GCERT_RevocationPolicy::allow_sha1). A list signed
+ * with MD5 is not read at all. One signed with SHA-1, unless the policy allows
+ * it, is read as a list whose signer may only revoke: what it lists revokes,
+ * and it covers no reason, takes no other list's place and, about a CRL
+ * issuer, leaves that issuer's own lists revoking and calling nothing good.
+ * Such a delta adds revocations to the complete list, and its removeFromCRL
+ * lifts nothing; it keeps no stale list in force; and when it is the delta
+ * that applies (the greatest number), the answer is not good, whatever an
+ * earlier delta said. Each of these is ::GCERT_REVOCATION_WEAK_SIGNATURE
+ * where it is why there is no good answer.
  *
  * @param cert The certificate. Not NULL.
  * @param issuer Its issuer, from the validated path. Not NULL.
@@ -681,6 +720,16 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509
  *      asked. An answer handed to this function, a
  *      staple or a fetched answer is not known: whoever holds the key of an
  *      expired certificate can date an answer back.
+ *
+ *    A delegated responder's certificate signed with MD5 is not one
+ *    (::GCERT_REVOCATION_WEAK_SIGNATURE when no other candidate qualifies);
+ *    one signed with SHA-1, unless GCERT_RevocationPolicy::allow_sha1, may only
+ *    revoke, and is tried after every delegated responder certified otherwise.
+ *    A response itself signed with MD5 says nothing
+ *    (::GCERT_REVOCATION_WEAK_SIGNATURE), and one signed with SHA-1, unless the
+ *    policy allows it, may only revoke: a good answer on either SHA-1
+ *    signature is ::GCERT_REVOCATION_WEAK_SIGNATURE, and a revoked one is
+ *    believed.
  *
  *    The first whose key verifies the response's signature signs it.
  *    ::GCERT_REVOCATION_BAD_SIGNATURE when some candidate qualified and none

@@ -33,6 +33,7 @@
 #include <ghoti.io/certificate/revocation.h>
 #include <ghoti.io/certificate/trust.h>
 #include <ghoti.io/security/hmac.h>
+#include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/sha1.h>
 #include <ghoti.io/security/sha256.h>
 #include <ghoti.io/security/sha384.h>
@@ -73,6 +74,7 @@ void gcert_revocation_policy_resolve(const GCERT_RevocationPolicy * in,
   out->require_next_update = in->require_next_update;
   out->require_nonce = in->require_nonce;
   out->refuse_p256_ca_keys = in->refuse_p256_ca_keys != 0;
+  out->allow_sha1 = in->allow_sha1 != 0;
   out->use_deltas = in->use_deltas < 0 ? -1 : 1;
   if (in->clock_skew > 0) {
     out->clock_skew = in->clock_skew;
@@ -194,13 +196,38 @@ static int rank(GCERT_RevocationReason r) {
       return 8;
     case GCERT_REVOCATION_KEY_REFUSED:
       return 9;
-    case GCERT_REVOCATION_SIGNER:
+    case GCERT_REVOCATION_WEAK_SIGNATURE:
       return 10;
-    case GCERT_REVOCATION_SIGNER_UNCHECKED:
+    case GCERT_REVOCATION_SIGNER:
       return 11;
+    case GCERT_REVOCATION_SIGNER_UNCHECKED:
+      return 12;
     default:
       return 0;
   }
+}
+
+/* What a signature on revocation evidence, or on the certificate of a delegated
+ * responder, is worth. In RSASSA-PSS the mask's digest counts too. */
+typedef enum Strength {
+  SIG_FINE,
+  SIG_WEAK,    /* SHA-1, unless the policy allows it: it may only revoke */
+  SIG_BROKEN   /* MD5: not evidence of anything */
+} Strength;
+
+static Strength strength(uint32_t sig_hash, uint32_t mgf_hash,
+    const GCERT_RevocationPolicy * p) {
+  if (sig_hash == GSEC_RSA_MD5 || mgf_hash == GSEC_RSA_MD5) {
+    return SIG_BROKEN;
+  }
+  if (!p->allow_sha1 && (sig_hash == GSEC_RSA_SHA1 || mgf_hash == GSEC_RSA_SHA1)) {
+    return SIG_WEAK;
+  }
+  return SIG_FINE;
+}
+
+static Strength crl_strength(const GCERT_Crl * l, const GCERT_RevocationPolicy * p) {
+  return strength(l->sig_hash, l->sig_pss.mgf_hash, p);
 }
 
 /* A distribution point's names: a GeneralNames' contents, or one
@@ -1002,6 +1029,7 @@ static GCERT_Result arrange(Ctx * c) {
     if (r->crl->delta) {
       r->least = before != NULL ? before->least : NULL;
       if (r->crl->crl_number_set && !r->crl->unusable_critical &&
+          crl_strength(r->crl, &c->p) != SIG_BROKEN &&
           list_fresh(c, r->i) == GCERT_REVOCATION_NONE) {
         if (r->least == NULL ||
             gcert_crl_number_cmp(r->crl->base_crl_number, r->crl->base_crl_number_len,
@@ -1049,6 +1077,9 @@ static int rescuable(Ctx * c, size_t i, const GCERT_X509 * cert) {
 static void unread(Ctx * c, Gather * g, size_t i, const GCERT_X509 * cert) {
   GCERT_CrlLookup look;
   GCERT_RevocationReason why = list_fresh(c, i);
+  if (crl_strength(c->crls[i].crl, &c->p) == SIG_BROKEN) {
+    return;
+  }
   g->unread.other = 1;
   if (!readable(c, i, cert, &look) || !look.found ||
       look.entry.reason_code == REASON_REMOVE_FROM_CRL) {
@@ -1122,7 +1153,8 @@ static const GCERT_Crl * find_delta(Ctx * c, size_t i, const GCERT_X509 * signer
     for (k = c->places[m->place].deltas; k < end && found == NONE; k++) {
       size_t j = c->rows[k].i;
       GCERT_CrlLookup look;
-      if (!delta_fits(c->crls[j].crl, l) || list_fresh(c, j) != GCERT_REVOCATION_NONE) {
+      if (!delta_fits(c->crls[j].crl, l) || list_fresh(c, j) != GCERT_REVOCATION_NONE ||
+          crl_strength(c->crls[j].crl, &c->p) == SIG_BROKEN) {
         continue;
       }
       if (!signed_by(c, j, signer)) {
@@ -1265,6 +1297,9 @@ static int may_revoke(Ctx * c, size_t i, const GCERT_X509 * cert) {
   const Place * p = &c->places[c->memo[i].place];
   GCERT_CrlLookup look;
   size_t k;
+  if (crl_strength(c->crls[i].crl, &c->p) == SIG_BROKEN) {
+    return 0;
+  }
   if (readable(c, i, cert, &look) && look.found &&
       look.entry.reason_code != REASON_REMOVE_FROM_CRL) {
     return 1;
@@ -1273,7 +1308,8 @@ static int may_revoke(Ctx * c, size_t i, const GCERT_X509 * cert) {
     return 0;
   }
   for (k = p->deltas; k < p->end && c->error == GCERT_OK; k++) {
-    if (readable(c, c->rows[k].i, cert, &look) && look.found &&
+    if (crl_strength(c->crls[c->rows[k].i].crl, &c->p) != SIG_BROKEN &&
+        readable(c, c->rows[k].i, cert, &look) && look.found &&
         look.entry.reason_code != REASON_REMOVE_FROM_CRL) {
       return 1;
     }
@@ -1445,7 +1481,8 @@ static void revoke(Ctx * c, Gather * g, size_t i, int depth, const GCERT_CrlEntr
     const GCERT_Crl * a, const GCERT_Crl * b, int64_t floor) {
   int cmp = g->revoked ? entry_cmp(hit, stale, alone, &g->entry, g->stale, g->delta_only) : -1;
   int k;
-  if (depth != 0 && c->memo[i].signer_weak) {
+  if (depth != 0 && (c->memo[i].signer_weak ||
+          crl_strength(c->crls[i].crl, &c->p) != SIG_FINE)) {
     g->doubted = 1;
     return;
   }
@@ -1475,7 +1512,7 @@ static void revoke(Ctx * c, Gather * g, size_t i, int depth, const GCERT_CrlEntr
 static void used(Ctx * c, size_t i, const GCERT_Crl * l, const GCERT_X509 * signer, int depth) {
   if (c->hook != NULL && c->hook->crl_used != NULL) {
     c->hook->crl_used(c->hook->ctx, l, depth != 0 ? signer : NULL,
-        !c->wide && !c->memo[i].signer_weak);
+        !c->wide && !c->memo[i].signer_weak && crl_strength(l, &c->p) == SIG_FINE);
   }
 }
 
@@ -1648,9 +1685,15 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   unsigned interim = in_scope(c, cert, at, i, g);
   int rescued = 0;
   int weak;
+  int weak_list;
+  int weak_delta;
   int64_t floor = INT64_MAX;
 
   if (interim == 0) {
+    return;
+  }
+  if (crl_strength(l, &c->p) == SIG_BROKEN) {
+    failed(g, GCERT_REVOCATION_WEAK_SIGNATURE, l, &c->p, NULL, 0);
     return;
   }
   if (list_fresh(c, i) == GCERT_REVOCATION_NOT_YET_VALID) {
@@ -1684,6 +1727,12 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
     if (d == NULL || c->error != GCERT_OK) {
       return;
     }
+    if (crl_strength(d, &c->p) != SIG_FINE) {
+      /* It keeps nothing in force: the list is read as stale, and the delta on
+       * its own. */
+      failed(g, GCERT_REVOCATION_WEAK_SIGNATURE, l, &c->p, NULL, 0);
+      return;
+    }
     rescued = 1;
     c->memo[i].rescued_for = cert;
   }
@@ -1695,7 +1744,8 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
     return;
   }
   weak = c->memo[i].signer_weak;
-  if (!c->memo[i].signer_fell && !weak) {
+  weak_list = crl_strength(l, &c->p) != SIG_FINE;
+  if (!c->memo[i].signer_fell && !weak && !weak_list) {
     add_win(c, i, signer, cert);  /* one that cannot decide displaces nothing */
   }
   /* 7. The CRL issuer's own revocation, one level down and no further. */
@@ -1711,7 +1761,16 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   }
   /* 9. The status. Every step before it passed: the list, and its delta,
    * decide. */
+  weak_delta = d != NULL && crl_strength(d, &c->p) != SIG_FINE;
   hit = revoking_entry(&look, d != NULL ? &dlook : NULL);
+  if (hit == NULL && weak_delta) {
+    hit = revoking_entry(&look, NULL);  /* it may revoke, and lifts nothing */
+  }
+  if (hit == NULL && (weak_list || weak_delta)) {
+    /* It may only revoke. */
+    failed(g, GCERT_REVOCATION_WEAK_SIGNATURE, l, &c->p, NULL, 0);
+    return;
+  }
   if (hit == NULL && (weak || (depth == 0 && pool_at >= 0 &&
           own_key(signer, cert, at->dp.crl_issuer != NULL)))) {
     /* Whoever has @p cert's key would say so, the certificate revoked or not. */
@@ -1788,7 +1847,7 @@ static void consider_stale(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
   if (fresh_yet && !late) {
     return;  /* read already, as a list in force */
   }
-  if (in_scope(c, cert, at, i, g) == 0) {
+  if (in_scope(c, cert, at, i, g) == 0 || crl_strength(l, &c->p) == SIG_BROKEN) {
     return;
   }
   if (!readable(c, i, cert, &look) || !look.found || !look.entry.permanent) {
@@ -1856,6 +1915,10 @@ static void consider_delta(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
   int64_t floor = INT64_MAX;
 
   if (in_scope(c, cert, at, i, g) == 0) {
+    return;
+  }
+  if (crl_strength(l, &c->p) == SIG_BROKEN) {
+    failed(g, GCERT_REVOCATION_WEAK_SIGNATURE, NULL, &c->p, NULL, 0);
     return;
   }
   if (list_fresh(c, i) != GCERT_REVOCATION_NONE || !readable(c, i, cert, &look) || !look.found ||
@@ -2328,12 +2391,22 @@ static GCERT_Result ocsp_sig(const GCERT_RevHook * hook, const GCERT_Ocsp * ocsp
  * not be found out. The signature is checked last, so that a certificate that
  * fails a cheaper test costs no verification. */
 static GCERT_Result delegated_ok(const GCERT_X509 * r, const GCERT_X509 * issuer, int64_t at,
-    int64_t skew, const GCERT_RevHook * hook) {
+    const GCERT_RevocationPolicy * p, Strength want, int * broken,
+    const GCERT_RevHook * hook) {
+  const int64_t skew = p->clock_skew;
+  Strength have;
   if (r->tbs == NULL || r->issuer == NULL ||
       !gcert_dn_same(r->issuer, r->issuer_len, issuer->subject, issuer->subject_len) ||
       !r->eku_set || (r->eku & GCERT_X509_EKU_OCSP_SIGNING) == 0 ||
       (r->key_usage_set && (r->key_usage & GCERT_X509_KU_DIGITAL_SIGNATURE) == 0) ||
       gcert_x509_usage_fits_key(r, 0) != GCERT_OK || !in_force(r, at, skew)) {
+    return GCERT_ERR_MISMATCH;
+  }
+  have = strength(r->sig_hash, r->sig_pss.mgf_hash, p);
+  if (have == SIG_BROKEN) {
+    *broken = 1;
+  }
+  if (have != want) {
     return GCERT_ERR_MISMATCH;
   }
   return hook != NULL ? hook->cert_sig(hook->ctx, r, issuer)
@@ -2353,7 +2426,10 @@ static int same_tbs(const GCERT_X509 * a, const GCERT_X509 * b) {
 static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
     int64_t at, const GCERT_OcspOptions * opt, const GCERT_RevocationPolicy * p,
     uint32_t max_certs, const GCERT_RevHook * hook, GCERT_X509 * held,
-    const GCERT_X509 ** signer, GCERT_OcspSigner * kind, GCERT_RevocationReason * why) {
+    const GCERT_X509 ** signer, GCERT_OcspSigner * kind, int * weak,
+    GCERT_RevocationReason * why) {
+  int broken = 0;
+  Strength want;
   int qualified = 0;
   int cannot_sign = 0;
   int named;
@@ -2362,6 +2438,7 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
 
   *signer = NULL;
   *kind = GCERT_OCSP_SIGNER_NONE;
+  *weak = 0;
   *why = GCERT_REVOCATION_NONE;
   for (i = 0; opt != NULL && i < opt->local_count; i++) {
     const GCERT_OcspLocalResponder * lr = &opt->local_responders[i];
@@ -2406,67 +2483,75 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
       }
     }
   }
-  if (opt != NULL && opt->responder != NULL) {
-    named = id_names(ocsp, opt->responder);
-    if (named < 0) {
-      return GCERT_ERR_INTERNAL;
-    }
-    made = named ? delegated_ok(opt->responder, issuer, at, p->clock_skew, hook)
-                 : GCERT_ERR_MISMATCH;
-    if (made == GCERT_OK) {
-      qualified = 1;
-      made = ocsp_sig(hook, ocsp, opt->responder);
+  /* A delegated responder certified with a signature that may do anything,
+   * then one that may only revoke: the first is preferred, whatever order
+   * they come in. */
+  for (want = SIG_FINE; want <= SIG_WEAK; want++) {
+    if (opt != NULL && opt->responder != NULL) {
+      named = id_names(ocsp, opt->responder);
+      if (named < 0) {
+        return GCERT_ERR_INTERNAL;
+      }
+      made = named ? delegated_ok(opt->responder, issuer, at, p, want, &broken, hook)
+                   : GCERT_ERR_MISMATCH;
       if (made == GCERT_OK) {
-        *signer = opt->responder;
-        *kind = GCERT_OCSP_SIGNER_DELEGATED;
-        return GCERT_OK;
-      }
-    }
-    if (made == GCERT_ERR_OOM) {
-      return made;
-    }
-  }
-  {
-    /* RFC 5019 2.2.2: a delegated responder's certificate "MUST be
-     * referenced in the BasicOCSPResponse.certs". Bounded before any of them
-     * is parsed. */
-    size_t count = 0;
-    size_t cursor = 0;
-    GCERT_Result result = gcert_ocsp_certs_check(ocsp, max_certs, &count);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    while (cursor < ocsp->certs_len) {
-      GCERT_Der one;
-      const unsigned char * next = ocsp->certs + cursor;
-      size_t left = ocsp->certs_len - cursor;
-      if (gcert_der_next(&next, &left, &one) != GCERT_OK) {
-        return GCERT_ERR_CORRUPT;
-      }
-      if (gcert_x509_parse(ocsp->certs + cursor, one.total_len, held) == GCERT_OK) {
-        named = id_names(ocsp, held);
-        if (named < 0) {
-          return GCERT_ERR_INTERNAL;
-        }
-        made = named ? delegated_ok(held, issuer, at, p->clock_skew, hook)
-                     : GCERT_ERR_MISMATCH;
+        qualified = 1;
+        made = ocsp_sig(hook, ocsp, opt->responder);
         if (made == GCERT_OK) {
-          qualified = 1;
-          made = ocsp_sig(hook, ocsp, held);
+          *signer = opt->responder;
+          *kind = GCERT_OCSP_SIGNER_DELEGATED;
+          *weak = want == SIG_WEAK;
+          return GCERT_OK;
+        }
+      }
+      if (made == GCERT_ERR_OOM) {
+        return made;
+      }
+    }
+    {
+      /* RFC 5019 2.2.2: a delegated responder's certificate "MUST be
+       * referenced in the BasicOCSPResponse.certs". Bounded before any of them
+       * is parsed. */
+      size_t count = 0;
+      size_t cursor = 0;
+      GCERT_Result result = gcert_ocsp_certs_check(ocsp, max_certs, &count);
+      if (result != GCERT_OK) {
+        return result;
+      }
+      while (cursor < ocsp->certs_len) {
+        GCERT_Der one;
+        const unsigned char * next = ocsp->certs + cursor;
+        size_t left = ocsp->certs_len - cursor;
+        if (gcert_der_next(&next, &left, &one) != GCERT_OK) {
+          return GCERT_ERR_CORRUPT;
+        }
+        if (gcert_x509_parse(ocsp->certs + cursor, one.total_len, held) == GCERT_OK) {
+          named = id_names(ocsp, held);
+          if (named < 0) {
+            return GCERT_ERR_INTERNAL;
+          }
+          made = named ? delegated_ok(held, issuer, at, p, want, &broken, hook)
+                       : GCERT_ERR_MISMATCH;
           if (made == GCERT_OK) {
-            *signer = held;
-            *kind = GCERT_OCSP_SIGNER_DELEGATED;
-            return GCERT_OK;
+            qualified = 1;
+            made = ocsp_sig(hook, ocsp, held);
+            if (made == GCERT_OK) {
+              *signer = held;
+              *kind = GCERT_OCSP_SIGNER_DELEGATED;
+              *weak = want == SIG_WEAK;
+              return GCERT_OK;
+            }
+          }
+          if (made == GCERT_ERR_OOM) {
+            return made;
           }
         }
-        if (made == GCERT_ERR_OOM) {
-          return made;
-        }
+        cursor += one.total_len;
       }
-      cursor += one.total_len;
     }
   }
   *why = qualified ? GCERT_REVOCATION_BAD_SIGNATURE
+       : broken ? GCERT_REVOCATION_WEAK_SIGNATURE
        : cannot_sign ? GCERT_REVOCATION_CANNOT_SIGN : GCERT_REVOCATION_RESPONDER;
   return GCERT_OK;
 }
@@ -2628,6 +2713,8 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   size_t nonce_len = 0;
   int responder_unchecked = 0;
   int own_answer = 0;
+  int weak_cert = 0;
+  int weak = 0;
   int stale = 0;
   int outlived = 0;
   int past_freshness = 0;
@@ -2697,6 +2784,10 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   /* What it says, read before anything vouches for it: whether it is worth a
    * signature check, and what is left unread when none can be had. Nothing is
    * decided by it until step 5. */
+  if (strength(ocsp->sig_hash, ocsp->sig_pss.mgf_hash, &p) == SIG_BROKEN) {
+    unusable(out, GCERT_REVOCATION_WEAK_SIGNATURE);
+    return GCERT_OK;
+  }
   found = find_answer(ocsp, issuer, cert, lim.max_ocsp_singles, &answer, &says);
   if (hook != NULL && hook->defer_stale && found == GCERT_OK && says == GCERT_REVOCATION_NONE &&
       answer_fresh(&answer, now, &p) == GCERT_REVOCATION_STALE) {
@@ -2711,7 +2802,7 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
   /* 2. Who signed it, and may they. */
   before = hook != NULL && hook->refused != NULL ? *hook->refused : 0;
   result = choose_signer(ocsp, issuer, now, opt, &p, lim.max_ocsp_certs, hook, &held,
-      &signer, &kind, &why);
+      &signer, &kind, &weak_cert, &why);
   if (result == GCERT_OK && signer == NULL && found == GCERT_OK &&
       says == GCERT_REVOCATION_NONE && answer.status == GCERT_OCSP_REVOKED &&
       gcert_crl_reason_permanent(answer.reason_code) && hook != NULL && hook->known != NULL &&
@@ -2730,7 +2821,7 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
       return GCERT_OK;
     }
     result = choose_signer(ocsp, issuer, answer.this_update, opt, &p, lim.max_ocsp_certs, hook,
-        &held, &signer, &kind, &why);
+        &held, &signer, &kind, &weak_cert, &why);
     outlived = signer != NULL;
   }
   if (result != GCERT_OK) {
@@ -2748,6 +2839,8 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     unusable(out, why);
     return GCERT_OK;
   }
+
+  weak = weak_cert || strength(ocsp->sig_hash, ocsp->sig_pss.mgf_hash, &p) != SIG_FINE;
 
   /* Whoever holds the certificate's key does not call it good: a delegated
    * responder with that key says nothing by a good answer, whatever its
@@ -2879,8 +2972,11 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
         stale = 1;
       }
     }
-    /* An unchecked responder holds back only a good answer: believing a
-     * revocation from it can only refuse. */
+    /* A weak signature and an unchecked responder hold back only a good
+     * answer: believing a revocation from either can only refuse. */
+    if (why == GCERT_REVOCATION_NONE && weak && answer.status == GCERT_OCSP_GOOD) {
+      why = GCERT_REVOCATION_WEAK_SIGNATURE;
+    }
     if (why == GCERT_REVOCATION_NONE && responder_unchecked &&
         answer.status == GCERT_OCSP_GOOD) {
       why = GCERT_REVOCATION_RESPONDER_UNCHECKED;

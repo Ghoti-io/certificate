@@ -24,19 +24,20 @@
  * Check a certificate against a CRL or an OCSP response, and build an OCSP
  * request.
  *
- * `revoke crl <list.der> <issuer.der> <cert.der> <now>` or `revoke ocsp
+ * `revoke crl <list.der> <issuer.der> <cert.der> <now> [--allow-sha1]` or `revoke ocsp
  * <response.der> <issuer.der> <cert.der> <now> [options]`, where the options
  * are `--responder <cert.der>` (a delegated responder's certificate),
  * `--responder-crl <list.der>` (a CRL that may cover the responder; up to
  * four), `--local <cert.der>` (a responder trusted for every CA; once),
- * `--nonce <64 hex digits>` (the nonce the request carried) and `--require-nonce`.
+ * `--nonce <64 hex digits>` (the nonce the request carried), `--require-nonce`
+ * and `--allow-sha1` (believe a SHA-1 signature about more than a revocation).
  * Prints `good`, `revoked` (`revoked stale` when the evidence has expired,
  * `revoked delta` when the CRL is a delta) or
  * `unusable <reason>` and exits 0, 1 or 2. These read each file into a buffer of GCERT_X509_DER_MAX bytes, the response or list being checked into one of GCERT_OCSP_DER_MAX; `revoke path`
  * reads a list of any size.
  *
  * `revoke path <now> <anchor.der> <cert.der>... [--crl <list.der>]... [--pool
- * <cert.der>]... [--no-deltas]` validates the path (the certificates from the
+ * <cert.der>]... [--no-deltas] [--allow-sha1]` validates the path (the certificates from the
  * one the anchor issued down to the end entity) and then checks every
  * certificate on it but the anchor against all the CRLs, with the path and
  * the pool as the certificates a CRL issuer may be found among. A list that
@@ -172,6 +173,8 @@ static const char * why(GCERT_RevocationReason r) {
       return "own-key";
     case GCERT_REVOCATION_KEY_REFUSED:
       return "key-refused";
+    case GCERT_REVOCATION_WEAK_SIGNATURE:
+      return "weak-signature";
   }
   return "?";
 }
@@ -180,7 +183,7 @@ static int usage(void) {
   /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
   fprintf(stderr, "usage: revoke crl|ocsp <evidence.der> <issuer.der> <cert.der> <now> [options]\n"
                   "       revoke path <now> <anchor.der> <cert.der>... [--crl <list.der>]...\n"
-                  "                   [--pool <cert.der>]... [--no-deltas]\n"
+                  "                   [--pool <cert.der>]... [--no-deltas] [--allow-sha1]\n"
                   "       revoke request <issuer.der> <cert.der> <out.der> [--hash H] [--nonce HEX]\n"
                   "       revoke url <base-url> <request.der>\n");
   return 3;
@@ -388,6 +391,11 @@ static int path(int argc, char ** argv) {
       continue;
     }
     /* check-secret: allow strcmp -- command-line words, never a secret */
+    if (strcmp(argv[i], "--allow-sha1") == 0) {
+      policy.allow_sha1 = 1;
+      continue;
+    }
+    /* check-secret: allow strcmp -- command-line words, never a secret */
     if ((strcmp(argv[i], "--crl") == 0 || strcmp(argv[i], "--pool") == 0) && i + 1 < argc) {
       /* check-secret: allow strcmp -- command-line words, never a secret */
       int is_list = strcmp(argv[i], "--crl") == 0;
@@ -563,7 +571,14 @@ int main(int argc, char ** argv) {
   }
   if (is_crl) {
     GCERT_Crl crl;
-    if (argc != 6) {
+    GCERT_CrlOptions copt;
+    memset(&copt, 0, sizeof copt);
+    gcert_revocation_policy_default(&policy);
+    copt.policy = &policy;
+    /* check-secret: allow strcmp -- command-line words, never a secret */
+    if (argc == 7 && strcmp(argv[6], "--allow-sha1") == 0) {
+      policy.allow_sha1 = 1;
+    } else if (argc != 6) {
       return usage();
     }
     if (gcert_crl_parse(evidence_buf, n[0], NULL, &crl) != GCERT_OK) {
@@ -575,7 +590,7 @@ int main(int argc, char ** argv) {
       GCERT_CrlCandidate one;
       one.crl = &crl;
       one.index = NULL;
-      r = gcert_crl_check(&cert, &issuer, &one, 1, NULL, now, &out);
+      r = gcert_crl_check(&cert, &issuer, &one, 1, &copt, now, &out);
     }
   } else {
     GCERT_Ocsp ocsp;
@@ -637,6 +652,9 @@ int main(int argc, char ** argv) {
       /* check-secret: allow strcmp -- command-line words, never a secret */
       } else if (strcmp(argv[i], "--require-nonce") == 0) {
         policy.require_nonce = 1;
+      /* check-secret: allow strcmp -- command-line words, never a secret */
+      } else if (strcmp(argv[i], "--allow-sha1") == 0) {
+        policy.allow_sha1 = 1;
       } else {
         return usage();
       }

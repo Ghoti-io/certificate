@@ -166,6 +166,10 @@ GCERT_API GCERT_Result gcert_ocsp_parse(const void * der, size_t len,
 /**
  * @brief Check that @p issuer's key signed @p ocsp.
  *
+ * A signature and nothing else: an SHA-1 or MD5 one verifies here.
+ * ::gcert_ocsp_check is what holds revocation evidence to its strength
+ * (GCERT_RevocationPolicy::allow_sha1).
+ *
  * @return ::GCERT_OK, ::GCERT_ERR_MISMATCH, or ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_ocsp_signed_by(const GCERT_Ocsp * ocsp,
