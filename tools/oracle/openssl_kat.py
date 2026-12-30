@@ -684,6 +684,49 @@ def diff_pss():
                                  % (label, anchor, theirs, mine))
             verdicts += 1
             accepted += mine
+    # SHA-3 as a parameter: `openssl` signs data with it but writes no
+    # certificate, so one is assembled around a signature it made.
+    run("x509", "-req", "-in", path("leaf.csr"), "-CA", path("rsa.pem"),
+        "-CAkey", path("rsa.key"), "-set_serial", "7", "-days", "30",
+        "-sha256", *PSS_PADDING, "-outform", "DER", "-out", path("leaf.der"))
+    tbs_fields = der_items(der_items(read_bytes(path("leaf.der")))[0])
+    for digest, size, arc in (("sha3-224", 28, 7), ("sha3-256", 32, 8),
+                              ("sha3-384", 48, 9), ("sha3-512", 64, 10)):
+        # A SHA-3 identifier has no parameters (RFC 9688).
+        hash_id = der_tlv(0x30, der_tlv(
+            0x06, bytes.fromhex("6086480165030402") + bytes([arc])))
+        mask_id = der_tlv(0x30, der_tlv(
+            0x06, bytes.fromhex("2a864886f70d010108")) + hash_id)
+        algorithm = der_tlv(0x30, der_tlv(
+            0x06, bytes.fromhex("2a864886f70d01010a")) + der_tlv(
+                0x30, der_tlv(0xa0, hash_id) + der_tlv(0xa1, mask_id)
+                + der_tlv(0xa2, der_tlv(0x02, bytes([size])))))
+        tbs = der_tlv(0x30, b"".join(tbs_fields[:2]) + algorithm
+                      + b"".join(tbs_fields[3:]))
+        with open(path("tbs"), "wb") as handle:
+            handle.write(tbs)
+        run("dgst", "-" + digest, "-sign", path("rsa.key"), "-sigopt",
+            "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:%d" % size,
+            "-sigopt", "rsa_mgf1_md:" + digest, "-out", path("sig"),
+            path("tbs"))
+        with open(path("leaf.der"), "wb") as handle:
+            handle.write(der_tlv(0x30, tbs + algorithm + der_tlv(
+                0x03, b"\0" + read_bytes(path("sig")))))
+        run("x509", "-inform", "DER", "-in", path("leaf.der"), "-out",
+            path("leaf.pem"))
+        now = str(int(time.time()) + 60)
+        for anchor in anchors:
+            theirs = ossl(["verify", "-partial_chain", "-CAfile",
+                           path(anchor + ".pem"), path("leaf.pem")],
+                          scratch).returncode == 0
+            mine = ours("chain", now, "0", path(anchor + ".pem"),
+                        path("leaf.der")).returncode == 0
+            # The limited keys name SHA-256.
+            if mine != theirs or mine != (anchor in ("rsa", "any")):
+                raise SystemExit("pss %s under %s: OpenSSL %s, here %s"
+                                 % (digest, anchor, theirs, mine))
+            verdicts += 1
+            accepted += mine
     # A comparison in which nothing passes, or everything does, says nothing.
     if not 20 < accepted < verdicts - 20:
         raise SystemExit("pss: %d of %d accepted" % (accepted, verdicts))

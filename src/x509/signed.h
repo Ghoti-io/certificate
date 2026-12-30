@@ -52,7 +52,7 @@ GCERT_Result x509_pqsig_verify(const GCERT_PqSig * s, const unsigned char * pk,
 /* ::GCERT_ERR_MISMATCH when @p cert has an ML-DSA or SLH-DSA key and a
  * keyUsage that RFC 9881 section 5 or RFC 9909 section 6 forbids for one;
  * ::GCERT_OK otherwise. */
-GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert);
+GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert, int anchor);
 
 /* An ::GCERT_X509_RSA_PSS signature, with @p pss, verifies under an RSA key or
  * an RSASSA-PSS key that allows it; nothing else verifies under the latter. */

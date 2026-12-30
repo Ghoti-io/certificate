@@ -1350,8 +1350,12 @@ certificate or CRL and the one outside it must be the same octets.
 a PKCS#1 v1.5 signature under it is `GCERT_ERR_MISMATCH`, however good the
 numbers. With parameters it is limited (RFC 4055 3.3): a signature must name
 the same digest and the same mask digest, and a salt no shorter than the
-key's. The same holds when this library signs with it. A keyUsage in a
-certificate for such a key must name a signing use. Its PSS-SHAKE signatures
+key's. The same holds when this library signs with it, and `gcert_key_matches` does
+not match a key to a certificate that limits it further than the key file
+does. A keyUsage in a
+certificate for such a key must name a signing use: digitalSignature or
+nonRepudiation for an end entity, and for a certification authority those,
+keyCertSign or cRLSign. Its PSS-SHAKE signatures
 do not verify, the key being for the parameters above.
 
 **Signature kinds.** A signature under id-RSASSA-PSS has kind
@@ -1895,9 +1899,10 @@ under id-RSASSA-PSS with and without parameters. Certificates OpenSSL signs
 with the key, over each digest, mask digest and a range of salt lengths, must
 be accepted here under each of the four as OpenSSL accepts them, except where
 SHA-1 is involved. Signatures under the rsa_pss_pss schemes and CMS messages
-go both ways, and the keys are written as OpenSSL writes them. OpenSSL cannot
-sign RSASSA-PSS with a SHA-3, so SHA-3 as a parameter has no comparison: the
-unit tests sign and verify it here. `tools/make-pss-fixtures.py` makes the
+go both ways, and the keys are written as OpenSSL writes them. OpenSSL signs
+data with RSASSA-PSS over a SHA-3 but cannot write a certificate so signed, so
+for each SHA-3 the oracle script assembles one, has `openssl dgst` sign it and
+requires both to verify it alike. `tools/make-pss-fixtures.py` makes the
 files those tests read.
 
 ## 5. Departures from the suite conventions

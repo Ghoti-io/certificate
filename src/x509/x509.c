@@ -1055,7 +1055,7 @@ static GCERT_Result key_big_enough(const GCERT_X509 * cert) {
  * keyUsage of a certificate with an ML-DSA or SLH-DSA key may and must say,
  * when the extension is present. A signature key that also
  * claims to encipher or agree keys is misissued, and is not trusted. */
-GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert) {
+GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert, int anchor) {
   unsigned sign = GCERT_X509_KU_DIGITAL_SIGNATURE | GCERT_X509_KU_CONTENT_COMMITMENT |
       GCERT_X509_KU_KEY_CERT_SIGN | GCERT_X509_KU_CRL_SIGN;
   unsigned other = GCERT_X509_KU_KEY_ENCIPHERMENT | GCERT_X509_KU_DATA_ENCIPHERMENT |
@@ -1064,9 +1064,14 @@ GCERT_Result gcert_x509_usage_fits_key(const GCERT_X509 * cert) {
   if (!cert->key_usage_set) {
     return GCERT_OK;
   }
-  /* RFC 4055 1.2: an RSASSA-PSS key's usage names at least one way of
-   * signing. */
+  /* RFC 4055 1.2: an RSASSA-PSS key's usage names a way of signing: for an end
+   * entity digitalSignature or nonRepudiation, for a certification authority
+   * keyCertSign or cRLSign too. An anchor without basicConstraints is taken
+   * as an authority. */
   if (cert->key == GCERT_X509_RSA_PSS) {
+    if (!cert->ca && !(anchor && !cert->basic_constraints)) {
+      sign = GCERT_X509_KU_DIGITAL_SIGNATURE | GCERT_X509_KU_CONTENT_COMMITMENT;
+    }
     return (cert->key_usage & sign) != 0 ? GCERT_OK : GCERT_ERR_MISMATCH;
   }
   if (gcert_pqsig_by_kind(cert->key) == NULL) {
@@ -1093,7 +1098,7 @@ static GCERT_Result check_link(const GCERT_X509 * cert, const GCERT_X509 * paren
   if (result != GCERT_OK) {
     return result;
   }
-  result = gcert_x509_usage_fits_key(cert);
+  result = gcert_x509_usage_fits_key(cert, 0);
   if (result != GCERT_OK) {
     return result;
   }
@@ -1221,7 +1226,7 @@ GCERT_Result gcert_x509_path_sig(const void * leaf, size_t leaf_len, const void 
   if (gcert_ca_key_refused(&trust, policy != NULL && policy->refuse_p256_ca_keys)) {
     return GCERT_ERR_UNSUPPORTED;
   }
-  result = gcert_x509_usage_fits_key(&trust);
+  result = gcert_x509_usage_fits_key(&trust, 1);
   if (result != GCERT_OK) {
     return result;
   }

@@ -636,7 +636,7 @@ GCERT_Result gcert_x509_issue(const GCERT_X509_Tbs * tbs,
      * that gives an ML-DSA or SLH-DSA key a usage its RFC forbids is not issued. */
     GCERT_X509 check;
     if (gcert_x509_parse(work->cert, cert_len, &check) != GCERT_OK ||
-        gcert_x509_usage_fits_key(&check) != GCERT_OK) {
+        gcert_x509_usage_fits_key(&check, 0) != GCERT_OK) {
       result = GCERT_ERR_INVALID;
     } else if (cert_len > out_cap) {
       result = GCERT_ERR_LIMIT;

@@ -418,12 +418,30 @@ TEST(PssChains, WhatIsTrusted) {
   EXPECT_EQ(path("leaf-small", "small"), GCERT_ERR_UNSUPPORTED);
 }
 
+/* Only an RSA key, of either kind, verifies an RSASSA-PSS signature. */
+TEST(PssCertificates, NoOtherKindOfIssuer) {
+  const Bytes der = read_file("s-rsa-sha384.der");
+  const GCERT_X509 cert = cert_of(der);
+  for (const char * name : {"ed", "leaf-rsa"}) {
+    const Bytes other_der = read_file(std::string(name) + ".der");
+    const GCERT_X509 other = cert_of(other_der);
+    EXPECT_EQ(gcert_x509_signed_by(&cert, &other), GCERT_ERR_MISMATCH) << name;
+  }
+}
+
 TEST(PssChains, AKeyUsageThatNamesNoSigning) {
   EXPECT_EQ(path("ku-encipher", "ku-encipher"), GCERT_ERR_MISMATCH);
   EXPECT_EQ(path("leaf-any", "ku-encipher"), GCERT_ERR_MISMATCH);
   /* The usage alone: the two differ in nothing else that a path looks at. */
   EXPECT_EQ(path("psskey-signs", "rsa"), GCERT_OK);
   EXPECT_EQ(path("psskey-enciphers", "rsa"), GCERT_ERR_MISMATCH);
+  /* RFC 4055 1.2: keyCertSign and cRLSign are an authority's, not an end
+   * entity's. */
+  EXPECT_EQ(path("psskey-nonrepudiation", "rsa"), GCERT_OK);
+  EXPECT_EQ(path("psskey-certsign", "rsa"), GCERT_ERR_MISMATCH);
+  EXPECT_EQ(path("psskey-authority", "rsa"), GCERT_OK);
+  /* An anchor without basicConstraints is an authority. */
+  EXPECT_EQ(path("leaf-nobc", "nobc"), GCERT_OK);
 }
 
 /* ---- private keys ------------------------------------------------------ */
@@ -494,6 +512,41 @@ TEST(PssKeys, ReadWrittenAndMatched) {
       EXPECT_EQ(gcert_key_matches(k.get(), &other),
           c.kind == GCERT_X509_RSA ? GCERT_OK : GCERT_ERR_MISMATCH);
     }
+  }
+}
+
+/* A certificate that limits the key is matched only by a key that cannot sign
+ * outside the limit. */
+TEST(PssKeys, MatchingACertificateThatLimitsTheKey) {
+  const Key lim = key_of(read_file("lim.p8"));
+  const Key any = key_of(read_file("any.p8"));
+  /* A parsed certificate points into its DER. */
+  const Bytes limited_der = read_file("lim.der");
+  const Bytes open_der = read_file("any.der");
+  const GCERT_X509 limited = cert_of(limited_der);
+  const GCERT_X509 open = cert_of(open_der);
+  EXPECT_EQ(gcert_key_matches(lim.get(), &limited), GCERT_OK);
+  EXPECT_EQ(gcert_key_matches(lim.get(), &open), GCERT_OK);
+  EXPECT_EQ(gcert_key_matches(any.get(), &open), GCERT_OK);
+  EXPECT_EQ(gcert_key_matches(any.get(), &limited), GCERT_ERR_MISMATCH);
+  const Bytes der = read_file("lim.p8");
+  GCERT_Pkcs8 view;
+  ASSERT_EQ(gcert_pkcs8_parse(der.data(), der.size(), &view), GCERT_OK);
+  const struct {
+    GCERT_PssParams pss;
+    GCERT_Result result;
+  } cases[] = {
+      {{GSEC_RSA_SHA256, GSEC_RSA_SHA384, 48}, GCERT_OK}, /* a longer salt */
+      {{GSEC_RSA_SHA256, GSEC_RSA_SHA384, 31}, GCERT_ERR_MISMATCH},
+      {{GSEC_RSA_SHA256, GSEC_RSA_SHA256, 32}, GCERT_ERR_MISMATCH},
+      {{GSEC_RSA_SHA384, GSEC_RSA_SHA384, 48}, GCERT_ERR_MISMATCH},
+  };
+  for (const auto & c : cases) {
+    view.pss = c.pss;
+    GCERT_Key * k = nullptr;
+    ASSERT_EQ(gcert_key_from_parts(nullptr, &view, &k), GCERT_OK);
+    EXPECT_EQ(gcert_key_matches(k, &limited), c.result) << c.pss.salt_len;
+    gcert_key_free(k);
   }
 }
 
@@ -791,6 +844,9 @@ TEST(PssCms, SignedWithinTheLimit) {
       {"lim", GSEC_RSA_SHA256, 0, GCERT_OK},
       {"lim", GSEC_RSA_SHA384, 0, GCERT_ERR_UNSUPPORTED},
       {"sha1", 0, 0, GCERT_ERR_UNSUPPORTED}, /* SHA-1 is not signed with */
+      /* nor for the mask alone, whatever the digest */
+      {"mgf1", 0, 0, GCERT_ERR_UNSUPPORTED},
+      {"mgf1", GSEC_RSA_SHA256, GCERT_CMS_SIGN_PSS, GCERT_ERR_UNSUPPORTED},
       {"sha1", GSEC_RSA_SHA256, 0, GCERT_ERR_UNSUPPORTED},
   };
   for (const auto & c : cases) {
@@ -834,6 +890,55 @@ TEST(PssCms, SignedWithinTheLimit) {
     const bool lim = std::string(c.name) == "lim";
     EXPECT_EQ(e.seen.mgf_hash, lim ? static_cast<uint32_t>(GSEC_RSA_SHA384) : e.seen.hash);
     EXPECT_EQ(e.seen.salt_len, e.seen.digest_len);
+  }
+}
+
+/* CMS chooses within the certificate's limit, so a key without parameters
+ * signs for a certificate that has them. */
+TEST(PssCms, AnUnlimitedKeyUnderALimitedCertificate) {
+  const Bytes content = read_file("message");
+  const Bytes cert = read_file("lim.der");
+  const Key key = key_of(read_file("any.p8"));
+  GCERT_CmsNewSigner signer = {};
+  signer.certificate = cert.data();
+  signer.certificate_len = cert.size();
+  signer.key = key.get();
+  GCERT_CmsNewMessage m = {};
+  m.content.data = content.data();
+  m.content.data_len = content.size();
+  m.content.detached = 1;
+  m.signers = &signer;
+  m.signer_count = 1;
+  unsigned char * out = nullptr;
+  size_t n = 0;
+  ASSERT_EQ(gcert_cms_sign(nullptr, &m, &out, &n), GCERT_OK);
+  const Bytes message(out, out + n);
+  gcert_cms_encoding_free(nullptr, out);
+  const Verified v = cms_verify(message, cert, content);
+  ASSERT_EQ(v.result, GCERT_OK);
+  EXPECT_EQ(v.report.signature, GCERT_CMS_SIGNATURE_VERIFIES);
+}
+
+/* What verifies and is still called weak, and what is not. */
+TEST(PssCms, Weaknesses) {
+  const Bytes content = read_file("message");
+  const struct {
+    const char * message;
+    const char * certificate;
+    uint32_t weaknesses;
+  } cases[] = {
+      {"cms-rsa-pss", "rsa", 0},
+      {"cms-rsa-mgfsha1", "rsa", GCERT_CMS_WEAK_DIGEST},
+      {"cms-rsa-mgfsha1", "any", GCERT_CMS_WEAK_DIGEST},
+      {"cms-small", "small", GCERT_CMS_WEAK_RSA_KEY},
+  };
+  for (const auto & c : cases) {
+    SCOPED_TRACE(std::string(c.message) + " " + c.certificate);
+    const Verified v = cms_verify(read_file(std::string(c.message) + ".der"),
+        read_file(std::string(c.certificate) + ".der"), content);
+    ASSERT_EQ(v.result, GCERT_OK);
+    EXPECT_EQ(v.report.signature, GCERT_CMS_SIGNATURE_VERIFIES);
+    EXPECT_EQ(v.report.weaknesses, c.weaknesses);
   }
 }
 

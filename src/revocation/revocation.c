@@ -2333,7 +2333,7 @@ static GCERT_Result delegated_ok(const GCERT_X509 * r, const GCERT_X509 * issuer
       !gcert_dn_same(r->issuer, r->issuer_len, issuer->subject, issuer->subject_len) ||
       !r->eku_set || (r->eku & GCERT_X509_EKU_OCSP_SIGNING) == 0 ||
       (r->key_usage_set && (r->key_usage & GCERT_X509_KU_DIGITAL_SIGNATURE) == 0) ||
-      gcert_x509_usage_fits_key(r) != GCERT_OK || !in_force(r, at, skew)) {
+      gcert_x509_usage_fits_key(r, 0) != GCERT_OK || !in_force(r, at, skew)) {
     return GCERT_ERR_MISMATCH;
   }
   return hook != NULL ? hook->cert_sig(hook->ctx, r, issuer)

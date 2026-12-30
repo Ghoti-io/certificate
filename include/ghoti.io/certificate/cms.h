@@ -654,7 +654,8 @@ typedef struct GCERT_CmsNewMessage {
  * SHA-512 only (RFC 9882 3.3).
  *
  * A key under id-RSASSA-PSS signs with RSASSA-PSS, with or without
- * ::GCERT_CMS_SIGN_PSS. One limited by parameters signs under their digest,
+ * ::GCERT_CMS_SIGN_PSS. One limited to SHA-1, as the digest or for the mask,
+ * is not signed with. One limited by parameters signs under their digest,
  * which is its default, with their mask digest and no shorter a salt than
  * they ask; another digest is refused, and so is a SHAKE.
  *

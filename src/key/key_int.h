@@ -46,4 +46,12 @@ GCERT_Result gcert_key_sign_hashed(const GCERT_Key * key, uint32_t hash,
     const GCERT_PssParams * pss, const void * digest, size_t digest_len,
     void * out, size_t cap, size_t * out_len);
 
+/**
+ * ::gcert_key_matches without the RSASSA-PSS limits: the certificate holds the
+ * public half of @p key. For a signer that chooses parameters within the
+ * certificate's limit itself.
+ */
+GCERT_Result gcert_key_same_numbers(const GCERT_Key * key,
+    const GCERT_X509 * cert);
+
 #endif /* GHOTI_IO_GCERT_KEY_INT_H */

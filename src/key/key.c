@@ -1058,7 +1058,8 @@ GCERT_Result gcert_key_public(const GCERT_Key * k, GCERT_KeyPublic * out) {
   return GCERT_OK;
 }
 
-GCERT_Result gcert_key_matches(const GCERT_Key * k, const GCERT_X509 * cert) {
+GCERT_Result gcert_key_same_numbers(const GCERT_Key * k,
+    const GCERT_X509 * cert) {
   if (k == NULL || cert == NULL) {
     return GCERT_ERR_INVALID;
   }
@@ -1075,6 +1076,19 @@ GCERT_Result gcert_key_matches(const GCERT_Key * k, const GCERT_X509 * cert) {
   }
   return gcert_der_eq(cert->point, cert->point_len, k->pub, k->pub_len)
       ? GCERT_OK : GCERT_ERR_MISMATCH;
+}
+
+GCERT_Result gcert_key_matches(const GCERT_Key * k, const GCERT_X509 * cert) {
+  GCERT_Result result = gcert_key_same_numbers(k, cert);
+
+  /* A certificate limited by parameters is the certificate of a key that can
+   * make nothing outside them: an unlimited key is not (RFC 4055 3.3). */
+  if (result == GCERT_OK && k->kind == GCERT_X509_RSA_PSS &&
+      cert->key_pss.hash != 0 &&
+      (k->pss.hash == 0 || !gcert_pss_allows(&cert->key_pss, &k->pss))) {
+    result = GCERT_ERR_MISMATCH;
+  }
+  return result;
 }
 
 /* ---- ECDSA-Sig-Value --------------------------------------------------- */

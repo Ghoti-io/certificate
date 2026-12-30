@@ -422,6 +422,10 @@ static GCERT_Result choose_hash(const GCERT_CmsNewContent * content,
     s->pss_params.mgf_hash = hash;
     s->pss_params.salt_len = gcert_digest_len(hash);
   }
+  /* A key may name SHA-1 for its mask alone, which is SHA-1 signed with. */
+  if (s->pss && s->pss_params.mgf_hash == GSEC_RSA_SHA1) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
   /* Under RSA a SHAKE has the one form, RSASSA-PSS-SHAKE (RFC 8702 3.2.1). */
   if (key == GCERT_X509_RSA && gcert_digest_is_shake(hash) &&
       (in->flags & GCERT_CMS_SIGN_PSS) == 0) {
@@ -709,7 +713,7 @@ static size_t signature_room(const GCERT_X509 * cert) {
 static GCERT_Result sign_with_key(const GCERT_Key * key, const Signer * s,
     const GCERT_CmsSignRequest * request, unsigned char * out, size_t cap,
     size_t * out_len) {
-  GCERT_Result result = gcert_key_matches(key, &s->cert);
+  GCERT_Result result = gcert_key_same_numbers(key, &s->cert);
   unsigned scheme;
 
   if (result != GCERT_OK) {

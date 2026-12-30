@@ -375,6 +375,13 @@ GCERT_API GCERT_Result gcert_key_public(const GCERT_Key * key, GCERT_KeyPublic *
  * The public key is derived from the private one and compared with the
  * certificate's: modulus and exponent for RSA, the point for the others.
  *
+ * Where the certificate limits an ::GCERT_X509_RSA_PSS key by parameters, the
+ * private key must be limited at least as far: the same digests, and a salt no
+ * shorter. Otherwise it could sign what the certificate does not verify, so a
+ * key without parameters does not match such a certificate. A limited key
+ * matches a certificate without them. ::gcert_cms_sign is not held to this: it
+ * chooses its parameters within the certificate's.
+ *
  * @return ::GCERT_OK, ::GCERT_ERR_MISMATCH, or ::GCERT_ERR_INVALID.
  */
 GCERT_API GCERT_Result gcert_key_matches(const GCERT_Key * key, const GCERT_X509 * cert);

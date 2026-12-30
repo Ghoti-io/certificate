@@ -109,6 +109,10 @@ def main():
         key("sha1", *pss_options, "-pkeyopt", "rsa_pss_keygen_md:sha1",
             "-pkeyopt", "rsa_pss_keygen_mgf1_md:sha1", "-pkeyopt",
             "rsa_pss_keygen_saltlen:20")
+        key("mgf1", *pss_options, "-pkeyopt", "rsa_pss_keygen_md:sha256",
+            "-pkeyopt", "rsa_pss_keygen_mgf1_md:sha1", "-pkeyopt",
+            "rsa_pss_keygen_saltlen:20")
+        key("ed", "-algorithm", "ED25519")
         key("ec", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")
 
         plain = items(pk8("rsa"))
@@ -123,6 +127,10 @@ def main():
         for name, extra in (("rsa", []), ("any", []), ("lim", [])):
             self_signed(name, name, *extra, subject="twin")
         self_signed("sha1", "sha1", "-sha1", subject="sha1")
+        # Limited to SHA-256 with a mask over SHA-1.
+        save("mgf1.p8", pk8("mgf1"))
+        self_signed("mgf1", "mgf1", subject="mgf1")
+        self_signed("ed", "ed", subject="ed")
 
         # Self-signed by a twin under other parameters.
         for name, signer, digest, mgf, salt in (
@@ -148,8 +156,10 @@ def main():
               b"basicConstraints=CA:FALSE\n")
 
         def leaf(name, issuer, *options):
+            if "-CAkey" not in options:
+                options = ("-CAkey", tmp(issuer + ".key"), *options)
             run("x509", "-req", "-in", tmp("leaf.csr"), "-CA",
-                tmp(issuer + ".pem"), "-CAkey", tmp(issuer + ".key"),
+                tmp(issuer + ".pem"),
                 "-set_serial", "7", "-days", "36500", "-extfile",
                 tmp("leaf.ext"), *options, "-outform", "DER", "-out",
                 tmp(name + ".der"))
@@ -210,6 +220,31 @@ def main():
         self_signed("small", "small", subject="small")
         leaf("leaf-small", "small")
 
+        # Usages of an end entity, and of an authority, with the same key.
+        for name, usage, constraints in (
+                ("psskey-certsign", "keyCertSign,cRLSign", "CA:FALSE"),
+                ("psskey-nonrepudiation", "nonRepudiation", "CA:FALSE"),
+                ("psskey-authority", "keyCertSign,cRLSign", "critical,CA:TRUE")):
+            write("usage.ext", ("keyUsage=critical,%s\nbasicConstraints=%s\n"
+                                % (usage, constraints)).encode())
+            run("x509", "-req", "-in", tmp("leaf.csr"), "-force_pubkey",
+                tmp("any.pub"), "-CA", tmp("rsa.pem"), "-CAkey",
+                tmp("rsa.key"), "-set_serial", "9", "-days", "36500",
+                "-extfile", tmp("usage.ext"), "-sha256", "-outform", "DER",
+                "-out", tmp(name + ".der"))
+            save_from(name + ".der", name + ".der")
+
+        # An anchor that says only that its key signs certificates.
+        write("usage.ext", b"keyUsage=critical,keyCertSign\n")
+        run("x509", "-req", "-in", tmp("leaf.csr"), "-force_pubkey",
+            tmp("any.pub"), "-signkey", tmp("any.key"), "-set_serial", "10",
+            "-days", "36500", "-extfile", tmp("usage.ext"), "-outform", "DER",
+            "-out", tmp("nobc.der"))
+        save_from("nobc.der", "nobc.der")
+        run("x509", "-inform", "DER", "-in", tmp("nobc.der"), "-out",
+            tmp("nobc.pem"))
+        leaf("leaf-nobc", "nobc", "-CAkey", tmp("any.key"))
+
         run("pkcs8", "-topk8", "-in", tmp("lim.key"), "-v2", "aes-256-cbc",
             "-passout", "pass:fixture", "-outform", "DER", "-out",
             tmp("p8-enc.der"))
@@ -230,6 +265,11 @@ def main():
                 ("rsa-pss", "rsa", "sha256",
                  ["-keyopt", "rsa_padding_mode:pss",
                   "-keyopt", "rsa_pss_saltlen:32"]),
+                ("rsa-mgfsha1", "rsa", "sha256",
+                 ["-keyopt", "rsa_padding_mode:pss",
+                  "-keyopt", "rsa_pss_saltlen:32",
+                  "-keyopt", "rsa_mgf1_md:sha1"]),
+                ("small", "small", "sha256", padded),
                 ("rsa-pss-salt20", "rsa", "sha256",
                  ["-keyopt", "rsa_padding_mode:pss",
                   "-keyopt", "rsa_pss_saltlen:20",
