@@ -30,4 +30,5 @@ revocation	implemented	openssl-diff	-
 revstore	implemented	self	-
 key	implemented	openssl-diff	-
 cms	implemented	openssl-diff	-
+tsp	implemented	openssl-diff	-
 ssh_cert	excluded	none	-

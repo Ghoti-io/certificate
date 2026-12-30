@@ -50,7 +50,7 @@ SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 # when that comparison actually runs, and finish() fails if one did not.
 COVERED = (
     "der", "pem", "pkcs8", "x509", "crl", "ocsp", "pkcs12",
-    "x509_verify", "ip", "chain", "policy", "key", "revocation", "cms",
+    "x509_verify", "ip", "chain", "policy", "key", "revocation", "cms", "tsp",
 )
 SEEN = set()
 
@@ -96,7 +96,7 @@ def main():
         # success for the target, because coverage is not checked.
         known = {"names": diff_names, "chain": diff_chain, "policy": diff_policy,
                  "signature": diff_signature, "revocation": diff_revocation,
-                 "cms": diff_cms, "pss": diff_pss}
+                 "cms": diff_cms, "pss": diff_pss, "tsp": diff_tsp}
         for name in only:
             if known[name]() != 0:
                 return 1
@@ -253,7 +253,8 @@ def diff_certs():
             or diff_crl() != 0 or diff_ocsp() != 0 or diff_names() != 0 \
             or diff_chain() != 0 or diff_policy() != 0 or diff_signature() != 0 \
             or diff_revocation() != 0 or diff_issue() != 0 or diff_key_write() != 0 \
-            or diff_cms() != 0 or diff_hashes() != 0 or diff_pss() != 0:
+            or diff_cms() != 0 or diff_hashes() != 0 or diff_pss() != 0 \
+            or diff_tsp() != 0:
         return 1
     return finish()
 
@@ -269,6 +270,129 @@ CMS_SIGNERS = {
 def read_bytes(path):
     with open(path, "rb") as handle:
         return handle.read()
+
+
+def diff_tsp():
+    """Time-stamps both ways: `openssl ts -reply` answers this library's
+    request and OpenSSL's, this library verifies the answers, and both say the
+    same of them as `openssl ts -verify`, the wrong ones included."""
+    saw("tsp")
+    binary = os.path.abspath(os.environ["GCERT_TSP_BIN"])
+    counts = {"verified": 0, "refused": 0}
+    with tempfile.TemporaryDirectory() as scratch:
+        def path(name):
+            return os.path.join(scratch, name)
+
+        def run(*args):
+            must(ossl(list(args), scratch), " ".join(args))
+
+        def ours(*args):
+            done = subprocess.run([binary] + list(args), capture_output=True)
+            if done.returncode not in (0, 1):
+                raise SystemExit("timestamp %s: %s" % (
+                    " ".join(args), done.stderr.decode("utf-8", "replace")))
+            return done.returncode, done.stdout.decode("ascii")
+
+        write(path("message"), "what is stamped\n" * 100)
+        write(path("other"), "what is not\n")
+        for who in ("ca", "tsa"):
+            run("genpkey", "-algorithm", "EC", "-pkeyopt",
+                "ec_paramgen_curve:P-256", "-out", path(who + ".key"))
+        run("req", "-x509", "-new", "-key", path("ca.key"), "-subj",
+            "/CN=tsp ca", "-days", "30", "-addext",
+            "keyUsage=critical,keyCertSign", "-out", path("ca.pem"))
+        write(path("tsa.ext"), "keyUsage=critical,digitalSignature\n"
+              "extendedKeyUsage=critical,timeStamping\n")
+        run("req", "-new", "-key", path("tsa.key"), "-subj", "/CN=tsp tsa",
+            "-out", path("tsa.csr"))
+        run("x509", "-req", "-in", path("tsa.csr"), "-CA", path("ca.pem"),
+            "-CAkey", path("ca.key"), "-set_serial", "7", "-days", "30",
+            "-extfile", path("tsa.ext"), "-out", path("tsa.pem"))
+        to_der(scratch, path("tsa.pem"), path("tsa.der"))
+        write(path("serial"), "01\n")
+        write(path("tsa.cnf"), "\n".join([
+            "[tsa]", "default_tsa = tsa1", "[tsa1]",
+            "serial = " + path("serial"), "signer_cert = " + path("tsa.pem"),
+            "signer_key = " + path("tsa.key"), "signer_digest = sha256",
+            "default_policy = 1.2.3.4.1",
+            "digests = sha256, sha384, sha512", "accuracy = secs:1",
+            "tsa_name = yes", "ess_cert_id_alg = sha256", ""]))
+
+        def reply(query, out, *extra):
+            run("ts", "-reply", "-queryfile", path(query), "-config",
+                path("tsa.cnf"), *extra, "-out", path(out))
+
+        def theirs(out, how, token_only=False):
+            args = ["ts", "-verify", "-in", path(out), "-CAfile",
+                    path("ca.pem"), "-untrusted", path("tsa.pem")]
+            args += how
+            if token_only:
+                args.append("-token_in")
+            return ossl(args, scratch).returncode == 0
+
+        def both(label, out, ours_how, theirs_how, expected, token_only=False):
+            code, text = ours("verify", path(out), "--anchor", path("ca.pem"),
+                              "--signer", path("tsa.der"), *ours_how)
+            mine = code == 0 and "trust path-found" in text
+            other = theirs(out, theirs_how, token_only)
+            if mine != expected or other != expected:
+                sys.stderr.write("tsp %s: ours %s (%s), openssl %s, want %s\n"
+                                 % (label, mine, text.strip(), other,
+                                    expected))
+                raise SystemExit(1)
+            counts["verified" if expected else "refused"] += 1
+
+        # Our request, answered by OpenSSL.
+        for cert_req in (True, False):
+            name = "ours-cert" if cert_req else "ours-nocert"
+            code, _ = ours("request", path("message"), path(name + ".tsq"),
+                           *([] if cert_req else ["--no-cert"]))
+            if code != 0:
+                raise SystemExit("timestamp request failed")
+            reply(name + ".tsq", name + ".tsr")
+            both(name, name + ".tsr",
+                 ["--request", path(name + ".tsq"), "--data",
+                  path("message")],
+                 ["-queryfile", path(name + ".tsq")], True)
+        # Another request: another nonce.
+        ours("request", path("message"), path("second.tsq"))
+        both("wrong nonce", "ours-cert.tsr", ["--request", path("second.tsq")],
+             ["-queryfile", path("second.tsq")], False)
+        ours("request", path("other"), path("other.tsq"))
+        both("wrong imprint", "ours-cert.tsr",
+             ["--request", path("other.tsq")],
+             ["-queryfile", path("other.tsq")], False)
+        both("wrong data", "ours-cert.tsr", ["--data", path("other")],
+             ["-data", path("other")], False)
+        damaged = bytearray(read_bytes(path("ours-cert.tsr")))
+        damaged[-1] ^= 1
+        with open(path("damaged.tsr"), "wb") as handle:
+            handle.write(bytes(damaged))
+        both("damaged signature", "damaged.tsr", ["--data", path("message")],
+             ["-data", path("message")], False)
+        # OpenSSL's requests, and the token alone.
+        for digest in ("sha256", "sha384", "sha512"):
+            run("ts", "-query", "-data", path("message"), "-" + digest,
+                "-cert", "-out", path(digest + ".tsq"))
+            reply(digest + ".tsq", digest + ".tsr")
+            both(digest, digest + ".tsr",
+                 ["--request", path(digest + ".tsq")],
+                 ["-queryfile", path(digest + ".tsq")], True)
+            reply(digest + ".tsq", digest + ".tst", "-token_out")
+            both(digest + " token", digest + ".tst",
+                 ["--data", path("message")], ["-data", path("message")],
+                 True, token_only=True)
+        # A refusal is read as one.
+        run("ts", "-query", "-data", path("message"), "-md5", "-out",
+            path("md5.tsq"))
+        reply("md5.tsq", "md5.tsr")
+        code, text = ours("verify", path("md5.tsr"))
+        if code != 1 or not text.startswith("refused status 2 fail-info 0x1"):
+            raise SystemExit("tsp refusal read as %r" % text)
+        counts["refused"] += 1
+    print("tsp %d verified, %d refused, as openssl ts says" %
+          (counts["verified"], counts["refused"]))
+    return 0
 
 
 def diff_cms():

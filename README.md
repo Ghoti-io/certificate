@@ -119,6 +119,8 @@ includes every one of them.
 | Take apart a CMS (PKCS#7) signed message, as in signed mail and signed PDF files | [`cms.h`](include/ghoti.io/certificate/cms.h) | `gcert_cms_parse()` |
 | Verify a CMS signature, detached or attached | [`cms.h`](include/ghoti.io/certificate/cms.h) | `gcert_cms_verify_signer()`, then `gcert_chain_build()` for trust |
 | Make a CMS or CAdES signature, also with a key held elsewhere | [`cms.h`](include/ghoti.io/certificate/cms.h) | `gcert_cms_sign()`, `gcert_cms_signed_attributes()` |
+| Ask for an RFC 3161 time-stamp and read the answer | [`tsp.h`](include/ghoti.io/certificate/tsp.h) | `gcert_tsp_request_build()`, `gcert_tsp_response_parse()` |
+| Verify a time-stamp token, alone or over a signature | [`tsp.h`](include/ghoti.io/certificate/tsp.h) | `gcert_tsp_token_verify()`, `gcert_tsp_token_verify_signature()` |
 | Walk raw DER | [`der.h`](include/ghoti.io/certificate/der.h) | `gcert_der_tlv()` |
 
 Keys can be RSA (up to 4096 bits, under rsaEncryption or id-RSASSA-PSS with its

@@ -65,6 +65,9 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_x509_eku_next` | Every purpose extendedKeyUsage names, as the OID's content octets, in encoded order and literally: duplicates are reported twice and anyExtendedKeyUsage is reported as itself. It is what a TLS 1.3 client matches a server's `oid_filters` with (RFC 8446 4.2.5), where a purpose may have no `GCERT_X509_EKU_*` bit. A certificate with no extendedKeyUsage has no entries and permits every purpose, which `eku_set` tells apart from an empty list. The parser and the walk share one check of the extension's shape, run whole when a walk starts, so a malformed value yields no purposes rather than the ones before the defect; later calls read one purpose each, so a walk is linear in the extension's size (checking whole on every call made a maximal one take 7.8 seconds). |
 | `gcert_selftest` | A DER header and a PEM round trip. The parsers with no writer are in `check_foundation.py`'s `SELFTEST_EXCLUDED`, with the reason: their known answers are fixtures and vector files. |
 | `gcert_cms_parse`, `gcert_cms_signed_data`, `gcert_cms_free` | A CMS SignedData message, RFC 5652 5, in BER or DER, taken apart. Nothing is verified. The message is copied, so the view lives as long as the `GCERT_Cms`. See "CMS SignedData". |
+| `gcert_tsp_request_build`, `gcert_tsp_request_parse`, `gcert_tsp_response_parse` | An RFC 3161 TimeStampReq written and read, and a TimeStampResp read. The caller transports. See "RFC 3161 time-stamps". |
+| `gcert_tsp_token_parse`, `gcert_tsp_token_info`, `gcert_tsp_token_cms`, `gcert_tsp_token_free` | A TimeStampToken read: its TSTInfo and the CMS message around it. Nothing is verified. |
+| `gcert_tsp_token_verify`, `gcert_tsp_token_verify_signature` | A token verified against a request, data or a digest, or as the time-stamp over a CMS signature. It does not decide trust. |
 | `gcert_allocator_default`, `gcert_limits_default`, `gcert_result_string`, `gcert_version_string`, `gcert_version_number` | As in every library of the suite. |
 
 The public umbrella is `certificate.h`.
@@ -1773,7 +1776,8 @@ would be passed off.
 **Not supported**, and reported so: DSA,
 Ed448, and RSA over 4096 bits. Countersignatures are listed as unsigned
 attributes and not verified. A time-stamp token is found
-(`gcert_cms_signature_timestamp_next`) and not verified; the Adobe
+(`gcert_cms_signature_timestamp_next`) and verified only when asked (see
+"RFC 3161 time-stamps"); the Adobe
 revocationInfoArchival attribute is read
 (`gcert_cms_archived_revocation_next`) and what it holds is left to the path
 check. The parse notes where that attribute's value is, and the cursor is an
@@ -1825,6 +1829,49 @@ already made. It rewrites the four encodings that enclose the change and
 copies the rest, so the signed attributes keep their octets. Attributes that
 may only be signed are refused, and the value is carried as given, BER
 included.
+
+### RFC 3161 time-stamps
+
+`tsp.h` is the side that asks for a time-stamp and checks it. The request is
+built, the caller carries it to the authority, the response is read, and the
+token is verified. A token that travels alone, as a PDF document time-stamp
+(ETSI.RFC3161) or a signature-time-stamp attribute, is verified the same way.
+
+**There is no authority's side.** Issuing tokens needs a clock that can be
+relied on, serial numbers that are never used twice and a policy to answer
+for, none of which a library without a clock or storage has. A program that
+has them can sign a TSTInfo with `gcert_cms_sign`, naming id-ct-TSTInfo as
+the content type; this library does not encode the TSTInfo.
+
+**What "verifies" covers.** One signer; its signature and the message digest
+over the TSTInfo; a signingCertificate or signingCertificateV2 attribute
+naming the certificate (RFC 3161 2.4.2, RFC 5816); an extendedKeyUsage that
+is critical and names id-kp-timeStamping alone (RFC 3161 2.3); a keyUsage,
+when there is one, that permits signing; genTime within the certificate's
+validity; a tsa field that names one of the certificate's subject names; no
+critical extension, none being understood; and the imprint, and from a request
+the nonce, the policy and certReq. Each failure is its own bit
+(`GCERT_TSP_PROBLEM_*`), and all are reported.
+
+A token checked against neither a request, data nor a digest does not verify
+(`GCERT_TSP_PROBLEM_IMPRINT_UNCHECKED`): a signature over some imprint says
+nothing about the document in hand.
+
+**What it does not cover: trust.** As with a CMS signature, the caller builds
+a path from the reported certificate with `gcert_chain_build`, at genTime if
+the question is whether the certificate was good when it signed, with the
+certificates of `gcert_tsp_token_cms`, and checks revocation. Which anchors
+may certify a time-stamping authority is the caller's choice, and so is what
+the accuracy and the policy are worth. An MD5 or SHA-1 imprint or signature
+is reported as a weakness and does not by itself fail a token.
+
+**Reading is strict where the bytes are signed.** TSTInfo must be DER; genTime
+may carry a fraction, with no trailing zero, and is reported in seconds and
+nanoseconds. The response and the token's CMS structure may be BER, as for any
+CMS message, and `GCERT_CMS_ZERO_PADDED` allows a PDF file's padding.
+certReq is checked one way only as a failure: a token that omits a
+certificate that was asked for does not verify, and one that carries
+certificates that were not asked for gets a note.
 
 ## 3. The stack an embedder has to have
 
@@ -1939,7 +1986,8 @@ in these ways:
 
 A handshake, a socket, a clock, a fetch of a CRL or an OCSP response (the
 request, its GET URL and what to fetch for a path are built here; sending it
-is the caller's), and an algorithm.
+is the caller's, as is sending a time-stamp request), a time-stamping
+authority, and an algorithm.
 The algorithms are `security`'s, and a new one needs a named caller in writing
 there.
 
