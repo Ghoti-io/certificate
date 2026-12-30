@@ -66,54 +66,29 @@
 
 /* ---- a Name from the message -------------------------------------------- */
 
-/* A Name the message gives, with its digest, so that comparing it with each of
- * many certificates reads it once: the message may give a long one, and carry
- * many certificates. A long name can equal a short one (RFC 4518 ignores some
- * characters altogether), so the certificates that share its digest are read
- * against the shortest issuer already found equal to it, not against it: what
- * that costs is then bounded by the certificates' own sizes. */
+/* A Name the message gives, read once into the digest of its canonical form
+ * (gcert_dn_digest), so that comparing it with each of many certificates costs
+ * what the certificate's issuer does and no more: the message may give a long
+ * one, and carry many certificates. A long name can equal a short one (RFC 4518
+ * ignores some characters altogether), so nothing may read it again for each.
+ * The two forms being equal is the names being equal (RFC 5280 7.1); where
+ * gcert_x509_name_equal gives up on a value's length, the forms still say. */
 typedef struct {
-  const unsigned char * p;
-  size_t len;
   unsigned char digest[32];
   int comparable; /* 0 for octets that are not a Name, which equals nothing */
-  const unsigned char * same; /* the shortest issuer found equal to it, */
-  size_t same_len;            /* or NULL */
 } Name;
 
 static void name_read(Name * n, const unsigned char * p, size_t len) {
-  n->p = p;
-  n->len = len;
-  n->same = NULL;
-  n->same_len = 0;
   n->comparable = gcert_dn_digest(p, len, n->digest) == GCERT_OK;
 }
 
-/* ::GCERT_OK when the Name is this certificate's issuer, as
- * ::gcert_x509_name_equal has it; else what that says. */
-static GCERT_Result name_is_issuer(Name * n, const GCERT_X509 * cert) {
+/* Is the Name this certificate's issuer? */
+static int name_is_issuer(const Name * n, const GCERT_X509 * cert) {
   unsigned char digest[32];
-  GCERT_Result result;
 
-  if (!n->comparable) {
-    return GCERT_ERR_MISMATCH;
-  }
-  /* Names that are equal share a digest, so most that differ go no further. */
-  if (!gcert_der_eq(n->p, n->len, cert->issuer, cert->issuer_len) &&
-      (gcert_dn_digest(cert->issuer, cert->issuer_len, digest) != GCERT_OK ||
-          !gcert_der_eq(digest, sizeof digest, n->digest,
-              sizeof n->digest))) {
-    return GCERT_ERR_MISMATCH;
-  }
-  result = gcert_x509_name_equal(n->same != NULL ? n->same : n->p,
-      n->same != NULL ? n->same_len : n->len, cert->issuer, cert->issuer_len);
-  if (result == GCERT_OK &&
-      (n->same != NULL ? cert->issuer_len < n->same_len
-                       : cert->issuer_len < n->len)) {
-    n->same = cert->issuer;
-    n->same_len = cert->issuer_len;
-  }
-  return result;
+  return n->comparable &&
+      gcert_dn_digest(cert->issuer, cert->issuer_len, digest) == GCERT_OK &&
+      gcert_der_eq(digest, sizeof digest, n->digest, sizeof n->digest);
 }
 
 /* ---- RFC 5035 ----------------------------------------------------------- */
@@ -281,8 +256,6 @@ static void signing_certificates_read(const GCERT_CmsSigner * s,
 static GCERT_Result signing_certificate_match(SigningCertificate * a,
     const GCERT_X509 * cert, Ess * out) {
   unsigned char digest[GCERT_CMS_DIGEST_MAX];
-  GCERT_Result result;
-
   *out = a->state;
   if (a->state != ESS_MATCH) {
     return GCERT_OK;
@@ -304,11 +277,7 @@ static GCERT_Result signing_certificate_match(SigningCertificate * a,
     *out = ESS_MISMATCH;
     return GCERT_OK;
   }
-  result = name_is_issuer(&a->issuer, cert);
-  if (result == GCERT_ERR_OOM) {
-    return result;
-  }
-  if (result != GCERT_OK) {
+  if (!name_is_issuer(&a->issuer, cert)) {
     *out = ESS_MISMATCH;
   }
   return GCERT_OK;
@@ -366,7 +335,6 @@ typedef struct {
 static GCERT_Result named(Search * search, const GCERT_X509 * cert,
     int * out) {
   const GCERT_CmsSigner * s = search->signer;
-  GCERT_Result result;
 
   *out = 0;
   if (s->id_kind == GCERT_CMS_SIGNER_SUBJECT_KEY_ID) {
@@ -380,12 +348,7 @@ static GCERT_Result named(Search * search, const GCERT_X509 * cert,
           cert->serial_len)) {
     return GCERT_OK;
   }
-  result = name_is_issuer(&search->issuer, cert);
-  if (result == GCERT_ERR_OOM) {
-    return result;
-  }
-  /* A comparison that cannot be decided is not equality. */
-  *out = result == GCERT_OK;
+  *out = name_is_issuer(&search->issuer, cert);
   return GCERT_OK;
 }
 

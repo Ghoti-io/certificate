@@ -51,6 +51,7 @@ extern "C" {
 #include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace berbuild;
@@ -1260,13 +1261,18 @@ TEST(CmsHand, SigningCertificateOfAnotherIssuer) {
       GCERT_CMS_PROBLEM_SIGNING_CERTIFICATE);
 }
 
-/* A signer's issuer may be written far longer than the names it equals, soft
- * hyphens counting for nothing (RFC 4518 2.2). Reading it once for each of many
- * certificates that share it would cost their product. */
+/* A signer's issuer may be written far longer than the names it equals: soft
+ * hyphens count for nothing and a run of spaces for one (RFC 4518 2.2, 2.6.1).
+ * Reading it once for each of many certificates that share it would cost their
+ * product, whether or not each of those comparisons succeeds: a padded ASCII
+ * value and a short one that is not ASCII are equal and longer than a value can
+ * be prepared at. */
 TEST(CmsHand, ALongIssuerAndManyCertificatesCostTheirSum) {
-  std::string padded = "x";
+  std::string hyphens = "x";
+  std::string spaces = "x";
   for (size_t i = 0; i < 500000; i++) {
-    padded += "\xc2\xad";
+    hyphens += "\xc2\xad";
+    spaces += "  ";
   }
   Hand h;
   GCERT_X509 view;
@@ -1275,21 +1281,28 @@ TEST(CmsHand, ALongIssuerAndManyCertificatesCostTheirSum) {
   const Bytes algorithm_id = algorithm(kSha256Rsa, true);
   const Bytes validity =
       seq({tlv(0x17, text("200101000000Z")), tlv(0x17, text("400101000000Z"))});
-  h.certificates.clear();
-  for (unsigned i = 0; i < 4000; i++) {
-    const Bytes tbs = seq({integer(77), algorithm_id, name_of("x"), validity, name_of("x"), spki});
-    h.certificates.push_back(seq({tbs, algorithm_id,
-        tlv(0x03, Bytes{0, static_cast<unsigned char>(i >> 8), static_cast<unsigned char>(i)})}));
+  const std::pair<std::string, std::string> cases[] = {
+      {hyphens, "x"}, {spaces, "x\xc2\xad"}};
+  for (const auto & c : cases) {
+    SCOPED_TRACE(c.second);
+    h.certificates.clear();
+    for (unsigned i = 0; i < 4000; i++) {
+      const Bytes tbs = seq({integer(77), algorithm_id, name_of(c.second), validity,
+          name_of(c.second), spki});
+      h.certificates.push_back(seq({tbs, algorithm_id,
+          tlv(0x03, Bytes{0, static_cast<unsigned char>(i >> 8), static_cast<unsigned char>(i)})}));
+    }
+    h.sid = seq({name_of(c.first), integer(77)});
+    const Bytes message = h.make();
+    Cms cms = parse(message);
+    const auto start = std::chrono::steady_clock::now();
+    GCERT_CmsSignerReport r;
+    ASSERT_EQ(gcert_cms_verify_signer(cms.get(), 0, nullptr, &r), GCERT_OK);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(20));
+    /* All 4000 are the signer's, by that name. */
+    EXPECT_EQ(r.problems & GCERT_CMS_PROBLEM_AMBIGUOUS_CERTIFICATE,
+        GCERT_CMS_PROBLEM_AMBIGUOUS_CERTIFICATE);
   }
-  h.sid = seq({name_of(padded), integer(77)});
-  const Bytes message = h.make();
-  Cms cms = parse(message);
-  const auto start = std::chrono::steady_clock::now();
-  GCERT_CmsSignerReport r;
-  ASSERT_EQ(gcert_cms_verify_signer(cms.get(), 0, nullptr, &r), GCERT_OK);
-  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(20));
-  EXPECT_EQ(r.problems & GCERT_CMS_PROBLEM_AMBIGUOUS_CERTIFICATE,
-      GCERT_CMS_PROBLEM_AMBIGUOUS_CERTIFICATE);
 }
 
 Bytes protection(const Bytes & digest, const Bytes & signature) {

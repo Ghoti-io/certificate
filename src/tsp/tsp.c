@@ -747,9 +747,9 @@ void gcert_tsp_token_free(GCERT_TspToken * token) {
  * 5280 7.1 does, the others octet for octet.
  *
  * The token chooses the field and the certificate the entries, so neither is
- * read once for each of the other: the field's digest is made once, an entry
- * is compared with it by its own digest, and the first that shares it is the
- * one the two names are read against each other for. */
+ * read once for each of the other: the field is read once into the digest of
+ * its canonical form (gcert_dn_digest), and every name of the certificate is
+ * compared with it by its own. */
 static GCERT_Result tsa_names(const GCERT_TspInfo * info,
     const GCERT_X509 * cert, int * out) {
   size_t cursor = 0;
@@ -757,6 +757,7 @@ static GCERT_Result tsa_names(const GCERT_TspInfo * info,
   const unsigned char * value = NULL;
   size_t len = 0;
   unsigned char wanted[32];
+  unsigned char digest[32];
   GCERT_Result result;
 
   *out = 0;
@@ -766,23 +767,19 @@ static GCERT_Result tsa_names(const GCERT_TspInfo * info,
     return result == GCERT_ERR_OOM ? result : GCERT_OK;
   }
   if (choice == GCERT_SAN_DIRECTORY) {
-    result = gcert_x509_name_equal(value, len, cert->subject,
-        cert->subject_len);
-    if (result == GCERT_ERR_OOM) {
-      return result;
-    }
-    if (result == GCERT_OK) {
-      *out = 1;
-      return GCERT_OK;
-    }
     result = gcert_dn_digest(value, len, wanted);
     if (result != GCERT_OK) {
       /* A name that cannot be read names nothing. */
       return result == GCERT_ERR_CORRUPT ? GCERT_OK : result;
     }
+    if (gcert_dn_digest(cert->subject, cert->subject_len, digest) == GCERT_OK &&
+        gcert_der_eq(digest, sizeof digest, wanted, sizeof wanted)) {
+      *out = 1;
+      return GCERT_OK;
+    }
   }
   cursor = 0;
-  while (cert->san != NULL) {
+  while (cert->san != NULL && !*out) {
     unsigned other = 0;
     const unsigned char * entry = NULL;
     size_t entry_len = 0;
@@ -793,23 +790,10 @@ static GCERT_Result tsa_names(const GCERT_TspInfo * info,
     if (other != choice) {
       continue;
     }
-    if (choice == GCERT_SAN_DIRECTORY) {
-      unsigned char digest[32];
-      if (gcert_dn_digest(entry, entry_len, digest) != GCERT_OK ||
-          !gcert_der_eq(digest, sizeof digest, wanted, sizeof wanted)) {
-        continue;
-      }
-      result = gcert_x509_name_equal(value, len, entry, entry_len);
-      if (result == GCERT_ERR_OOM) {
-        return result;
-      }
-      *out = result == GCERT_OK;
-      break;
-    }
-    if (gcert_der_eq(value, len, entry, entry_len)) {
-      *out = 1;
-      break;
-    }
+    *out = choice == GCERT_SAN_DIRECTORY
+        ? gcert_dn_digest(entry, entry_len, digest) == GCERT_OK &&
+              gcert_der_eq(digest, sizeof digest, wanted, sizeof wanted)
+        : gcert_der_eq(value, len, entry, entry_len);
   }
   return GCERT_OK;
 }

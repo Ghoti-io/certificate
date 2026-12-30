@@ -1052,6 +1052,11 @@ is tried over both the certificate's issuer field and the issuer's subject
 when their bytes differ (RFC 6960 section 4.1.1 hashes "the issuer's
 distinguished name", which RFC 5280 says the two fields both are).
 
+Where a message gives one name to be matched against many (a CMS signer's
+issuer, a time-stamp token's `tsa`), it is read once, into a digest of the same
+canonical form (`gcert_dn_digest`), and each candidate is compared by its own:
+reading a long name again for each certificate would cost their product.
+
 It follows RFC 5280 section 7.1. Two names are equal when they have as many
 RDNs and the RDNs are equal in order. Two RDNs are equal when they have as
 many attributes and the attributes can be paired one to one, each with an
