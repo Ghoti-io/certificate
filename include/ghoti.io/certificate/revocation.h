@@ -190,9 +190,11 @@ typedef struct GCERT_RevocationPolicy {
    * message digest, or as the mask's digest in RSASSA-PSS), and a delegated
    * responder whose certificate is signed with it, **may only revoke**. A
    * revocation they state is believed, as it can only refuse; they call
-   * nothing good (::GCERT_REVOCATION_WEAK_SIGNATURE), lift no hold, keep no
-   * stale list in force, take the place of no other evidence and change
-   * nothing another says, in a check or in a store (GCERT_Revocation::weak). The CA/Browser Forum Baseline Requirements (7.1.3.2) list no
+   * nothing good (::GCERT_REVOCATION_WEAK_SIGNATURE). Adding such evidence to
+   * any set, in a check or in a store, never turns a revoked answer into
+   * another, never changes what evidence signed with a stronger hash says of a
+   * revocation, and never turns an answer that is not good into a good one.
+   * The CA/Browser Forum Baseline Requirements (7.1.3.2) list no
    * SHA-1 algorithm for a certificate, CRL or OCSP response signed since
    * 2026-09-15; older private deployments still sign with it, which is what
    * this is for.
@@ -375,12 +377,11 @@ typedef struct GCERT_Revocation {
   /**
    * 1 with ::GCERT_REVOCATION_REVOKED when the revocation rests on evidence
    * that may only revoke: a SHA-1 signature the policy does not allow
-   * (GCERT_RevocationPolicy::allow_sha1), a delegated responder certified
-   * that way, or a CRL signer that may not vouch. Such evidence is read only
-   * to add a revocation where no other states one: beside a revocation that
-   * does not rest on it, it changes neither the reason nor the date, and
-   * anyone who merges results from gcert_crl_check() and gcert_ocsp_check()
-   * should report one with @p weak 0 over one with @p weak 1. 0 otherwise.
+   * (GCERT_RevocationPolicy::allow_sha1), on a list, a response or a
+   * delegated responder's certificate. Where evidence that does not rest on it
+   * revokes too, that evidence is the whole answer and this is 0; anyone who
+   * merges results from gcert_crl_check() and gcert_ocsp_check() should report
+   * one with @p weak 0 over one with @p weak 1. 0 otherwise.
    */
   int weak;
   GCERT_OcspSigner signer;        ///< Who signed the OCSP response, set whenever the times are (see above); ::GCERT_OCSP_SIGNER_NONE otherwise, and for a CRL.
@@ -671,23 +672,15 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * so that the result never depends on the order of the candidates. The
  * times are documented with ::GCERT_Revocation.
  *
- * **Weak signatures** (GCERT_RevocationPolicy::allow_sha1). A list signed
- * with MD5 is not read at all. One signed with SHA-1, unless the policy allows
- * it, is read as a list whose signer may only revoke: what it lists revokes,
- * and it covers no reason, takes no other list's place and, about a CRL
- * issuer, leaves that issuer's own lists revoking and calling nothing good.
- * Such a delta is never "the delta that applies": that is the greatest
- * numbered among the deltas that say all they say, which alone displaces older
- * evidence and keeps a stale list in force. One that may only revoke, at least
- * as new as that one, adds its revocations where nothing else states one;
- * newer than it, the answer is not good. Each of these is
- * ::GCERT_REVOCATION_WEAK_SIGNATURE where it is why there is no good answer.
- *
- * **What may only revoke changes nothing other evidence says.** Where evidence
- * of both kinds revokes, the reason, the date and the rest are of the evidence
- * that says all it says, a stale list's permanent revocation before a fresh
- * one that may only revoke. GCERT_Revocation::weak marks a revocation that
- * rests on the other kind alone.
+ * **Weak signatures** (GCERT_RevocationPolicy::allow_sha1). Lists signed with
+ * neither MD5 nor, unless the policy allows it, SHA-1 are read alone first,
+ * and a revocation they state is the whole answer. Otherwise they are read
+ * with each list signed with SHA-1, one at a time: a revocation found so is
+ * reported with GCERT_Revocation::weak, and a good answer stands only if every
+ * such reading with a list that revokes @p cert, or a certificate of the pool,
+ * says good too. Nothing weak gives a good answer, and one signed with MD5
+ * only ever explains why there is none
+ * (::GCERT_REVOCATION_WEAK_SIGNATURE).
  *
  * @param cert The certificate. Not NULL.
  * @param issuer Its issuer, from the validated path. Not NULL.
@@ -955,7 +948,9 @@ GCERT_API GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidenc
 typedef struct GCERT_RevocationStore GCERT_RevocationStore;
 
 /** ::gcert_revstore_add_crl, ::gcert_revstore_add_ocsp: evidence the caller
- *  configured, never evicted while it is in force. **The caller vouches that it
+ *  configured, never evicted while it is in force (unless it is signed with what
+ *  may only revoke, GCERT_RevocationPolicy::allow_sha1: any entry that is not
+ *  takes its room). **The caller vouches that it
  *  was issued when it says it was**: a permanent revocation in it counts also
  *  when its delegated responder's or CRL issuer's certificate has expired by the
  *  time it is first read. Its signature and its signer are checked as ever. */
@@ -1289,6 +1284,10 @@ typedef struct GCERT_RevocationCheck {
    * per entry or certificate and issuer key, and not again when the store
    * remembers it. The check makes no other: GCERT_RevocationResult::checks is
    * how many it made. 0 is ::GCERT_REVOCATION_CHECKS_DEFAULT.
+   *
+   * Evidence signed with what is weak (GCERT_RevocationPolicy::allow_sha1) has
+   * an allowance of its own of the same size, so that none of it uses up what
+   * the rest needs; GCERT_RevocationResult::checks counts both.
    *
    * **It is spent on evidence in force first**, for every certificate of the
    * path, and on stale evidence only then, latest first: what is in force can

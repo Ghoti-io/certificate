@@ -129,26 +129,67 @@ responder's certificate are what a revocation check believes, so each is held
 to a digest. MD5 is believed about nothing (RFC 6151: it must not be used for
 digital signatures). SHA-1, as the message digest or the RSASSA-PSS mask's, is
 believed about a revocation only: believing one can only refuse, and a forger
-who can make a SHA-1 signature pass can then deny, but not accept. So such
-evidence calls nothing good, lifts no hold, keeps no stale list in force, and
-such a list takes no stronger one's place, in a check or a store
-(`GCERT_REVOCATION_WEAK_SIGNATURE`).
+who can make a SHA-1 signature pass can then deny, but not accept.
 
-It also changes nothing that stronger evidence says, which is the other half of
-"only refuse": a revocation's reason and date are read by callers that judge a
-signature made in the past, and a forged "certificateHold, a minute ago" must
-not replace "keyCompromise, last week". So a weak delta is never the delta that
-applies (it is read for what it adds, and the answer is not good while it is the
-newest); a weak entry is reported only where no other revokes, whatever their
-dates, and `weak` on the result says so to a caller that merges results; a stale
-permanent revocation is still read beside a fresh weak one; and a delegated
-responder that only a weak list revokes loses its good answers and not its
-revoked ones. What a check takes from weak evidence is remembered as known,
-so that a permanent revocation is still read after its signer's certificate
-ends, but not as accepted, which is what lets evidence displace other evidence
-in a store. One thing that follows: a store that is full may drop a weak list's
+**The rule weak evidence is held to.** Call evidence signed with neither MD5
+nor, unless the policy allows it, SHA-1 *strong*, and the rest *weak*. Whatever
+the set of evidence, its order, and whether it is handed over or held in a
+store, adding a weak item to it
+
+- never turns a revoked answer into any other,
+- never changes the reason, the date or anything else of a revocation that
+  strong evidence states, and
+- never turns an answer that is not good into a good one.
+
+A revocation's reason and date are read by callers that judge a signature made
+in the past, so a forged "certificateHold, a minute ago" must not replace
+"keyCompromise, last week" any more than a forged "not revoked" may. The rule
+is kept by how the answer is put together, not by each step of RFC 5280 6.3.3
+knowing about weak signatures:
+
+1. Strong evidence is read alone, as if the rest did not exist: the status of a
+   CRL issuer and of a delegated responder included. A revocation found so is
+   the answer.
+2. Otherwise the strong evidence is read with each weak list, one list at a
+   time. A revocation any of these readings finds is reported, marked
+   `GCERT_Revocation::weak`. A good answer of step 1 stands only if every such
+   reading with a list that revokes the certificate, or a certificate of the
+   pool (which may sign lists), says good too: a weak list that revokes a CRL
+   signer takes its good answers away, and not its revocations.
+3. No reading of weak evidence gives a good answer. Where steps 1 and 2 give
+   neither, the reason is `GCERT_REVOCATION_WEAK_SIGNATURE` if everything read
+   together would have answered, and what it says otherwise (MD5 evidence is
+   never more than a reason).
+
+Every reading that can change the answer is fixed by the strong evidence and one
+weak list, so another weak list only adds readings. Weak lists are never read
+together for that, because doing so is not monotone: a newer weak list that
+lists nothing would undo what an older one does with a strong delta on it. The
+price is that a revocation which needs two weak lists to be established (a
+separate CRL signer's weak list, where only another weak list says that signer
+stands) is not found; the answer is then not good. Between two revocations that both
+rest on weak evidence, the one reported is chosen by the order revocations are
+always chosen in, and adding one may change which. A hold on a delta read
+alone counts when the delta is weak, though not when it is strong: it may have
+been lifted by a list not seen, and a weak list is read for what it revokes and
+nothing else. A weak list that revokes none of those certificates takes no good
+answer away, so a newer SHA-1 delta that lists nothing changes nothing.
+
+In a store, a weak entry displaces nothing, marks nothing out of date, and
+takes room from no strong one: a strong entry evicts weak ones before any
+other, loaded ones included. So a full store may drop a weak list's
 certificateHold without marking older answers out of date, since marking them
-would be the weak list changing what they say. `GCERT_RevocationPolicy::allow_sha1`
+would be the weak list changing what they say. What a check takes from weak
+evidence is remembered as known, so that a permanent revocation is still read
+after its signer's certificate ends, but not as accepted, which is what lets
+evidence displace other evidence. A path check counts the verifications weak
+evidence costs against an allowance of its own, so that none of it uses up what
+strong evidence needs; a weak revocation can still go unread when that
+allowance is spent. A certificate that would be good is then unchecked, not
+good, and the outcome says that something was unread
+(`GCERT_RevocationOutcome::unread`). The cost is one reading more for each
+weak list, and one for the reason.
+`GCERT_RevocationPolicy::allow_sha1`
 restores the ordinary reading, for a private deployment that still signs with
 SHA-1; the CA/Browser Forum Baseline Requirements (7.1.3.2) allow no SHA-1
 signature on a certificate, CRL or OCSP response signed since 2026-09-15. RFC

@@ -169,6 +169,7 @@ struct GCERT_RevEntry {
   size_t refs;
   int in_store;
   int verified;                   /* some key verified its signature, remembered or not */
+  unsigned weak;                  /* WEAK_* bits */
   int accepted;                   /* a check took it, its signer in force (gcert_revstore_accept) */
   int acknowledged;               /* a check took a revocation from it, on what may only revoke:
                                    * known once stale, and nothing gives way to it
@@ -208,6 +209,7 @@ struct GCERT_RevocationStore {
   size_t bytes;
   size_t evicted;
   size_t lost;                    /* what there was no room for (GCERT_RevocationStoreStats) */
+  int sha1_refused;               /* some policy told of does not allow SHA-1 */
   int served;                     /* some policy has been told of: */
   int64_t skew;                   /* the longest clock_skew, */
   int64_t age;                    /* and the longest max_age */
@@ -660,18 +662,42 @@ static int keeps(const GCERT_RevocationStore * s, const GCERT_RevEntry * e, int6
 }
 
 /* The order entries make room in (revocation.h, "Bounds"). */
+#define WEAK_SIGNED 1u            /* signed with what is weak */
+#define WEAK_SIGNED_ALWAYS 2u     /* ... even to a policy that allows SHA-1 */
+#define WEAK_CERTS 4u             /* a response's certificates all are */
+#define WEAK_CERTS_ALWAYS 8u
 #define RANK_USELESS 0
-#define RANK_OLD_FETCHED 1        /* expired, stating a permanent revocation, unverified */
-#define RANK_NEW_FETCHED 2        /* in force, unverified */
-#define RANK_OLD_LOADED 3         /* as RANK_OLD_FETCHED */
-#define RANK_NEW_VERIFIED 4       /* in force, fetched, stating no permanent revocation */
-#define RANK_COUNT 5
-#define RANK_STAYS 5
+#define RANK_WEAK 1               /* signed with what is weak */
+#define RANK_WEAK_KEPT 2          /* ... and loaded, or verified and lasting */
+#define RANK_OLD_FETCHED 3        /* expired, stating a permanent revocation, unverified */
+#define RANK_NEW_FETCHED 4        /* in force, unverified */
+#define RANK_OLD_LOADED 5         /* as RANK_OLD_FETCHED */
+#define RANK_NEW_VERIFIED 6       /* in force, fetched, stating no permanent revocation */
+#define RANK_COUNT 7
+#define RANK_STAYS 7
+
+/* May @p e not say all it says, by the policies the store serves (SHA-1 unless
+ * every one allows it), or because a check took it on no more than that? Such
+ * an entry takes no room from one that may. */
+static int is_weak(const GCERT_RevocationStore * s, const GCERT_RevEntry * e) {
+  const int allowed = s->served && !s->sha1_refused;
+  if ((e->weak & (allowed ? WEAK_SIGNED_ALWAYS : WEAK_SIGNED)) != 0) {
+    return 1;
+  }
+  /* A delegated responder's certificate: what a check found says more than
+   * what the response carries. */
+  return !e->accepted &&
+      (e->acknowledged || (e->weak & (allowed ? WEAK_CERTS_ALWAYS : WEAK_CERTS)) != 0);
+}
 
 static unsigned rank(const GCERT_RevocationStore * s, const GCERT_RevEntry * e, int64_t now) {
   int old = expired(s, e->life, now);
   if (old && !e->lasting) {
     return RANK_USELESS;
+  }
+  if (is_weak(s, e)) {
+    return e->origin == GCERT_STORE_LOADED || (e->verified && e->lasting) ? RANK_WEAK_KEPT
+                                                                         : RANK_WEAK;
   }
   if (e->verified && e->lasting) {
     return RANK_STAYS;
@@ -689,6 +715,10 @@ static unsigned pushes_out(const GCERT_RevocationStore * s, const GCERT_RevEntry
     int64_t now) {
   int old = expired(s, e->life, now);
   unsigned may = 1u << RANK_USELESS | 1u << RANK_OLD_FETCHED;
+  if (is_weak(s, e)) {
+    return 1u << RANK_USELESS | 1u << RANK_WEAK;
+  }
+  may |= 1u << RANK_WEAK | 1u << RANK_WEAK_KEPT;
   if (sure || !old) {
     may |= 1u << RANK_NEW_FETCHED;
   }
@@ -740,7 +770,7 @@ static int make_room(GCERT_RevocationStore * s, int64_t now, unsigned may, Need 
       if (!c->leaving && rank(s, c, now) == r) {
         need_less(&need, c->bytes);
         s->evicted++;
-        s->lost += r == RANK_OLD_LOADED;
+        s->lost += r == RANK_OLD_LOADED || r == RANK_WEAK_KEPT;
         if (r == RANK_NEW_VERIFIED) {
           outdate(s, c);
         }
@@ -802,6 +832,14 @@ static GCERT_Result prepare(const GCERT_RevocationStore * s, GCERT_RevEntry * e)
       return r;
     }
     e->life = life_of(e->crl.this_update, e->crl.next_set, e->crl.next_update);
+    for (int allow = 0; allow < 2; allow++) {
+      GCERT_RevocationPolicy p;
+      memset(&p, 0, sizeof p);
+      p.allow_sha1 = allow;
+      if (gcert_revocation_weak(e->crl.sig_hash, e->crl.sig_pss.mgf_hash, &p)) {
+        e->weak |= WEAK_SIGNED << allow;
+      }
+    }
     r = gcert_crl_index_build(&e->crl, &s->lim, s->alloc, &e->index);
     if (r != GCERT_OK) {
       return r;
@@ -815,6 +853,17 @@ static GCERT_Result prepare(const GCERT_RevocationStore * s, GCERT_RevEntry * e)
   r = gcert_ocsp_parse(e->der, e->len, &e->ocsp);
   if (r != GCERT_OK) {
     return r;
+  }
+  for (int allow = 0; allow < 2; allow++) {
+    GCERT_RevocationPolicy p;
+    memset(&p, 0, sizeof p);
+    p.allow_sha1 = allow;
+    if (gcert_revocation_weak(e->ocsp.sig_hash, e->ocsp.sig_pss.mgf_hash, &p)) {
+      e->weak |= WEAK_SIGNED << allow;
+    }
+    if (gcert_revocation_weak_certs(&e->ocsp, &p)) {
+      e->weak |= WEAK_CERTS << allow;
+    }
   }
   {
     const unsigned char * p = e->ocsp.responses;
@@ -966,6 +1015,7 @@ GCERT_Result gcert_revstore_serve(GCERT_RevocationStore * s,
   if (!s->served || p.max_age > s->age) {
     s->age = p.max_age;
   }
+  s->sha1_refused |= !p.allow_sha1;
   s->served = 1;
   GCU_MUTEX_UNLOCK(s->lock);
   return GCERT_OK;
@@ -1078,10 +1128,12 @@ static GCERT_Result add(GCERT_RevocationStore * s, unsigned kind, const void * d
     goto out;
   }
   {
-    unsigned may = pushes_out(s, e, held != NULL, now);
+    unsigned may;
     int superseded = 0;
     e->accepted = held != NULL && !to_revoke;
     e->acknowledged = held != NULL && to_revoke;
+    /* What may only revoke pushes out what it may, held or not. */
+    may = pushes_out(s, e, held != NULL && !to_revoke, now);
     if (key != NULL) {
       remember(e, key, 1, time_state(s, e, now));
     }

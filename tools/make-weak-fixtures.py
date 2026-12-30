@@ -230,6 +230,12 @@ def main():
         crl("delta-hold-sha256", "sha256", [(0x10, hold)], 6, base=5)
         crl("delta-hold-sha1", "sha1", [(0x10, hold)], 6, base=5)
         crl("delta-later-sha256", "sha256", [], 7, base=5)
+        # Deltas numbered past "empty": one that lists nobody, one that lists the
+        # CRL signer; and a complete list that does.
+        crl("delta-nine-sha1", "sha1", [], 9, base=5)
+        crl("delta-no-signer-sha1", "sha1", [(0x30, compromise)], 9, base=5)
+        crl("newer-no-signer-sha1", "sha1", [(0x30, compromise)], 9,
+            issued=NOW - 30)
         # A later complete list that puts `bad` on hold.
         crl("newer-hold-sha1", "sha1", [(0x11, hold, NOW - 60)], 9,
             issued=NOW - 30)

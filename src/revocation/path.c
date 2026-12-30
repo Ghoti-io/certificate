@@ -131,8 +131,12 @@ typedef struct Ctx {
   GCERT_Limits lim;
   int64_t now;
   uint32_t budget;
-  uint32_t spent;
-  uint32_t spent_by[ORIGIN_COUNT];
+  /* Verifications made, and by whose word, in two allowances of the same
+   * size: [1] those of evidence signed with what is weak. */
+  uint32_t spent[2];
+  uint32_t spent_by[2][ORIGIN_COUNT];
+  int weighing;                   /* inside a reading that takes weak evidence in */
+  uint32_t refused_weak;          /* of @p refused, those of the second allowance */
   Origin reading;                 /* the response being read, for its certificates' signatures */
   uint32_t refused;               /* verifications refused, the budget spent */
   int no_spend;                   /* answer from what is remembered only */
@@ -235,23 +239,32 @@ static Rec * rec_of(const void * p, size_t offset) {
   return v;
 }
 
-/* May one more verification be spent on evidence from @p origin? No unverified
+/* May one more verification be spent on evidence from @p origin? Evidence
+ * signed with what is weak, or a certificate so signed (@p weak), and whatever
+ * is verified while such evidence is being weighed, spends an allowance of its
+ * own: none of it uses up what the rest needs. In each, no unverified
  * source gets more than half of the budget, nor all of them together more than
  * three quarters, so that no amount of it uses up what evidence that has
  * verified still needs (a responder's certificate, a CRL issuer's path). Both
  * are rounded up. A refusal is counted, which tells the checks and the item
  * that what it was for was not read. */
-static int spend(Ctx * c, Origin origin) {
-  uint32_t unverified = c->spent - c->spent_by[ORIGIN_TRUSTED];
-  if (c->no_spend || c->spent >= c->budget ||
-      (origin != ORIGIN_TRUSTED && (c->spent_by[origin] >= c->budget - c->budget / 2 ||
+static int spend(Ctx * c, Origin origin, int weak) {
+  const int a = weak || c->weighing > 0;
+  uint32_t unverified = c->spent[a] - c->spent_by[a][ORIGIN_TRUSTED];
+  if (c->no_spend || c->spent[a] >= c->budget ||
+      (origin != ORIGIN_TRUSTED && (c->spent_by[a][origin] >= c->budget - c->budget / 2 ||
           unverified >= c->budget - c->budget / 4))) {
     c->refused++;
+    c->refused_weak += (uint32_t)a;
     return 0;
   }
-  c->spent++;
-  c->spent_by[origin]++;
+  c->spent[a]++;
+  c->spent_by[a][origin]++;
   return 1;
+}
+
+static void hook_weighing(void * ctx, int by) {
+  ((Ctx *)ctx)->weighing += by;
 }
 
 static int memo_key(const GCERT_X509 * signer, unsigned char key[32]) {
@@ -283,7 +296,7 @@ static GCERT_Result rec_sig(Ctx * c, Rec * rec, const GCERT_X509 * signer,
       }
     }
   }
-  if (!spend(c, rec->origin)) {
+  if (!spend(c, rec->origin, 0)) {
     return GCERT_ERR_MISMATCH;
   }
   made = verify(rec, signer);
@@ -337,7 +350,8 @@ static GCERT_Result hook_cert(void * ctx, const GCERT_X509 * cert, const GCERT_X
       }
     }
   }
-  if (!spend(c, c->reading)) {
+  if (!spend(c, c->reading,
+          gcert_revocation_weak(cert->sig_hash, cert->sig_pss.mgf_hash, &c->policy))) {
     return GCERT_ERR_MISMATCH;
   }
   made = gcert_x509_signed_by(cert, signer);
@@ -786,14 +800,24 @@ static int crl_names(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer
 
 /* Around the evaluation of @p it: what it could not have verified, and where
  * the checks report what that left unread. */
-static uint32_t item_begin(Ctx * c, Item * it) {
+typedef struct Refused {
+  uint32_t all;
+  uint32_t weak;
+} Refused;
+
+static Refused item_begin(Ctx * c, Item * it) {
+  const Refused now = {c->refused, c->refused_weak};
   c->hook.unread = &it->unread;
-  return c->refused;
+  return now;
 }
 
-static void item_end(Ctx * c, Item * it, uint32_t before) {
+/* A refusal in the allowance for weak evidence does not cut a revocation
+ * short: that evidence lifts nothing. */
+static void item_end(Ctx * c, Item * it, Refused before) {
+  const uint32_t weak = c->refused_weak - before.weak;
   c->hook.unread = NULL;
-  it->limited = c->refused != before;
+  it->limited = c->refused - before.all != weak ||
+      (weak != 0 && it->r.status != GCERT_REVOCATION_REVOKED);
 }
 
 static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X509 * cert,
@@ -801,7 +825,7 @@ static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X50
     GCERT_EvidenceSource channel, int staple, int with_nonce) {
   GCERT_OcspOptions opt;
   GCERT_Result r;
-  uint32_t before;
+  Refused before;
   Item * it = item_add(c, items);
   if (it == NULL) {
     return GCERT_ERR_OOM;
@@ -823,8 +847,14 @@ static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X50
   }
   before = item_begin(c, it);
   c->reading = rec->origin;
-  r = gcert_ocsp_check_hook(&rec->ocsp, issuer, cert, c->now, &opt, cands, ncands, &c->hook,
-      c->alloc, &it->r);
+  {
+    const int weak = gcert_revocation_weak(rec->ocsp.sig_hash, rec->ocsp.sig_pss.mgf_hash,
+        &c->policy) || gcert_revocation_weak_certs(&rec->ocsp, &c->policy);
+    c->weighing += weak;
+    r = gcert_ocsp_check_hook(&rec->ocsp, issuer, cert, c->now, &opt, cands, ncands, &c->hook,
+        c->alloc, &it->r);
+    c->weighing -= weak;
+  }
   c->reading = ORIGIN_TRUSTED;  /* a pool certificate's is the caller's */
   item_end(c, it, before);
   it->source = source_of(&it->r, channel);
@@ -853,7 +883,7 @@ static GCERT_Result crl_item(Ctx * c, Items * items, const GCERT_X509 * cert,
     GCERT_EvidenceSource channel) {
   GCERT_CrlOptions opt;
   GCERT_Result r;
-  uint32_t before;
+  Refused before;
   Item * it = item_add(c, items);
   if (it == NULL) {
     return GCERT_ERR_OOM;
@@ -1402,6 +1432,10 @@ static GCERT_Result evaluate(Ctx * c, size_t i, CertState * st, GCERT_Revocation
     if (st->ns != 0 && st->nc != st->ns) {
       const Item * all;
       const Item * own_lists;
+      int withdrawn = 0;
+      for (k = 0; k < items.n; k++) {
+        withdrawn |= items.v[k].unread.withdrawn;
+      }
       c->no_spend = 1;
       r = crl_item(c, &items, cert, issuer, st->cands, st->ns, GCERT_SOURCE_STORE);
       c->no_spend = 0;
@@ -1410,8 +1444,13 @@ static GCERT_Result evaluate(Ctx * c, size_t i, CertState * st, GCERT_Revocation
       }
       all = &items.v[items.n - 2];
       own_lists = &items.v[items.n - 1];
-      if (own_lists->limited || (all->r.status != GCERT_REVOCATION_REVOKED &&
-              own_lists->r.status == GCERT_REVOCATION_REVOKED)) {
+      /* A revocation only weak evidence states is not one all of them state;
+       * and a good answer a fetched weak list takes away stays away. */
+      if (own_lists->limited ||
+          (own_lists->r.status == GCERT_REVOCATION_REVOKED &&
+              (all->r.status != GCERT_REVOCATION_REVOKED ||
+                  (all->r.weak && !own_lists->r.weak))) ||
+          (own_lists->r.status == GCERT_REVOCATION_GOOD && withdrawn)) {
         items.n--;
       }
     }
@@ -1645,7 +1684,7 @@ static GCERT_Result refuse_keys(Ctx * c, size_t checked, CertState * states) {
   c->policy.refuse_p256_ca_keys = 1;
   c->hook.crl_used = NULL;
   c->hook.defer_stale = 1;  /* what is stale calls nothing good */
-  c->spent = 0;
+  memset(c->spent, 0, sizeof c->spent);
   memset(c->spent_by, 0, sizeof c->spent_by);
   for (i = 0; i < checked && r == GCERT_OK; i++) {
     const GCERT_RevocationOutcome * was = &res->unrefused[i];
@@ -1712,6 +1751,7 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   c.hook.standing = hook_standing;
   c.hook.vouch = &c.vouch;
   c.hook.refused = &c.refused;
+  c.hook.weighing = hook_weighing;
   n = in->path_len;
   checked = in->scope == GCERT_SCOPE_LEAF ? (n > 1 ? 1 : 0) : n - 1;
 
@@ -1839,7 +1879,7 @@ static GCERT_Result check_path(const GCERT_RevocationCheck * in, int64_t now,
   res->pub.verdict = verdict_of(res->outcomes, checked, c.policy.soft_fail);
   res->pub.unrefused_verdict = res->pub.verdict;
   res->pub.unrefused_outcomes = res->outcomes;
-  res->pub.checks = c.spent;
+  res->pub.checks = c.spent[0] + c.spent[1];
   if (res->pub.target_count == 0) {
     res->pub.targets = NULL;
   }

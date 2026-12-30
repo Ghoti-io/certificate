@@ -29,12 +29,15 @@
 
 #include "test_helpers.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -199,8 +202,8 @@ TEST(WeakSignature, ADeltaSignedWithSha1AddsRevocations) {
   }
   EXPECT_GOOD(crls("good", {"list-sha256", "delta-add-md5"}));
   EXPECT_GOOD(crls("good", {"list-sha256", "delta-empty-sha256"}));
-  EXPECT_WEAK(crls("good", {"list-sha256", "delta-empty-sha1"}));
-  EXPECT_GOOD(crls("good", {"list-sha256", "delta-empty-sha1"}, 1));
+  /* One that lists none of those is not read. */
+  EXPECT_GOOD(crls("good", {"list-sha256", "delta-empty-sha1"}));
 }
 
 TEST(WeakSignature, ADeltaSignedWithSha1KeepsNoStaleListInForce) {
@@ -235,10 +238,16 @@ TEST(WeakSignature, ASignerRevokedBySha1KeepsWhatItRevokes) {
   EXPECT_GOOD(crls("bad", {"by-signer", "plain-sha256", "no-signer-sha256"}, 0, true));
   EXPECT_REVOKED(crls("bad", {"by-signer", "plain-sha256", "no-signer-sha1"}, 0, true));
   EXPECT_GOOD(crls("bad", {"by-signer", "plain-sha256", "no-signer-sha1"}, 1, true));
-  /* With nothing strong about the signer, it is not known to stand. */
+  /* A weak list that names nobody may still be what says the signer stands,
+   * and what the signer's list revokes is then revoked on weak evidence. */
+  const Verdict heard = crls("bad", {"by-signer", "empty-sha1"}, 0, true);
+  EXPECT_EQ(heard.status, GCERT_REVOCATION_REVOKED) << "reason " << heard.reason;
+  EXPECT_EQ(heard.weak, 1);
+  /* With nothing strong about the signer, it is not known to stand, and the one
+   * list of the CA's is weak. */
   const Verdict alone = crls("bad", {"by-signer", "no-signer-sha1"}, 0, true);
   EXPECT_EQ(alone.status, GCERT_REVOCATION_UNUSABLE);
-  EXPECT_EQ(alone.reason, GCERT_REVOCATION_SIGNER_UNCHECKED);
+  EXPECT_EQ(alone.reason, GCERT_REVOCATION_WEAK_SIGNATURE);
 }
 
 TEST(WeakSignature, AResponseSignedWithSha1RevokesAndCallsNothingGood) {
@@ -316,7 +325,7 @@ struct With {
 
 /* The path [@p cert, ca], with @p fetched ("name.crl" or "name.ocsp") and
  * @p store. */
-PathAnswer path(const std::string & cert, std::initializer_list<const char *> fetched,
+PathAnswer path_of(const std::string & cert, const std::vector<const char *> & fetched,
     GCERT_RevocationStore * store, int allow_sha1 = 0, With with = With()) {
   Cert leaf(cert);
   Cert ca("ca");
@@ -329,7 +338,7 @@ PathAnswer path(const std::string & cert, std::initializer_list<const char *> fe
   for (const Bytes & b : bytes) {
     GCERT_RevocationAnswer a;
     std::memset(&a, 0, sizeof a);
-    const std::string n = fetched.begin()[answers.size()];
+    const std::string n = fetched[answers.size()];
     a.kind = n.find(".crl") == std::string::npos ? GCERT_EVIDENCE_OCSP : GCERT_EVIDENCE_CRL;
     a.der = b.data();
     a.len = b.size();
@@ -369,10 +378,22 @@ PathAnswer path(const std::string & cert, std::initializer_list<const char *> fe
   return r;
 }
 
+/* A NULL item is nothing fetched. */
+PathAnswer path(const std::string & cert, std::initializer_list<const char *> fetched,
+    GCERT_RevocationStore * store, int allow_sha1 = 0, With with = With()) {
+  std::vector<const char *> in;
+  for (const char * n : fetched) {
+    if (n != nullptr) {
+      in.push_back(n);
+    }
+  }
+  return path_of(cert, in, store, allow_sha1, with);
+}
+
 struct Store {
   GCERT_RevocationStore * s = nullptr;
-  Store() {
-    EXPECT_EQ(gcert_revstore_new(nullptr, nullptr, &s), GCERT_OK);
+  explicit Store(const GCERT_Limits * limits = nullptr) {
+    EXPECT_EQ(gcert_revstore_new(limits, nullptr, &s), GCERT_OK);
     EXPECT_EQ(gcert_revstore_serve(s, nullptr), GCERT_OK);
   }
   ~Store() { gcert_revstore_free(s); }
@@ -445,9 +466,9 @@ TEST(WeakSignature, ALaterWeakDeltaDisplacesNoStrongOne) {
                   nullptr).status,
         GCERT_OUTCOME_REVOKED);
   }
-  /* The newest delta calls nothing good when it may only revoke, and a
-   * response that says all it says still does. */
-  EXPECT_WEAK(crls("good", {"list-sha256", "delta-empty-sha256", "delta-later-sha1"}));
+  /* A newer delta that may only revoke, and lists nobody, takes nothing
+   * away. */
+  EXPECT_GOOD(crls("good", {"list-sha256", "delta-empty-sha256", "delta-later-sha1"}));
   EXPECT_EQ(path("good", {"list-sha256.crl", "delta-empty-sha256.crl", "delta-later-sha1.crl",
                              "good-sha256.ocsp"},
                 nullptr).status,
@@ -600,6 +621,448 @@ TEST(WeakSignature, Md5EvidenceRevokesNothingAnywhere) {
   const PathAnswer with = path("good", {"old-sha256.crl", "delta-later-md5.crl"}, nullptr);
   EXPECT_EQ(with.status, without.status);
   EXPECT_EQ(with.checks, without.checks);
+}
+
+/* A weak delta of the CA's, whether it lists nobody or the CRL signer, takes
+ * away nothing that the signer's own list states. */
+TEST(WeakSignature, AWeakDeltaTakesNoRevocationOfACrlSigners) {
+  With w;
+  w.pool = "signer";
+  for (const char * third : {"delta-nine-sha1", "delta-no-signer-sha1", "newer-no-signer-sha1"}) {
+    SCOPED_TRACE(third);
+    const Verdict v = crls("bad", {"empty-sha256", "by-signer", third}, 0, true);
+    EXPECT_EQ(v.status, GCERT_REVOCATION_REVOKED) << "reason " << v.reason;
+    EXPECT_EQ(v.weak, 0);
+    EXPECT_EQ(path("bad", {"empty-sha256.crl", "by-signer.crl",
+                              (std::string(third) + ".crl").c_str()},
+                  nullptr, 0, w)
+                  .status,
+        GCERT_OUTCOME_REVOKED);
+  }
+}
+
+/* A store with room for one entry keeps the strong one. */
+TEST(WeakSignature, AWeakListEvictsNoStrongOneFromAFullStore) {
+  /* Nor a response whose delegated responder's certificate is weak. */
+  {
+    GCERT_Limits lim;
+    gcert_limits_default(&lim);
+    lim.max_store_entries = 1;
+    Store s(&lim);
+    ASSERT_EQ(path("bad", {"hold-sha256.crl"}, s.s).status, GCERT_OUTCOME_REVOKED);
+    path("bad", {"delegated-revoked-sha1.ocsp"}, s.s);
+    const PathAnswer r = path("bad", {}, s.s);
+    EXPECT_EQ(r.weak, 0);
+    EXPECT_EQ(r.reason_code, 6);
+  }
+  for (size_t cap : {1, 2}) {
+    for (const char * other : {"newer-sha1.crl", "list-sha1.crl", "list-mgf1.crl"}) {
+      SCOPED_TRACE(std::string(other) + " cap " + std::to_string(cap));
+      GCERT_Limits lim;
+      gcert_limits_default(&lim);
+      lim.max_store_entries = cap;
+      Store s(&lim);
+      ASSERT_EQ(path("bad", {"hold-sha256.crl"}, s.s).status, GCERT_OUTCOME_REVOKED);
+      path("good", {other}, s.s);
+      const PathAnswer r = path("bad", {}, s.s);
+      EXPECT_EQ(r.status, GCERT_OUTCOME_REVOKED);
+      EXPECT_EQ(r.weak, 0);
+    }
+  }
+}
+
+/* A hold the newer strong list lifted comes back only on weak evidence, and
+ * says so. */
+TEST(WeakSignature, ALiftedHoldThatOnlyWeakEvidenceStatesIsWeak) {
+  Store s;
+  ASSERT_EQ(path("bad", {"hold-sha256.crl"}, s.s).status, GCERT_OUTCOME_REVOKED);
+  const PathAnswer r = path("bad", {"empty-sha256.crl", "newer-hold-sha1.crl"}, s.s);
+  EXPECT_EQ(r.status, GCERT_OUTCOME_REVOKED);
+  EXPECT_EQ(r.weak, 1);
+  EXPECT_EQ(r.reason_code, 6);
+}
+
+/* Weak evidence spends verifications of its own: however few are allowed, it
+ * uses up none that strong evidence needs, so a strong revocation is still
+ * read. A good answer may become unchecked, when weak evidence that could take
+ * it away went unread. */
+TEST(WeakSignature, WeakEvidenceSpendsNoneOfTheStrongAllowance) {
+  int revoked = 0;
+  for (const char * cert : {"good", "bad"}) {
+    for (const char * strong : {"list-sha256.crl", "hold-sha256.crl", "good-sha256.ocsp",
+             "revoked-sha256.ocsp"}) {
+      for (uint32_t checks = 1; checks <= 4; checks++) {
+        SCOPED_TRACE(std::string(cert) + " " + strong + " " + std::to_string(checks));
+        With w;
+        w.checks = checks;
+        const PathAnswer without = path(cert, {strong}, nullptr, 0, w);
+        const PathAnswer with = path(cert,
+            {"list-sha1.crl", "newer-sha1.crl", "empty-sha1.crl", "old-sha1.crl",
+                "good-sha1.ocsp", "revoked-sha1.ocsp", strong},
+            nullptr, 0, w);
+        if (without.status == GCERT_OUTCOME_REVOKED) {
+          revoked++;
+          EXPECT_EQ(with.status, without.status);
+          EXPECT_EQ(with.reason_code, without.reason_code);
+          EXPECT_EQ(with.weak, 0);
+        } else if (without.status != GCERT_OUTCOME_GOOD) {
+          EXPECT_NE(with.status, GCERT_OUTCOME_GOOD);
+        }
+      }
+    }
+  }
+  EXPECT_GT(revoked, 0);
+}
+
+/* --- The rule, over every small set of the evidence ----------------------- */
+
+namespace {
+
+/* documentation/design.md, "The rule weak evidence is held to". */
+struct Seen {
+  int status;
+  int reason_code;
+  int64_t revoked_at;
+  int stale;
+  int weak;
+};
+
+std::string show(const Seen & s) {
+  return "status " + std::to_string(s.status) + " code " + std::to_string(s.reason_code) +
+      " at " + std::to_string(s.revoked_at - kNow) + " stale " + std::to_string(s.stale) +
+      " weak " + std::to_string(s.weak);
+}
+
+/* What @p with must be, given @p without and one weak item more. */
+void holds(const Seen & without, const Seen & with, int revoked, int good,
+    const std::string & what) {
+  if (without.status == revoked) {
+    ASSERT_EQ(with.status, revoked) << what << "\n" << show(without) << "\n" << show(with);
+    if (!without.weak) {
+      ASSERT_TRUE(with.weak == 0 && with.reason_code == without.reason_code &&
+          with.revoked_at == without.revoked_at && with.stale == without.stale)
+          << what << "\n" << show(without) << "\n" << show(with);
+    }
+  } else if (without.status != good) {
+    ASSERT_NE(with.status, good) << what << "\n" << show(without) << "\n" << show(with);
+  }
+}
+
+bool same(const Seen & a, const Seen & b) {
+  return a.status == b.status && a.reason_code == b.reason_code &&
+      a.revoked_at == b.revoked_at && a.stale == b.stale && a.weak == b.weak;
+}
+
+typedef std::vector<size_t> Set;
+
+/* Every set of at most @p most of the indices below @p n. */
+std::vector<Set> sets_of(size_t n, size_t most) {
+  std::vector<Set> all(1);
+  for (size_t at = 0; at < all.size(); at++) {
+    if (all[at].size() < most) {
+      for (size_t i = all[at].empty() ? 0 : all[at].back() + 1; i < n; i++) {
+        Set next = all[at];
+        next.push_back(i);
+        all.push_back(next);
+      }
+    }
+  }
+  return all;
+}
+
+struct Lists {
+  std::vector<std::unique_ptr<List>> v;
+  explicit Lists(std::initializer_list<const char *> names) {
+    for (const char * n : names) {
+      v.emplace_back(new List(n));
+    }
+  }
+};
+
+} /* namespace */
+
+/* gcert_crl_check: the CA's lists, deltas and the CRL signer's, and the
+ * signer's status, in every combination of up to three strong, and of one
+ * strong and one weak; then one weak list more. Each set is read in two
+ * orders. */
+TEST(WeakSignature, NoWeakListChangesWhatTheRestSay) {
+  const Lists strong({"list-sha256", "hold-sha256", "empty-sha256", "old-sha256", "newer-sha256",
+      "delta-add-sha256", "delta-lift-sha256", "delta-hold-sha256", "delta-empty-sha256",
+      "delta-later-sha256", "by-signer", "plain-sha256", "no-signer-sha256", "short-sha256"});
+  const Lists weak({"list-sha1", "list-mgf1", "list-md5", "old-sha1", "old-md5", "empty-sha1",
+      "newer-sha1", "newer-hold-sha1", "newer-no-signer-sha1", "delta-add-sha1",
+      "delta-lift-sha1", "delta-hold-sha1", "delta-rehold-sha1", "delta-empty-sha1",
+      "delta-later-sha1", "delta-later-md5", "delta-nine-sha1", "delta-no-signer-sha1",
+      "no-signer-sha1", "short-sha1"});
+  Cert ca("ca");
+  Cert good("good");
+  Cert bad("bad");
+  Cert signer("signer");
+  GCERT_RevocationPolicy p = policy(0);
+  const void * pool[1] = {signer.der.data()};
+  const size_t pool_lens[1] = {signer.der.size()};
+  GCERT_CrlOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.policy = &p;
+  opt.anchor = ca.der.data();
+  opt.anchor_len = ca.der.size();
+  opt.pool = pool;
+  opt.pool_lens = pool_lens;
+  opt.pool_count = 1;
+  size_t checked = 0;
+  for (const Cert * cert : {&good, &bad}) {
+    std::map<std::pair<Set, Set>, Seen> memo;
+    auto read = [&](const Set & s, const Set & w) -> Seen {
+      const auto key = std::make_pair(s, w);
+      auto found = memo.find(key);
+      if (found != memo.end()) {
+        return found->second;
+      }
+      std::vector<GCERT_CrlCandidate> cands;
+      for (size_t i : s) {
+        cands.push_back({&strong.v[i]->crl, nullptr});
+      }
+      for (size_t i : w) {
+        cands.push_back({&weak.v[i]->crl, nullptr});
+      }
+      Seen seen = {};
+      for (int order = 0; order < 2; order++) {
+        GCERT_Revocation out;
+        EXPECT_EQ(gcert_crl_check(&cert->x, &ca.x, cands.data(), cands.size(), &opt, kNow, &out),
+            GCERT_OK);
+        const Seen one = {(int)out.status, out.reason_code, out.revoked_at, out.stale, out.weak};
+        if (order == 0) {
+          seen = one;
+          std::reverse(cands.begin(), cands.end());
+        } else {
+          EXPECT_TRUE(same(seen, one)) << show(seen) << "\n" << show(one);
+        }
+      }
+      memo[key] = seen;
+      return seen;
+    };
+    /* (strong, weak) at most, before the one added. */
+    for (const auto & most : {std::make_pair(3, 0), std::make_pair(1, 1)}) {
+      for (const Set & s : sets_of(strong.v.size(), most.first)) {
+        for (const Set & w : sets_of(weak.v.size(), most.second)) {
+          const Seen without = read(s, w);
+          for (size_t i = 0; i < weak.v.size(); i++) {
+            if (std::find(w.begin(), w.end(), i) != w.end()) {
+              continue;
+            }
+            Set more = w;
+            more.insert(std::upper_bound(more.begin(), more.end(), i), i);
+            std::string what = cert == &good ? "good:" : "bad:";
+            for (size_t k : s) {
+              what += " s" + std::to_string(k);
+            }
+            for (size_t k : more) {
+              what += " w" + std::to_string(k);
+            }
+            what += " (added w" + std::to_string(i) + ")";
+            ASSERT_NO_FATAL_FAILURE(holds(without, read(s, more), GCERT_REVOCATION_REVOKED,
+                GCERT_REVOCATION_GOOD, what));
+            checked++;
+            ASSERT_FALSE(HasFailure()) << what;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(checked, 20000u);
+}
+
+/* gcert_ocsp_check with the responder's CA lists: every response, under up to
+ * two lists, then one weak list more. A weak response is never good. */
+TEST(WeakSignature, NoWeakListChangesWhatAResponseSays) {
+  const char * lists[] = {"list-sha256", "plain-sha256", "no-responder-sha256",
+      "no-responder-sha1", "list-sha1", "delta-empty-sha1"};
+  const bool weak_list[] = {false, false, false, true, true, true};
+  struct R {
+    const char * name;
+    const char * cert;
+    bool weak;
+  };
+  const R responses[] = {{"good-sha256", "good", false}, {"revoked-sha256", "bad", false},
+      {"delegated-good-checked", "good", false}, {"delegated-revoked-checked", "bad", false},
+      {"good-sha1", "good", true}, {"revoked-sha1", "bad", true},
+      {"revokes-good-sha1", "good", true}, {"delegated-good-sha1", "good", true},
+      {"delegated-revoked-sha1", "bad", true}, {"good-md5", "good", true}};
+  Cert ca("ca");
+  GCERT_RevocationPolicy p = policy(0);
+  for (const R & r : responses) {
+    Cert c(r.cert);
+    Bytes der = load(std::string(r.name) + ".ocsp");
+    GCERT_Ocsp ocsp_view;
+    ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp_view), GCERT_OK);
+    for (const Set & s : sets_of(6, 2)) {
+      for (size_t i = 0; i < 6; i++) {
+        if (!weak_list[i] || std::find(s.begin(), s.end(), i) != s.end()) {
+          continue;
+        }
+        Seen seen[2];
+        for (int with = 0; with < 2; with++) {
+          std::vector<std::unique_ptr<List>> held;
+          std::vector<const GCERT_Crl *> views;
+          for (size_t k : s) {
+            held.emplace_back(new List(lists[k]));
+          }
+          if (with) {
+            held.emplace_back(new List(lists[i]));
+          }
+          for (const auto & h : held) {
+            views.push_back(&h->crl);
+          }
+          GCERT_OcspOptions opt;
+          std::memset(&opt, 0, sizeof opt);
+          opt.policy = &p;
+          opt.responder_crls = views.empty() ? nullptr : views.data();
+          opt.responder_crl_count = views.size();
+          GCERT_Revocation out;
+          ASSERT_EQ(gcert_ocsp_check(&ocsp_view, &ca.x, &c.x, kNow, &opt, &out), GCERT_OK);
+          seen[with] = {(int)out.status, out.reason_code, out.revoked_at, out.stale, out.weak};
+        }
+        const std::string what = std::string(r.name) + " + " + lists[i];
+        ASSERT_NO_FATAL_FAILURE(holds(seen[0], seen[1], GCERT_REVOCATION_REVOKED,
+            GCERT_REVOCATION_GOOD, what));
+        if (r.weak) {
+          EXPECT_NE(seen[1].status, GCERT_REVOCATION_GOOD) << what;
+        }
+      }
+    }
+  }
+}
+
+/* gcert_revocation_check_path: checks one after another, into a store of any
+ * size or into none, with one weak item more in one of them, or loaded into
+ * the store before them. */
+TEST(WeakSignature, NoWeakEvidenceChangesWhatAPathCheckSays) {
+  const char * strong[] = {"list-sha256.crl", "hold-sha256.crl", "empty-sha256.crl",
+      "old-sha256.crl", "newer-sha256.crl", "delta-add-sha256.crl", "delta-lift-sha256.crl",
+      "by-signer.crl", "no-signer-sha256.crl", "good-sha256.ocsp", "revoked-sha256.ocsp",
+      "delegated-good-checked.ocsp", "delegated-revoked-checked.ocsp"};
+  const char * weak[] = {"list-sha1.crl", "empty-sha1.crl", "old-sha1.crl", "newer-sha1.crl",
+      "newer-hold-sha1.crl", "delta-lift-sha1.crl", "delta-nine-sha1.crl",
+      "delta-no-signer-sha1.crl", "no-responder-sha1.crl", "list-md5.crl", "good-sha1.ocsp",
+      "holds-bad-sha1.ocsp", "revoked-later-sha1.ocsp", "delegated-revoked-sha1.ocsp",
+      "revoked-md5.ocsp"};
+  const size_t ns = sizeof strong / sizeof *strong;
+  const size_t nw = sizeof weak / sizeof *weak;
+  struct Step {
+    const char * cert;
+    const char * item;  /* or NULL: nothing fetched */
+  };
+  With w;
+  w.pool = "signer";
+  auto see = [&](const PathAnswer & a) -> Seen {
+    return {(int)a.status, a.reason_code, a.revoked_at, a.stale, a.weak};
+  };
+  /* @p caps: 0 for no store, else its max_store_entries. */
+  auto run = [&](const std::vector<Step> & steps, size_t cap, const char * loaded,
+                 const std::vector<std::string> & fetched, int64_t now) -> Seen {
+    GCERT_Limits lim;
+    gcert_limits_default(&lim);
+    lim.max_store_entries = cap;
+    std::unique_ptr<Store> s;
+    if (cap != 0) {
+      s.reset(new Store(&lim));
+      if (loaded != nullptr) {
+        const Bytes der = load(loaded);
+        const bool crl = std::strstr(loaded, ".crl") != nullptr;
+        const GCERT_Result r = crl
+            ? gcert_revstore_add_crl(s->s, der.data(), der.size(), GCERT_STORE_LOADED, kNow,
+                  nullptr)
+            : gcert_revstore_add_ocsp(s->s, der.data(), der.size(), GCERT_STORE_LOADED, kNow,
+                  nullptr);
+        EXPECT_TRUE(r == GCERT_OK || r == GCERT_ERR_LIMIT) << loaded;
+      }
+      for (const Step & step : steps) {
+        path(step.cert, {step.item}, s->s, 0, w);
+      }
+    }
+    With then = w;
+    then.now = now;
+    std::vector<const char *> in;
+    for (const std::string & f : fetched) {
+      in.push_back(f.c_str());
+    }
+    return see(path_of("bad", in, s != nullptr ? s->s : nullptr, 0, then));
+  };
+  const int revoked = GCERT_OUTCOME_REVOKED;
+  const int good = GCERT_OUTCOME_GOOD;
+  /* In one check, with no store. */
+  for (const Set & s : sets_of(ns, 3)) {
+    std::vector<std::string> in;
+    for (size_t i : s) {
+      in.push_back(strong[i]);
+    }
+    const Seen without = run({}, 0, nullptr, in, kNow);
+    for (size_t i = 0; i < nw; i++) {
+      std::vector<std::string> more = in;
+      more.push_back(weak[i]);
+      std::string what = weak[i];
+      for (const std::string & f : in) {
+        what += " " + f;
+      }
+      const Seen with = run({}, 0, nullptr, more, kNow);
+      ASSERT_NO_FATAL_FAILURE(holds(without, with, revoked, good, what));
+      std::reverse(more.begin(), more.end());
+      ASSERT_TRUE(same(with, run({}, 0, nullptr, more, kNow))) << what;
+    }
+  }
+  /* Into a store first: one or two strong items in earlier checks or in this
+   * one, the weak item before, between or after them, or loaded. */
+  std::vector<std::vector<size_t>> pairs;
+  for (size_t a = 0; a < ns; a++) {
+    pairs.push_back({a});
+    for (size_t b = 0; b < ns; b++) {
+      if (a != b) {
+        pairs.push_back({a, b});
+      }
+    }
+  }
+  const auto cert_of = [](const char * item) -> const char * {
+    return std::strncmp(item, "good", 4) == 0 || std::strstr(item, "delegated-good") != nullptr
+        ? "good"
+        : "bad";
+  };
+  size_t checked = 0;
+  for (const auto & chosen : pairs) {
+    std::vector<Step> steps;
+    for (size_t i : chosen) {
+      steps.push_back({cert_of(strong[i]), strong[i]});
+    }
+    for (size_t cap : {size_t(1), size_t(2), size_t(64)}) {
+      for (int64_t now : {kNow, kNow + 2 * 86400}) {
+        if (chosen.size() == 2 && now != kNow) {
+          continue;
+        }
+        const Seen without = run(steps, cap, nullptr, {}, now);
+        for (size_t i = 0; i < nw; i++) {
+          const std::string what = std::string(weak[i]) + " after " + strong[chosen.front()] +
+              " " + strong[chosen.back()] + " cap " + std::to_string(cap) + " now " +
+              std::to_string(now - kNow);
+          /* In this check. */
+          ASSERT_NO_FATAL_FAILURE(holds(without, run(steps, cap, nullptr, {weak[i]}, now),
+              revoked, good, what + " fetched"));
+          /* Loaded before anything. */
+          ASSERT_NO_FATAL_FAILURE(holds(without, run(steps, cap, weak[i], {}, now), revoked,
+              good, what + " loaded"));
+          /* In a check of its own, about either certificate. */
+          for (size_t at = 0; at <= steps.size(); at++) {
+            for (const char * cert : {"good", "bad"}) {
+              std::vector<Step> more = steps;
+              more.insert(more.begin() + at, {cert, weak[i]});
+              ASSERT_NO_FATAL_FAILURE(holds(without, run(more, cap, nullptr, {}, now), revoked,
+                  good, what + " at " + std::to_string(at) + " for " + cert));
+              checked++;
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(checked, 40000u);
 }
 
 int main(int argc, char ** argv) {

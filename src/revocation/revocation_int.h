@@ -48,6 +48,7 @@ typedef struct GCERT_RevUnread {
   int other;                  /* a verification was refused, and what it was for left unread */
   int revocation;             /* ... evidence that names the certificate as revoked: in force, or stale and for a permanent reason */
   int deferred;               /* stale evidence that would be read, and was not (defer_stale) */
+  int withdrawn;              /* evidence signed with what is weak took a good answer away */
 } GCERT_RevUnread;
 
 /* How far GCERT_RevHook::crl_used's list is vouched for. */
@@ -107,6 +108,13 @@ typedef struct GCERT_RevHook {
   /* Nonzero: evidence past its freshness is not read, only reported in
    * @p unread, so that a caller can read everything in force first. */
   int defer_stale;
+  /* Around the readings that take in evidence signed with what is weak: @p by
+   * is 1 going in and -1 coming out. Their verifications have an allowance of
+   * their own, so that none of that evidence uses up what the rest needs.
+   * NULL: not told. */
+  void (*weighing)(void * ctx, int by);
+  /* Nonzero: crl_used is told of this list only. */
+  const GCERT_Crl * used_only;
   /* Receives what the check left unread; NULL: not told. */
   GCERT_RevUnread * unread;
 } GCERT_RevHook;
@@ -119,6 +127,15 @@ void gcert_revocation_limits(const GCERT_Limits * in, GCERT_Limits * out);
 /* @p in as the checks read it: defaults where it has none (NULL: throughout). */
 void gcert_revocation_policy_resolve(const GCERT_RevocationPolicy * in,
     GCERT_RevocationPolicy * out);
+
+/* Is a signature over these digests one that may not say all it says: MD5, or
+ * SHA-1 where @p p does not allow it? */
+int gcert_revocation_weak(uint32_t sig_hash, uint32_t mgf_hash,
+    const GCERT_RevocationPolicy * p);
+
+/* Does the response carry certificates, self-issued ones aside, and every one
+ * signed so? A delegated responder's then is. */
+int gcert_revocation_weak_certs(const GCERT_Ocsp * ocsp, const GCERT_RevocationPolicy * p);
 
 /* The first part of the order in which revocations are reported: <0 when @p a
  * goes before @p b. One in force goes before a stale one, which is read only
