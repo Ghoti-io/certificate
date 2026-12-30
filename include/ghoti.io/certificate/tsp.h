@@ -261,6 +261,10 @@ GCERT_API void gcert_tsp_token_free(GCERT_TspToken * token);
 #define GCERT_TSP_PROBLEM_POLICY 0x0800u
 /** The request asked for the certificate (certReq) and the token does not carry it. */
 #define GCERT_TSP_PROBLEM_CERTIFICATE_NOT_SENT 0x1000u
+/** The imprint or the signature rests on MD5, or on SHA-1 where
+ *  GCERT_TspVerifyInput::allow_sha1 is 0: which, GCERT_TspReport::weaknesses
+ *  and GCERT_CmsSignerReport::weaknesses say. */
+#define GCERT_TSP_PROBLEM_WEAK_ALGORITHM 0x2000u
 
 /** For GCERT_TspReport::weaknesses: the imprint is MD5 or SHA-1. The
  *  signature's own weaknesses are GCERT_CmsSignerReport::weaknesses. */
@@ -286,6 +290,14 @@ typedef struct GCERT_TspVerifyInput {
   size_t signer_certificate_len;   ///< Length of @p signer_certificate.
   const GCERT_CmsValue * certificates; ///< Further certificates to look in for the signer's.
   size_t certificate_count;            ///< How many.
+  /**
+   * 1 to take SHA-1, in the imprint and in the signature, for what it was:
+   * time-stamps made with it are still found in old PDF files. MD5 is a
+   * problem whatever this says (RFC 6151). Collisions can be made for SHA-1
+   * too, so a token taken this way dates a document only as far as the caller
+   * has other reason to believe it.
+   */
+  int allow_sha1;
 } GCERT_TspVerifyInput;
 
 /** What ::gcert_tsp_token_verify found. */

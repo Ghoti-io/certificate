@@ -1260,6 +1260,38 @@ TEST(CmsHand, SigningCertificateOfAnotherIssuer) {
       GCERT_CMS_PROBLEM_SIGNING_CERTIFICATE);
 }
 
+/* A signer's issuer may be written far longer than the names it equals, soft
+ * hyphens counting for nothing (RFC 4518 2.2). Reading it once for each of many
+ * certificates that share it would cost their product. */
+TEST(CmsHand, ALongIssuerAndManyCertificatesCostTheirSum) {
+  std::string padded = "x";
+  for (size_t i = 0; i < 500000; i++) {
+    padded += "\xc2\xad";
+  }
+  Hand h;
+  GCERT_X509 view;
+  ASSERT_EQ(gcert_x509_parse(h.id.cert.data(), h.id.cert.size(), &view), GCERT_OK);
+  const Bytes spki(view.spki, view.spki + view.spki_len);
+  const Bytes algorithm_id = algorithm(kSha256Rsa, true);
+  const Bytes validity =
+      seq({tlv(0x17, text("200101000000Z")), tlv(0x17, text("400101000000Z"))});
+  h.certificates.clear();
+  for (unsigned i = 0; i < 4000; i++) {
+    const Bytes tbs = seq({integer(77), algorithm_id, name_of("x"), validity, name_of("x"), spki});
+    h.certificates.push_back(seq({tbs, algorithm_id,
+        tlv(0x03, Bytes{0, static_cast<unsigned char>(i >> 8), static_cast<unsigned char>(i)})}));
+  }
+  h.sid = seq({name_of(padded), integer(77)});
+  const Bytes message = h.make();
+  Cms cms = parse(message);
+  const auto start = std::chrono::steady_clock::now();
+  GCERT_CmsSignerReport r;
+  ASSERT_EQ(gcert_cms_verify_signer(cms.get(), 0, nullptr, &r), GCERT_OK);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(20));
+  EXPECT_EQ(r.problems & GCERT_CMS_PROBLEM_AMBIGUOUS_CERTIFICATE,
+      GCERT_CMS_PROBLEM_AMBIGUOUS_CERTIFICATE);
+}
+
 Bytes protection(const Bytes & digest, const Bytes & signature) {
   Bytes tagged = signature;
   tagged[0] = 0xa1;
@@ -1832,7 +1864,7 @@ TEST(CmsOpenSsl, EveryFixtureVerifies) {
       {"pss.der", true, 0}, {"eddsa.der", false, 0}, {"tstinfo.der", false, 0},
       {"smime.der", true, GCERT_CMS_WEAK_DIGEST},
       {"rsa1024.der", false, GCERT_CMS_WEAK_DIGEST | GCERT_CMS_WEAK_RSA_KEY},
-      {"md5.der", false, GCERT_CMS_WEAK_DIGEST},
+      {"md5.der", false, GCERT_CMS_WEAK_DIGEST | GCERT_CMS_WEAK_MD5},
       {"ecsha1.der", false, GCERT_CMS_WEAK_DIGEST}, {"mldsa.der", false, 0},
       {"slhsha2.der", false, 0}, {"slhshake.der", false, 0}};
   for (const auto & c : cases) {

@@ -30,13 +30,15 @@
  * SHA-256 digest of a file, with a random nonce.
  *
  * `timestamp verify <response-or-token> [--request <query.tsq>]
- * [--data <file>] [--signer <tsa.der>] [--anchor <file.pem|der>] [--padded]`
+ * [--data <file>] [--signer <tsa.der>] [--anchor <file.pem|der>] [--padded]
+ * [--allow-sha1]`
  * verifies a TimeStampResp or a TimeStampToken alone, such as the contents of a
  * PDF document time-stamp (`--padded`). At least one of `--request` and
  * `--data` says what it should stamp. Prints the problems found, or `verified`
  * with the time, then whether a path to `--anchor` was found at that time;
- * revocation is not checked. Exits 0, 1 for a token that does not verify or is
- * refused, or 2.
+ * revocation is not checked. A token that rests on SHA-1 fails unless
+ * `--allow-sha1` is given; one that rests on MD5 fails either way. Exits 0, 1
+ * for a token that does not verify or is refused, or 2.
  */
 
 #include <ghoti.io/certificate/macros.h>
@@ -133,6 +135,7 @@ static const struct {
   {GCERT_TSP_PROBLEM_NONCE, "nonce"},
   {GCERT_TSP_PROBLEM_POLICY, "policy"},
   {GCERT_TSP_PROBLEM_CERTIFICATE_NOT_SENT, "certificate-not-sent"},
+  {GCERT_TSP_PROBLEM_WEAK_ALGORITHM, "weak-algorithm"},
 };
 
 /* Is there a path from the authority's certificate to an anchor, at the time
@@ -195,6 +198,9 @@ static int verify(int argc, char ** argv) {
     /* check-secret: allow strcmp -- command-line word, never secret */
     if (strcmp(argv[i], "--padded") == 0) {
       flags = GCERT_CMS_ZERO_PADDED;
+    /* check-secret: allow strcmp -- command-line word, never secret */
+    } else if (strcmp(argv[i], "--allow-sha1") == 0) {
+      in.allow_sha1 = 1;
     /* check-secret: allow strcmp -- command-line word, never secret */
     } else if (i + 1 < argc && strcmp(argv[i], "--anchor") == 0) {
       anchors = argv[++i];
@@ -297,6 +303,7 @@ int main(int argc, char ** argv) {
   fprintf(stderr,
       "usage: timestamp request <file> <out.tsq> [--no-cert]\n"
       "       timestamp verify <response-or-token> [--request <tsq>]\n"
-      "           [--data <file>] [--signer <der>] [--anchor <file>] [--padded]\n");
+      "           [--data <file>] [--signer <der>] [--anchor <file>] [--padded]\n"
+      "           [--allow-sha1]\n");
   return 2;
 }

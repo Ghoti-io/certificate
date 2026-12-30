@@ -397,6 +397,9 @@ typedef enum GCERT_CmsSignature {
  */
 /** The digest is MD5 or SHA-1. */
 #define GCERT_CMS_WEAK_DIGEST 0x01u
+/** The digest is MD5, for which collisions cost nothing (RFC 6151): set
+ *  beside ::GCERT_CMS_WEAK_DIGEST, to tell it from SHA-1. */
+#define GCERT_CMS_WEAK_MD5 0x08u
 /** The RSA modulus is shorter than ::GCERT_X509_RSA_MIN_BITS. */
 #define GCERT_CMS_WEAK_RSA_KEY 0x02u
 /** The digest is too short for an ML-DSA or SLH-DSA key's security level (RFC 9882 3.3, RFC 9814 4). */

@@ -1156,7 +1156,8 @@ def diff_cms_verify(binary):
                             "problems 0 " not in text:
                         raise SystemExit("cms %s %s: this library says %r"
                                          % (name, weak, text))
-                    if "weaknesses 1 " not in text:
+                    # GCERT_CMS_WEAK_DIGEST, with GCERT_CMS_WEAK_MD5 for MD5.
+                    if "weaknesses %d " % (9 if weak == "md5" else 1) not in text:
                         raise SystemExit("cms %s %s: not called weak" % (name, weak))
                     made += 1
 

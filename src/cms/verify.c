@@ -68,24 +68,32 @@
 
 /* A Name the message gives, with its digest, so that comparing it with each of
  * many certificates reads it once: the message may give a long one, and carry
- * many certificates. */
+ * many certificates. A long name can equal a short one (RFC 4518 ignores some
+ * characters altogether), so the certificates that share its digest are read
+ * against the shortest issuer already found equal to it, not against it: what
+ * that costs is then bounded by the certificates' own sizes. */
 typedef struct {
   const unsigned char * p;
   size_t len;
   unsigned char digest[32];
   int comparable; /* 0 for octets that are not a Name, which equals nothing */
+  const unsigned char * same; /* the shortest issuer found equal to it, */
+  size_t same_len;            /* or NULL */
 } Name;
 
 static void name_read(Name * n, const unsigned char * p, size_t len) {
   n->p = p;
   n->len = len;
+  n->same = NULL;
+  n->same_len = 0;
   n->comparable = gcert_dn_digest(p, len, n->digest) == GCERT_OK;
 }
 
 /* ::GCERT_OK when the Name is this certificate's issuer, as
  * ::gcert_x509_name_equal has it; else what that says. */
-static GCERT_Result name_is_issuer(const Name * n, const GCERT_X509 * cert) {
+static GCERT_Result name_is_issuer(Name * n, const GCERT_X509 * cert) {
   unsigned char digest[32];
+  GCERT_Result result;
 
   if (!n->comparable) {
     return GCERT_ERR_MISMATCH;
@@ -97,7 +105,15 @@ static GCERT_Result name_is_issuer(const Name * n, const GCERT_X509 * cert) {
               sizeof n->digest))) {
     return GCERT_ERR_MISMATCH;
   }
-  return gcert_x509_name_equal(n->p, n->len, cert->issuer, cert->issuer_len);
+  result = gcert_x509_name_equal(n->same != NULL ? n->same : n->p,
+      n->same != NULL ? n->same_len : n->len, cert->issuer, cert->issuer_len);
+  if (result == GCERT_OK &&
+      (n->same != NULL ? cert->issuer_len < n->same_len
+                       : cert->issuer_len < n->len)) {
+    n->same = cert->issuer;
+    n->same_len = cert->issuer_len;
+  }
+  return result;
 }
 
 /* ---- RFC 5035 ----------------------------------------------------------- */
@@ -262,7 +278,7 @@ static void signing_certificates_read(const GCERT_CmsSigner * s,
 }
 
 /* Whether the attribute's first certificate is this one, in @p out. */
-static GCERT_Result signing_certificate_match(const SigningCertificate * a,
+static GCERT_Result signing_certificate_match(SigningCertificate * a,
     const GCERT_X509 * cert, Ess * out) {
   unsigned char digest[GCERT_CMS_DIGEST_MAX];
   GCERT_Result result;
@@ -300,7 +316,7 @@ static GCERT_Result signing_certificate_match(const SigningCertificate * a,
 
 /* Whether no signing certificate attribute speaks against this certificate,
  * and at least one speaks for it, in @p out. */
-static GCERT_Result endorsed(const SigningCertificate attributes[2],
+static GCERT_Result endorsed(SigningCertificate attributes[2],
     const GCERT_X509 * cert, int * out) {
   Ess v1 = ESS_ABSENT;
   Ess v2 = ESS_ABSENT;
@@ -340,14 +356,14 @@ void gcert_cms_pick_add(GCERT_CmsPick * pick, const unsigned char * der,
 /* The search for the signer's certificate. */
 typedef struct {
   const GCERT_CmsSigner * signer;
-  const SigningCertificate * attributes;
+  SigningCertificate * attributes;
   Name issuer; /* of a signer named by issuer and serial */
   GCERT_CmsPick pick;
   size_t unreadable;
 } Search;
 
 /* Whether the signer identifier names this certificate. */
-static GCERT_Result named(const Search * search, const GCERT_X509 * cert,
+static GCERT_Result named(Search * search, const GCERT_X509 * cert,
     int * out) {
   const GCERT_CmsSigner * s = search->signer;
   GCERT_Result result;
@@ -398,7 +414,7 @@ static GCERT_Result consider(Search * search, const unsigned char * der,
 /* The one certificate to verify with, in @p cert, whose der is NULL when
  * there is none to be had. */
 static GCERT_Result find_certificate(const GCERT_CmsSignedData * data,
-    const GCERT_CmsSigner * s, const SigningCertificate * attributes,
+    const GCERT_CmsSigner * s, SigningCertificate * attributes,
     const GCERT_CmsVerifyInput * input, GCERT_CmsSignerReport * report,
     GCERT_X509 * cert) {
   Search search;
@@ -622,7 +638,7 @@ wrong:
 }
 
 static GCERT_Result signing_certificates(
-    const SigningCertificate attributes[2], const GCERT_X509 * cert,
+    SigningCertificate attributes[2], const GCERT_X509 * cert,
     GCERT_CmsSignerReport * report) {
   int v2;
 
@@ -752,7 +768,11 @@ static GCERT_Result examine(const GCERT_CmsSignedData * data,
   if (hash == GSEC_RSA_MD5 || hash == GSEC_RSA_SHA1) {
     if (has_attributes || (known && signs_digest(alg.key))) {
       report->weaknesses |= GCERT_CMS_WEAK_DIGEST;
+      report->weaknesses |= hash == GSEC_RSA_MD5 ? GCERT_CMS_WEAK_MD5 : 0u;
     }
+  }
+  if (known && (alg.hash == GSEC_RSA_MD5 || alg.mgf_hash == GSEC_RSA_MD5)) {
+    report->weaknesses |= GCERT_CMS_WEAK_MD5;
   }
   if (known && (alg.hash == GSEC_RSA_MD5 || alg.hash == GSEC_RSA_SHA1 ||
           alg.mgf_hash == GSEC_RSA_SHA1)) {

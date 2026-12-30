@@ -1878,8 +1878,17 @@ a path from the reported certificate with `gcert_chain_build`, at genTime if
 the question is whether the certificate was good when it signed, with the
 certificates of `gcert_tsp_token_cms`, and checks revocation. Which anchors
 may certify a time-stamping authority is the caller's choice, and so is what
-the accuracy and the policy are worth. An MD5 or SHA-1 imprint or signature
-is reported as a weakness and does not by itself fail a token.
+the accuracy and the policy are worth.
+
+**Weak algorithms fail a token** (`GCERT_TSP_PROBLEM_WEAK_ALGORITHM`), unlike
+a CMS signature, where they are reported and left to the caller: a time-stamp's
+whole claim is that one document existed at a time, and a colliding pair moves
+that claim to the other. MD5, in the imprint or the signature, fails whatever is
+asked (RFC 6151). SHA-1 fails unless `GCERT_TspVerifyInput::allow_sha1` is set,
+which is there for the time-stamps in old PDF files. The signing certificate
+attribute's own hash is not held to this: RFC 3161's original ESSCertID is
+SHA-1 by definition, and it names a certificate the signature has to verify
+under.
 
 **Reading is strict where the bytes are signed.** TSTInfo must be DER; genTime
 may carry a fraction, with no trailing zero, and is reported in seconds and

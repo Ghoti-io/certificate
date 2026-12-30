@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -372,14 +373,35 @@ TEST(TspVerify, OlderAttributeOtherPolicyNoNonce) {
   EXPECT_EQ(r.signer.has_signing_certificate_v2, 0);
 }
 
-TEST(TspVerify, Sha1ImprintIsMarked) {
-  const Bytes tsq = read_file("sha1.tsq");
-  const Token t = token_of(response_token("sha1"));
-  ASSERT_NE(t, nullptr);
-  const GCERT_TspVerifyInput in = against(tsq);
-  const GCERT_TspReport r = verify(t, &in);
-  EXPECT_EQ(r.problems, 0u);
-  EXPECT_EQ(r.weaknesses, GCERT_TSP_WEAK_IMPRINT);
+/* SHA-1 is a problem unless asked for, in the imprint or in the signature;
+ * MD5 is one whatever is asked. */
+TEST(TspVerify, WeakAlgorithms) {
+  const struct {
+    const char * name;
+    unsigned imprint;
+    unsigned signer;
+    bool may_be_allowed;
+  } cases[] = {
+    {"sha1", GCERT_TSP_WEAK_IMPRINT, 0, true},
+    {"sha1signed", 0, GCERT_CMS_WEAK_DIGEST, true},
+    {"md5imprint", GCERT_TSP_WEAK_IMPRINT, 0, false},
+    {"md5signed", 0, GCERT_CMS_WEAK_DIGEST | GCERT_CMS_WEAK_MD5, false},
+  };
+  for (const auto & c : cases) {
+    SCOPED_TRACE(c.name);
+    const Bytes tsq = read_file(std::string(c.name) + ".tsq");
+    const Token t = token_of(response_token(c.name));
+    ASSERT_NE(t, nullptr);
+    GCERT_TspVerifyInput in = against(tsq);
+    for (int allow : {0, 1}) {
+      in.allow_sha1 = allow;
+      const GCERT_TspReport r = verify(t, &in);
+      EXPECT_EQ(r.problems,
+          allow != 0 && c.may_be_allowed ? 0u : GCERT_TSP_PROBLEM_WEAK_ALGORITHM);
+      EXPECT_EQ(r.weaknesses, c.imprint);
+      EXPECT_EQ(r.signer.weaknesses, c.signer);
+    }
+  }
 }
 
 TEST(TspVerify, WrongImprintNonceAndPolicy) {
@@ -551,6 +573,129 @@ TEST(TspToken, TsaName) {
   EXPECT_EQ(problems(san.sign(named.der())), GCERT_TSP_PROBLEM_TSA_NAME);
   named.rest = ctx(0, {ctx(4, {seq({})})});
   EXPECT_EQ(problems(san.sign(named.der())), GCERT_TSP_PROBLEM_TSA_NAME);
+}
+
+/* The tsa field and an entry are the same choice or they do not match. */
+TEST(TspToken, TsaNameOfAnotherChoice) {
+  Tst named;
+  named.rest = ctx(0, {tlv(0x82, text("urn:example:tsa"))});
+  EXPECT_EQ(problems(Authority("san").sign(named.der())), GCERT_TSP_PROBLEM_TSA_NAME);
+}
+
+/* A certificate with these GeneralNames and the fixture authority's key. Its
+ * own signature is nothing: the token's verification does not ask. */
+Bytes with_names(const std::vector<Bytes> & names) {
+  const Bytes tsa = read_file("tsa.der");
+  GCERT_X509 x;
+  EXPECT_EQ(gcert_x509_parse(tsa.data(), tsa.size(), &x), GCERT_OK);
+  Bytes all;
+  for (const Bytes & n : names) {
+    all.insert(all.end(), n.begin(), n.end());
+  }
+  const Bytes algorithm = seq({oid({0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02})});
+  const Bytes name = bytes(x.subject, x.subject_len);
+  const Bytes validity = seq({tlv(0x17, text("200101000000Z")), tlv(0x17, text("400101000000Z"))});
+  const Bytes extensions = seq({seq({oid({0x55, 0x1d, 0x11}), octets(tlv(0x30, all))})});
+  const Bytes tbs = seq({ctx(0, {integer(2)}), integer(77), algorithm, name, validity, name,
+      bytes(x.spki, x.spki_len), ctx(3, {extensions})});
+  const Bytes cert = seq({tbs, algorithm, tlv(0x03, cat({Bytes{0}, seq({integer(1), integer(1)})}))});
+  GCERT_X509 built;
+  EXPECT_EQ(gcert_x509_parse(cert.data(), cert.size(), &built), GCERT_OK);
+  return cert;
+}
+
+/* The tsa field may name a subjectAltName directoryName other than the first,
+ * spelled as RFC 5280 7.1 holds equal. */
+TEST(TspToken, TsaNamedByALaterDirectoryName) {
+  auto named = [](const char * value, unsigned char type) {
+    return ctx(4, {seq({tlv(0x31, seq({oid({0x55, 0x04, 0x03}), tlv(type, text(value))}))})});
+  };
+  Authority two;
+  two.cert = with_names({named("Some other name", 0x0c), named("Stamps Inc", 0x0c)});
+  auto unnamed = [&](const Bytes & tsa) {
+    Tst t;
+    t.rest = ctx(0, {tsa});
+    return problems(two.sign(t.der())) & GCERT_TSP_PROBLEM_TSA_NAME;
+  };
+  EXPECT_EQ(unnamed(named("stamps inc", 0x13)), 0u);
+  EXPECT_NE(unnamed(named("Nobody", 0x0c)), 0u);
+}
+
+/* A long tsa field beside very many directoryName entries costs one reading of
+ * each, not one of the field for every entry (100,000 and 16,000 took a
+ * minute). */
+TEST(TspToken, ALongTsaNameAndManyEntriesCostTheirSum) {
+  Authority wide;
+  wide.cert = with_names(std::vector<Bytes>(15000, ctx(4, {seq({})})));
+  const Bytes rdn = tlv(0x31, seq({oid({0x55, 0x04, 0x03}), tlv(0x0c, text("a"))}));
+  Bytes rdns;
+  for (size_t i = 0; i < 100000; i++) {
+    rdns.insert(rdns.end(), rdn.begin(), rdn.end());
+  }
+  Tst named;
+  named.rest = ctx(0, {ctx(4, {tlv(0x30, rdns)})});
+  const Bytes token = wide.sign(named.der());
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_NE(problems(token) & GCERT_TSP_PROBLEM_TSA_NAME, 0u);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(20));
+}
+
+/* A request without certReq, answered with certificates all the same; and one
+ * with it, answered with none when none is to be had. */
+TEST(TspVerify, CertificatesAskedAndSent) {
+  const Bytes digest = sha256(read_file("message"));
+  Request r;
+  r.digest = digest;
+  r.in.digest = r.digest.data();
+  const Bytes unasked = r.built();
+  const Token with = token_of(response_token("cert"));
+  GCERT_TspVerifyInput in = against(unasked);
+  EXPECT_EQ(verify(with, &in).notes, GCERT_TSP_NOTE_CERTIFICATES_NOT_ASKED);
+  r.in.cert_req = 1;
+  const Bytes asked = r.built();
+  const Token without = token_of(response_token("nocert"));
+  in = against(asked);
+  EXPECT_EQ(verify(without, &in).problems,
+      GCERT_TSP_PROBLEM_SIGNATURE | GCERT_TSP_PROBLEM_CERTIFICATE_NOT_SENT);
+}
+
+/* The request's algorithm is compared, and not only the digest's octets; an
+ * algorithm not computed here leaves the data unchecked, whatever else
+ * agrees. */
+TEST(TspVerify, ImprintAlgorithms) {
+  const Bytes sha3 = oid({0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08});
+  const Bytes unknown = oid({0x2a, 0x03, 0x09});
+  const Authority tsa;
+  const Token t = token_of(tsa.sign(Tst().der()));
+  ASSERT_NE(t, nullptr);
+  const Bytes other = seq({integer(1), seq({seq({sha3}), octets(sha256(kData))})});
+  GCERT_TspVerifyInput in = against(other);
+  EXPECT_EQ(verify(t, &in).problems, GCERT_TSP_PROBLEM_IMPRINT);
+
+  Tst odd;
+  odd.imprint = seq({seq({unknown}), octets(sha256(kData))});
+  const Token u = token_of(tsa.sign(odd.der()));
+  ASSERT_NE(u, nullptr);
+  const Bytes same = seq({integer(1), seq({seq({unknown}), octets(sha256(kData))})});
+  in = against(same);
+  in.data = kData.data();
+  in.data_len = kData.size();
+  EXPECT_EQ(verify(u, &in).problems, GCERT_TSP_PROBLEM_IMPRINT_UNCHECKED);
+}
+
+/* The TSTInfo is the content of an OCTET STRING and nothing else. */
+TEST(TspToken, ContentThatIsNotOctetsIsRefused) {
+  const Bytes type = oid(kTstInfo);
+  const Bytes signed_data = oid({0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02});
+  auto message = [&](const Bytes & content) {
+    return seq({signed_data, ctx(0, {seq({integer(3), tlv(0x31, Bytes()),
+        seq({type, ctx(0, {content})}), tlv(0x31, Bytes())})})});
+  };
+  Token t;
+  EXPECT_EQ(parse_token(message(octets(Tst().der())), &t), GCERT_OK);
+  EXPECT_EQ(parse_token(message(Tst().der()), &t), GCERT_ERR_CORRUPT);
+  /* Not even when what it holds is a TSTInfo. */
+  EXPECT_EQ(parse_token(message(seq({Tst().der()})), &t), GCERT_ERR_CORRUPT);
 }
 
 TEST(TspToken, ExtensionsSignersAndSignature) {

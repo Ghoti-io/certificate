@@ -37,6 +37,7 @@
 #include "../cms/cms_int.h"
 #include "../core/digest_int.h"
 #include "../der/der_int.h"
+#include "../names/dn_int.h"
 
 #include <string.h>
 
@@ -743,13 +744,19 @@ void gcert_tsp_token_free(GCERT_TspToken * token) {
 
 /* Does the tsa field name a subject name of @p cert: its subject, or an entry
  * of its subjectAltName of the same choice? A directoryName is compared as RFC
- * 5280 7.1 does, the others octet for octet. */
+ * 5280 7.1 does, the others octet for octet.
+ *
+ * The token chooses the field and the certificate the entries, so neither is
+ * read once for each of the other: the field's digest is made once, an entry
+ * is compared with it by its own digest, and the first that shares it is the
+ * one the two names are read against each other for. */
 static GCERT_Result tsa_names(const GCERT_TspInfo * info,
     const GCERT_X509 * cert, int * out) {
   size_t cursor = 0;
   unsigned choice = 0;
   const unsigned char * value = NULL;
   size_t len = 0;
+  unsigned char wanted[32];
   GCERT_Result result;
 
   *out = 0;
@@ -768,6 +775,11 @@ static GCERT_Result tsa_names(const GCERT_TspInfo * info,
       *out = 1;
       return GCERT_OK;
     }
+    result = gcert_dn_digest(value, len, wanted);
+    if (result != GCERT_OK) {
+      /* A name that cannot be read names nothing. */
+      return result == GCERT_ERR_CORRUPT ? GCERT_OK : result;
+    }
   }
   cursor = 0;
   while (cert->san != NULL) {
@@ -782,15 +794,21 @@ static GCERT_Result tsa_names(const GCERT_TspInfo * info,
       continue;
     }
     if (choice == GCERT_SAN_DIRECTORY) {
+      unsigned char digest[32];
+      if (gcert_dn_digest(entry, entry_len, digest) != GCERT_OK ||
+          !gcert_der_eq(digest, sizeof digest, wanted, sizeof wanted)) {
+        continue;
+      }
       result = gcert_x509_name_equal(value, len, entry, entry_len);
       if (result == GCERT_ERR_OOM) {
         return result;
       }
-      if (result == GCERT_OK) {
-        *out = 1;
-      }
-    } else if (gcert_der_eq(value, len, entry, entry_len)) {
+      *out = result == GCERT_OK;
+      break;
+    }
+    if (gcert_der_eq(value, len, entry, entry_len)) {
       *out = 1;
+      break;
     }
   }
   return GCERT_OK;
@@ -996,6 +1014,12 @@ GCERT_Result gcert_tsp_token_verify(const GCERT_TspToken * token,
     } else if (request->cert_req) {
       report->problems |= GCERT_TSP_PROBLEM_CERTIFICATE_NOT_SENT;
     }
+  }
+  if (info->hash == GSEC_RSA_MD5 ||
+      (report->signer.weaknesses & GCERT_CMS_WEAK_MD5) != 0 ||
+      (!input->allow_sha1 && (info->hash == GSEC_RSA_SHA1 ||
+          (report->signer.weaknesses & GCERT_CMS_WEAK_DIGEST) != 0))) {
+    report->problems |= GCERT_TSP_PROBLEM_WEAK_ALGORITHM;
   }
   result = imprint_rules(info, input, request, report);
   if (result != GCERT_OK) {
