@@ -61,6 +61,15 @@ static const unsigned char OID_P384[] = {
 };
 static const unsigned char OID_P521[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
 static const unsigned char OID_ED25519[] = {0x2b, 0x65, 0x70};
+static const unsigned char OID_ED448[] = {0x2b, 0x65, 0x71};
+/* brainpoolP256r1, P384r1 and P512r1: 1.3.36.3.3.2.8.1.1.7, 11 and 13
+ * (RFC 5639 section 4.1). */
+static const unsigned char OID_BRAINPOOLP256R1[] = {
+  0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07};
+static const unsigned char OID_BRAINPOOLP384R1[] = {
+  0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0b};
+static const unsigned char OID_BRAINPOOLP512R1[] = {
+  0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0d};
 static const unsigned char OID_BC[] = {0x55, 0x1d, 0x13};
 static const unsigned char OID_KU[] = {0x55, 0x1d, 0x0f};
 static const unsigned char OID_SAN[] = {0x55, 0x1d, 0x11};
@@ -251,6 +260,18 @@ static GCERT_Result parse_spki(const GCERT_Der * spki, GCERT_X509 * out) {
       } else if (gcert_der_oid_is(&curve, OID_P521, sizeof OID_P521)) {
         kind = GCERT_X509_P521;
         want = 66;
+      } else if (gcert_der_oid_is(&curve, OID_BRAINPOOLP256R1,
+                     sizeof OID_BRAINPOOLP256R1)) {
+        kind = GCERT_X509_BRAINPOOLP256R1;
+        want = 32;
+      } else if (gcert_der_oid_is(&curve, OID_BRAINPOOLP384R1,
+                     sizeof OID_BRAINPOOLP384R1)) {
+        kind = GCERT_X509_BRAINPOOLP384R1;
+        want = 48;
+      } else if (gcert_der_oid_is(&curve, OID_BRAINPOOLP512R1,
+                     sizeof OID_BRAINPOOLP512R1)) {
+        kind = GCERT_X509_BRAINPOOLP512R1;
+        want = 64;
       } else {
         return GCERT_ERR_UNSUPPORTED;
       }
@@ -270,6 +291,15 @@ static GCERT_Result parse_spki(const GCERT_Der * spki, GCERT_X509 * out) {
       out->point = bits;
       out->point_len = 32;
       out->key = GCERT_X509_ED25519;
+      return GCERT_OK;
+    }
+    if (gcert_der_oid_is(&oid, OID_ED448, sizeof OID_ED448)) {
+      if (alg_left != 0 || bits_len != 57) {
+        return GCERT_ERR_CORRUPT;
+      }
+      out->point = bits;
+      out->point_len = 57;
+      out->key = GCERT_X509_ED448;
       return GCERT_OK;
     }
     {

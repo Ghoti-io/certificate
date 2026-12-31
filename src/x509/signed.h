@@ -28,6 +28,7 @@
 #ifndef GHOTI_IO_GCERT_X509_SIGNED_H
 #define GHOTI_IO_GCERT_X509_SIGNED_H
 
+#include <ghoti.io/security/core.h>
 #include <ghoti.io/certificate/macros.h>
 
 #include <ghoti.io/certificate/der.h>
@@ -60,5 +61,13 @@ GCERT_Result x509_sig_verify(uint32_t key, uint32_t hash,
     const GCERT_PssParams * pss, const unsigned char * sig, size_t sig_len,
     const unsigned char * tbs, size_t tbs_len,
     const GCERT_X509 * issuer);
+
+/** 1 for a key kind that signs with ECDSA: a NIST or Brainpool curve. */
+int x509_is_ecdsa_key(uint32_t key);
+
+/** Verify r then s, each at the curve's width, over a digest with the point
+ * of an ECDSA key of kind @p key; ::GSEC_ERR_INVALID for any other kind. */
+GSEC_Result x509_ecdsa_verify_digest(uint32_t key, const void * point,
+    const void * digest, size_t digest_len, const void * sig);
 
 #endif /* GHOTI_IO_GCERT_X509_SIGNED_H */

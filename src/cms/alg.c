@@ -79,6 +79,12 @@ int gcert_cms_oid_is(const unsigned char * p, size_t len, GCERT_CmsOid oid) {
 
 /* ---- digests ------------------------------------------------------------- */
 
+/* id-shake256-len, 2.16.840.1.101.3.4.2.18, and its one parameter here,
+ * INTEGER 512 (RFC 8419 section 2.3). */
+static const unsigned char kShake256Len[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x12};
+static const unsigned char kBits512[] = {0x02, 0x02, 0x02, 0x00};
+
 /* Parameters that are absent, or the one value NULL. */
 static int no_parameters(const GCERT_CmsAlgorithm * a) {
   return a->parameters_len == 0 || (a->parameters_len == 2 &&
@@ -86,6 +92,14 @@ static int no_parameters(const GCERT_CmsAlgorithm * a) {
 }
 
 uint32_t gcert_cms_hash_of(const GCERT_CmsAlgorithm * a) {
+  /* SHAKE256 with its output length said, which with 512 bits is the
+   * id-shake256 digest (RFC 8419 sections 2.3 and 3.1). */
+  if (a->oid != NULL &&
+      gcert_der_eq(a->oid, a->oid_len, kShake256Len, sizeof kShake256Len)) {
+    return a->parameters != NULL &&
+        gcert_der_eq(a->parameters, a->parameters_len, kBits512,
+            sizeof kBits512) ? GSEC_RSA_SHAKE256 : 0u;
+  }
   return gcert_digest_of_algorithm(a->oid, a->oid_len, a->parameters,
       a->parameters_len);
 }
@@ -159,6 +173,7 @@ static const unsigned char kEcdsaShake128[] = {
 static const unsigned char kEcdsaShake256[] = {
     0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x21};
 static const unsigned char kEd25519[] = {0x2b, 0x65, 0x70};
+static const unsigned char kEd448[] = {0x2b, 0x65, 0x71};
 
 static int is_sha3(uint32_t hash) {
   return hash == GSEC_RSA_SHA3_224 || hash == GSEC_RSA_SHA3_256 ||
@@ -189,6 +204,7 @@ static const struct {
   {kEcdsaSha384, sizeof kEcdsaSha384, GCERT_X509_ECDSA, GSEC_RSA_SHA384},
   {kEcdsaSha512, sizeof kEcdsaSha512, GCERT_X509_ECDSA, GSEC_RSA_SHA512},
   {kEd25519, sizeof kEd25519, GCERT_X509_ED25519, 0},
+  {kEd448, sizeof kEd448, GCERT_X509_ED448, 0},
   {kRsaSha224, sizeof kRsaSha224, GCERT_X509_RSA, GSEC_RSA_SHA224},
   {kEcdsaSha224, sizeof kEcdsaSha224, GCERT_X509_ECDSA, GSEC_RSA_SHA224},
   {kEcdsaSha3_224, sizeof kEcdsaSha3_224, GCERT_X509_ECDSA,

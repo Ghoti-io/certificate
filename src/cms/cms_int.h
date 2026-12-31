@@ -85,7 +85,7 @@ GCERT_CmsOid gcert_cms_ecdsa_oid(uint32_t hash);
 
 /** What a SignerInfo's signatureAlgorithm says. */
 typedef struct GCERT_CmsSigAlg {
-  uint32_t key;     ///< ::GCERT_X509_RSA, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519 or a pure ML-DSA or SLH-DSA kind.
+  uint32_t key;     ///< ::GCERT_X509_RSA, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519, ::GCERT_X509_ED448 or a pure ML-DSA or SLH-DSA kind.
   uint32_t hash;    ///< The digest the identifier names; 0 when it names none.
   int pss;
   uint32_t mgf_hash;

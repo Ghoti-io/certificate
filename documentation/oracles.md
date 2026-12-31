@@ -117,6 +117,13 @@ certificates in `tests/data/tsp` with `openssl ts`, for
 `tests/unit/test_tsp.cpp`. `tools/make-weak-fixtures.py` makes the MD5 and
 SHA-1 revocation evidence in `tests/data/weak`.
 
+`tools/make-brainpool-ed448-fixtures.sh` makes the Brainpool and Ed448
+chains, lists, responses, signed messages and time-stamps in
+`tests/data/brainpool`, for `tests/unit/test_brainpool_ed448.cpp`: each is
+signed by OpenSSL and verified here. OpenSSL 3.5 signs no message without
+signed attributes under Ed448 and no Ed448 time-stamp, so neither is
+compared.
+
 `tests/data/certs/` holds the certificates, keys and archives the tests read.
 The older fixtures have no generator and were made by hand with OpenSSL;
 `tools/make-p521-fixtures.sh` makes the P-521 lists, responses, archive

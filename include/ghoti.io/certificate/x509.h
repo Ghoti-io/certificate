@@ -183,6 +183,29 @@ extern "C" {
  */
 #define GCERT_X509_RSA_PSS 34u
 
+/**
+ * Ed448 public key, 57 bytes, and as a signature, 114 bytes (RFC 8410,
+ * RFC 8032). Verified in certificates, lists, responses and CMS; there is no
+ * private key of this kind here, and no TLS scheme (::GCERT_SigScheme)
+ * fits it.
+ */
+#define GCERT_X509_ED448 35u
+
+/**
+ * brainpoolP256r1 public key, x then y, 64 bytes (RFC 5639, RFC 5480).
+ * Verified in certificates, lists, responses and CMS; there is no private key
+ * of this kind here, and no TLS scheme (::GCERT_SigScheme) fits it, in
+ * either reading. A path built by ::gcert_chain_build may hold certificates
+ * signed with it, so a program that checks a peer's chain through this
+ * library, TLS included, accepts such a chain unless it refuses the key kind
+ * itself. The same holds for Ed448 and the two curves below.
+ */
+#define GCERT_X509_BRAINPOOLP256R1 36u
+/** brainpoolP384r1, 96 bytes; see ::GCERT_X509_BRAINPOOLP256R1. */
+#define GCERT_X509_BRAINPOOLP384R1 37u
+/** brainpoolP512r1, 128 bytes; see ::GCERT_X509_BRAINPOOLP256R1. */
+#define GCERT_X509_BRAINPOOLP512R1 38u
+
 /** extendedKeyUsage: anyExtendedKeyUsage. */
 #define GCERT_X509_EKU_ANY 0x01u
 
@@ -297,14 +320,14 @@ typedef struct GCERT_X509 {
   size_t subject_len;             ///< Length of @p subject.
   int64_t not_before;             ///< notBefore, as seconds since 1970-01-01 UTC.
   int64_t not_after;              ///< notAfter, in the same units.
-  uint32_t key;                   ///< Subject key kind: ::GCERT_X509_RSA, ::GCERT_X509_P256, ::GCERT_X509_P384, ::GCERT_X509_P521, ::GCERT_X509_ED25519, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
+  uint32_t key;                   ///< Subject key kind: ::GCERT_X509_RSA, ::GCERT_X509_P256, ::GCERT_X509_P384, ::GCERT_X509_P521, a Brainpool one (::GCERT_X509_BRAINPOOLP256R1), ::GCERT_X509_ED25519, ::GCERT_X509_ED448, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
   const unsigned char * n;        ///< RSA modulus, when @p key is RSA.
   size_t n_len;                   ///< Length of @p n.
   const unsigned char * e;        ///< RSA public exponent, when @p key is RSA.
   size_t e_len;                   ///< Length of @p e.
   const unsigned char * point;    ///< x then y for a curve key, or the Ed25519, ML-DSA or SLH-DSA public key.
   size_t point_len;               ///< Length of @p point.
-  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_RSA_PSS, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
+  uint32_t sig_key;               ///< Signature kind: ::GCERT_X509_RSA, ::GCERT_X509_RSA_PSS, ::GCERT_X509_ECDSA, ::GCERT_X509_ED25519, ::GCERT_X509_ED448, an ML-DSA one (::GCERT_X509_MLDSA44) or an SLH-DSA one (::GCERT_X509_SLHDSA_SHA2_128S and ::GCERT_X509_HASH_SLHDSA_SHA2_128S and their siblings).
   uint32_t sig_hash;              ///< Signature digest, a ::GSEC_RSA_SHA256 or other id.
   GCERT_PssParams sig_pss;        ///< The signature's parameters when @p sig_key is ::GCERT_X509_RSA_PSS; zeros otherwise.
   GCERT_PssParams key_pss;        ///< What an ::GCERT_X509_RSA_PSS key is limited to; @c hash is 0 when it is not, and for other keys.

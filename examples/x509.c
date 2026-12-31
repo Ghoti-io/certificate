@@ -114,6 +114,14 @@ int main(int argc, char ** argv) {
     name = "p384";
   } else if (cert.key == GCERT_X509_P521) {
     name = "p521";
+  } else if (cert.key == GCERT_X509_BRAINPOOLP256R1) {
+    name = "brainpoolP256r1";
+  } else if (cert.key == GCERT_X509_BRAINPOOLP384R1) {
+    name = "brainpoolP384r1";
+  } else if (cert.key == GCERT_X509_BRAINPOOLP512R1) {
+    name = "brainpoolP512r1";
+  } else if (cert.key == GCERT_X509_ED448) {
+    name = "ed448";
   } else if (cert.key == GCERT_X509_ED25519) {
     name = "ed25519";
   } else if (cert.key == GCERT_X509_MLDSA44) {

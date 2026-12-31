@@ -463,11 +463,12 @@ typedef struct GCERT_CmsSignerReport {
  * and in GCERT_CmsVerifyInput::certificates, identical copies counting once.
  *
  * The signature algorithms are RSA with PKCS #1 v1.5 and with PSS, ECDSA on
- * P-256, P-384 and P-521, Ed25519, ML-DSA and SLH-DSA; the digests MD5, SHA-1,
+ * P-256, P-384, P-521 and the Brainpool curves P256r1, P384r1 and P512r1,
+ * Ed25519, Ed448 (with SHAKE256, RFC 8419), ML-DSA and SLH-DSA; the digests MD5, SHA-1,
  * SHA-224, SHA-256, SHA-384, SHA-512, SHA3-224 to SHA3-512, SHAKE128 and
  * SHAKE256. MD5, SHA-1 and short RSA keys verify and are
  * reported in GCERT_CmsSignerReport::weaknesses. A signer without signed
- * attributes under Ed25519, ML-DSA or SLH-DSA signs the content itself, which
+ * attributes under Ed25519, Ed448, ML-DSA or SLH-DSA signs the content itself, which
  * a digest cannot stand in for. A certificate whose key is under
  * id-RSASSA-PSS (::GCERT_X509_RSA_PSS) verifies only an RSASSA-PSS signature
  * within what that key is limited to.

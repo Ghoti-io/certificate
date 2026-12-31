@@ -28,10 +28,8 @@
 
 #include <ghoti.io/certificate/cms.h>
 #include <ghoti.io/certificate/identity.h>
-#include <ghoti.io/security/ecdsa_p256.h>
-#include <ghoti.io/security/ecdsa_p384.h>
-#include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
+#include <ghoti.io/security/ed448.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/secret.h>
 
@@ -474,8 +472,7 @@ static GCERT_Result check(const GCERT_X509 * cert, const GCERT_CmsSigAlg * alg,
               alg->salt_len)
         : gsec_rsa_pkcs1_v15_verify_digest(hash, cert->n, cert->n_len, cert->e,
               cert->e_len, digest, digest_len, sig, sig_len);
-  } else if (cert->key == GCERT_X509_P256 || cert->key == GCERT_X509_P384 ||
-      cert->key == GCERT_X509_P521) {
+  } else if (x509_is_ecdsa_key(cert->key)) {
     unsigned char raw[132];
     const unsigned char * rs = NULL;
     size_t rs_len = 0;
@@ -486,16 +483,18 @@ static GCERT_Result check(const GCERT_X509 * cert, const GCERT_CmsSigAlg * alg,
     if (x509_sig_bits(cert->key, sig, sig_len, &rs, &rs_len, raw) != GCERT_OK) {
       return GCERT_ERR_MISMATCH;
     }
-    made = cert->key == GCERT_X509_P256
-        ? gsec_ecdsa_p256_verify_digest(cert->point, digest, digest_len, rs)
-        : cert->key == GCERT_X509_P384
-        ? gsec_ecdsa_p384_verify_digest(cert->point, digest, digest_len, rs)
-        : gsec_ecdsa_p521_verify_digest(cert->point, digest, digest_len, rs);
+    made = x509_ecdsa_verify_digest(cert->key, cert->point, digest,
+        digest_len, rs);
   } else if (cert->key == GCERT_X509_ED25519) {
     if (sig_len != 64u) {
       return GCERT_ERR_MISMATCH;
     }
     made = gsec_ed25519_verify(cert->point, msg, msg_len, sig);
+  } else if (cert->key == GCERT_X509_ED448) {
+    if (sig_len != GSEC_ED448_SIG_LEN) {
+      return GCERT_ERR_MISMATCH;
+    }
+    made = gsec_ed448_verify(cert->point, msg, msg_len, sig);
   } else {
     const GCERT_PqSig * pq = gcert_pqsig_by_kind(cert->key);
     if (pq == NULL) {
@@ -518,8 +517,7 @@ static GCERT_Result check(const GCERT_X509 * cert, const GCERT_CmsSigAlg * alg,
 /* Whether the certificate's key is of the kind the algorithm names. */
 static int key_fits(uint32_t algorithm, uint32_t key) {
   if (algorithm == GCERT_X509_ECDSA) {
-    return key == GCERT_X509_P256 || key == GCERT_X509_P384 ||
-        key == GCERT_X509_P521;
+    return x509_is_ecdsa_key(key);
   }
   return algorithm == key ||
       (algorithm == GCERT_X509_RSA && key == GCERT_X509_RSA_PSS);
@@ -725,7 +723,8 @@ static GCERT_Result examine(const GCERT_CmsSignedData * data,
     report->problems |= GCERT_CMS_PROBLEM_DIGEST_UNSUPPORTED;
   }
   if (known && ((alg.hash != 0 && hash != 0 && alg.hash != hash) ||
-          (alg.key == GCERT_X509_ED25519 && hash != GSEC_RSA_SHA512))) {
+          (alg.key == GCERT_X509_ED25519 && hash != GSEC_RSA_SHA512) ||
+          (alg.key == GCERT_X509_ED448 && hash != GSEC_RSA_SHAKE256))) {
     report->problems |= GCERT_CMS_PROBLEM_ALGORITHM_MISMATCH;
   }
   if (hash == GSEC_RSA_MD5 || hash == GSEC_RSA_SHA1) {

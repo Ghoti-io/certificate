@@ -1513,7 +1513,9 @@ The refused code points fall in three groups:
 - **SHA-224** (0x0301, 0x0302, 0x0303) and **DSA** (0x0402, 0x0502, 0x0602),
   because no TLS profile this library serves allows them; RFC 8446 section
   4.2.3 does not define them.
-- **Ed448**, because this library does not read the key.
+- **Ed448**, because the scheme table has no row for it: an Ed448 certificate
+  key is read and verifies certificates, lists, responses and CMS (see
+  "Brainpool and Ed448"), and no handshake.
 
 The TLS 1.2 functions also refuse the three ML-DSA code points:
 draft-ietf-tls-mldsa defines them for TLS 1.3 alone.
@@ -1529,7 +1531,7 @@ One table (`src/x509/signed.c`) reads them: RSASSA-PKCS1-v1_5 with MD5,
 SHA-1, SHA-224 to SHA-512 (RFC 4055) and SHA3-224 to SHA3-512 (RFC 9688), the
 NULL parameters required; ECDSA with SHA-224 to SHA-512, SHA-3, SHAKE128 and
 SHAKE256; id-RSASSA-PSS-SHAKE128 and -SHAKE256 (RFC 8692), without
-parameters; id-RSASSA-PSS with its parameters (below); Ed25519, ML-DSA and
+parameters; id-RSASSA-PSS with its parameters (below); Ed25519, Ed448, ML-DSA and
 SLH-DSA. The two PSS-SHAKE identifiers are
 read as a signature's algorithm only, under an rsaEncryption key: a public or
 private key that is itself under id-RSASSA-PSS-SHAKE128 or -SHAKE256 (RFC
@@ -1698,7 +1700,7 @@ non-negative INTEGER, is `GCERT_ERR_CORRUPT`; more than two primes is
 `GCERT_ERR_UNSUPPORTED`. A key that leaves CRT values off the end, or writes
 one as zero, is a key without them and signs with `d`.
 
-X25519, X448 and Ed448 keys are `GCERT_ERR_UNSUPPORTED` with or without one.
+X25519, X448 and Ed448 private keys are `GCERT_ERR_UNSUPPORTED` with or without one.
 
 ### Elliptic curves
 
@@ -1736,6 +1738,31 @@ PKCS#12 keys, issuing and TLS signing. The primitives are `security`'s.
 - **Sizes.** A parsed ECDSA signature is r then s at 66 bytes each, whichever
   curve made it (`ecdsa_raw`). A DER signature on P-521 is at most 139 bytes,
   past the short form of a length; `gcert_key_signature_max` gives the bound.
+
+### Brainpool and Ed448
+
+brainpoolP256r1, P384r1 and P512r1 (RFC 5639; the named-curve identifiers of
+RFC 5480) and Ed448 (RFC 8410, RFC 8032) are verified wherever a signature
+is: certificates and paths, CRLs, OCSP responses, CMS SignedData and
+time-stamp tokens. No private key of these kinds is loaded, nothing is signed
+or issued with one, and they are not CMS recipients.
+
+- A Brainpool key is an uncompressed point under id-ecPublicKey. Its
+  signatures use the same ECDSA identifiers as the NIST curves, and any hash
+  those allow. The twisted curves (brainpoolP256t1 and the rest) are not read.
+- An Ed448 key is 57 octets and a signature 114, pure Ed448 with the empty
+  context, the parameters absent.
+- In CMS, Ed448 goes with SHAKE256 and a 512-bit output (RFC 8419), named
+  id-shake256 or id-shake256-len with 512. RFC 8419 gives the second for a
+  signer with signed attributes and the first for one without; OpenSSL writes
+  the first for both, and either is read in either place.
+- **What changes for a TLS stack.** No signature scheme of this library fits
+  these keys, under either TLS reading, so no handshake is signed with one.
+  `gcert_chain_build` and `gcert_x509_path` do accept certificates signed with
+  them, with no option to turn on, as they do for P-521. A TLS stack that
+  checks each certificate's signature against its offered schemes refuses
+  what it has no scheme for; one that takes the path verdict alone accepts
+  such a chain.
 
 ### ML-DSA
 
@@ -1948,7 +1975,7 @@ defaults whether written or not.
 
 **Algorithms that disagree fail.** A signature algorithm that names a digest
 must name digestAlgorithm's (RFC 5754, RFC 9688, RFC 8702), an RSASSA-PSS
-hash likewise (RFC 4056), and Ed25519 requires SHA-512 (RFC 8419). For ML-DSA and SLH-DSA with
+hash likewise (RFC 4056), and Ed25519 requires SHA-512 and Ed448 SHAKE256 (RFC 8419). For ML-DSA and SLH-DSA with
 signed attributes, a digest shorter than the key's level is reported as a
 weakness, not refused: RFC 9882 lets a verifier choose.
 
@@ -1982,7 +2009,7 @@ sends, out of order or with any BER length or string form, and those are what
 would be passed off.
 
 **Not supported**, and reported so: DSA,
-Ed448, and RSA over 4096 bits. Countersignatures are listed as unsigned
+and RSA over 4096 bits. Countersignatures are listed as unsigned
 attributes and not verified. A time-stamp token is found
 (`gcert_cms_signature_timestamp_next`) and verified only when asked (see
 "RFC 3161 time-stamps"); the Adobe
