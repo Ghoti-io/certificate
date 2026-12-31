@@ -1170,6 +1170,7 @@ check-oracle: $(APP_DIR)/examples/cms$(EXE_EXTENSION) $(APP_DIR)/examples/x509$(
 		$(APP_DIR)/examples/issue$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/revoke$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/envelope$(EXE_EXTENSION) \
+		$(APP_DIR)/examples/timestamp$(EXE_EXTENSION) \
 		$(APP_DIR)/testCrl$(EXE_EXTENSION) ## Fail if OpenSSL and this library disagree
 	@GHOTI_ORACLE_REQUIRED=1 	GCERT_CMS_BIN="$(APP_DIR)/examples/cms$(EXE_EXTENSION)" \
 		GCERT_ENVELOPE_BIN="$(APP_DIR)/examples/envelope$(EXE_EXTENSION)" \
