@@ -1740,7 +1740,10 @@ static GCERT_Result past_statement(Ctx * c, size_t i, Items * items, const CertS
  * responder answers for a serial number never issued (RFC 6960 2.2), which no
  * list's silence says anything of. */
 static int lifted(const Item * it, int64_t released) {
-  return it->r.reason_code == 6 && it->r.revoked_at != 0 && released > it->r.this_update;
+  /* The times an item reports are those of what expires first; a list read
+   * with its delta says the hold as of the later of the two. */
+  const int64_t said = it->issued > it->r.this_update ? it->issued : it->r.this_update;
+  return it->r.reason_code == 6 && it->r.revoked_at != 0 && released > said;
 }
 
 /* Does the failure of @p a say more than that of @p b? Read at an instant

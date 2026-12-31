@@ -919,10 +919,17 @@ them over subsets and orders of fixtures.
    Each list and response is read by itself as of its own thisUpdate: stale,
    superseded or a delta without its complete list makes no difference. Its
    scope, signature, signer and the signer's own status are what they are for
-   any list. *What does it call good?* That needs a list or response in force
+   any list. A response whose entries for the certificate contradict each
+   other calls it nothing, and still states a revocation in effect by the
+   instant. The one exception is a delta under a negative `use_deltas`: the
+   caller has said not to read it, so what only a delta states is not seen.
+   *What does it call good?* That needs a list or response in force
    at the instant or issued after it, and everything below. The one revocation
    that ends is a certificateHold, when something issued after it, and no
-   later than the instant, calls the certificate good. A release known only
+   later than the instant, calls the certificate good. A hold is said as of
+   the latest of the list that states it and the deltas of that list that do
+   not lift it (a delta lists only what changed since its base), whichever of
+   the two expires first. A release known only
    from after the instant does not say the hold had ended by then, so the hold
    stands. A hold dated 1970-01-01 is how a responder answers for a serial
    number never issued (RFC 6960 2.2), and no release is read for it.
@@ -948,7 +955,10 @@ them over subsets and orders of fixtures.
    which RFC 6960 4.4.5 lets a response carry as a singleExtension), and the
    earlier of it and the revocation date is when the certificate stopped
    standing, since a CA that records one is saying the key was gone by then.
-   EN 319 102-1's step does not look at it.
+   EN 319 102-1's step does not look at it. An invalidityDate that cannot be
+   read is passed over in both: the revocation date stands, and where that is
+   after the instant the item gives no good, since the date passed over may
+   have been before it.
 
 And the choices the specifications leave:
 

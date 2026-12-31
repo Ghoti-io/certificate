@@ -743,6 +743,28 @@ std::vector<Named> goods() {
   };
 }
 
+/* A CRL entry revoking the leaf with an invalidityDate that is no time. */
+crlb::Entry unreadable_since(int64_t revoked) {
+  crlb::Entry e = entry(revoked, 1);
+  e.extra = {pki::extension(Bytes{0x55, 0x1d, 0x18}, false, Bytes{0x05, 0x00})};
+  return e;
+}
+
+/* One response with two entries for the leaf, issued at @p issued: the first
+ * revoked at @p first, the second at @p second, or good when that is 0. */
+ocspb::Response twice(int64_t issued, int64_t first, int first_reason, int64_t second,
+    int second_reason) {
+  ocspb::Response r = revoked_answer(issued, first, first_reason);
+  r.singles.push_back(r.singles[0]);
+  if (second == 0) {
+    r.singles[1].status = GCERT_OCSP_GOOD;
+  } else {
+    r.singles[1].revoked_at = second;
+  }
+  r.singles[1].reason = second_reason;
+  return r;
+}
+
 /* Evidence that states the leaf revoked at or before the instant. */
 std::vector<Named> revocations() {
   ocspb::Response inval = revoked_answer(kNow - 3600, kAt + kDay, 1);
@@ -776,6 +798,11 @@ std::vector<Named> revocations() {
       {"invalidity, response", ocsp(inval)},
       {"listed after", crl(ca_list(kNow - 1800, {entry(kAt - kDay)}))},
       {"never issued", ocsp(revoked_answer(kAt - 3600, 0, 6))},
+      {"entry with no readable invalidityDate",
+          crl(ca_list(kNow - 3600, {unreadable_since(kAt - 4 * kDay)}))},
+      {"answered twice over",
+          ocsp(twice(kNow - 3600, kAt - 4 * kDay, 1, kAt - 3 * kDay, 1))},
+      {"answered revoked and good", ocsp(twice(kNow - 3600, kAt - 4 * kDay, 1, 0, -1))},
   };
 }
 
@@ -1412,6 +1439,137 @@ TEST(RevPast, AnUnreadableExpiredCertsOnCrlIsNotACorruptList) {
     EXPECT_EQ(out.status,
         critical ? GCERT_REVOCATION_UNUSABLE : GCERT_REVOCATION_GOOD);
   }
+}
+
+TEST(RevPast, AResponseThatContradictsItselfStillRevokes) {
+  const int64_t since = kAt - 4 * kDay;
+  struct {
+    const char * name;
+    ocspb::Response r;
+  } cases[] = {
+      {"revoked twice", twice(kNow - 3600, since, 1, kAt - 3 * kDay, 1)},
+      {"revoked twice, the other way", twice(kNow - 3600, kAt - 3 * kDay, 1, since, 1)},
+      {"revoked and good", twice(kNow - 3600, since, 1, 0, -1)},
+      {"revoked before and after", twice(kNow - 3600, kAt + kDay, 1, since, 1)},
+      {"held and revoked", twice(kNow - 3600, since - 60, 6, since, 1)},
+  };
+  for (const auto & c : cases) {
+    SCOPED_TRACE(c.name);
+    Past r;
+    r.with(crl(lasting(kAt - 5 * kDay, kAt + 35 * kDay)));
+    r.with(ocsp(c.r));
+    const GCERT_RevocationOutcome o = r.leaf();
+    EXPECT_STATUS(o, GCERT_OUTCOME_REVOKED);
+    EXPECT_EQ(o.revoked_at, since);
+  }
+  /* A hold beside a revocation that is none is not what is taken: nothing
+   * lifts the other. */
+  Past h;
+  h.with(ocsp(twice(kAt - 2 * kDay, since - 60, 6, since, -1)));
+  h.with(ocsp(response(ca_cert(), leaf_cert(), kAt - 60)));
+  EXPECT_STATUS(h.leaf(), GCERT_OUTCOME_REVOKED);
+  /* Nothing in effect by the instant: the response says nothing. */
+  Past s;
+  s.with(ocsp(twice(kNow - 3600, kAt + kDay, 1, 0, -1)));
+  EXPECT_UNCHECKED(s.leaf(), GCERT_REVOCATION_CONFLICT);
+}
+
+TEST(RevPast, AnUnreadableDateOnAListKeepsItsRevocations) {
+  Past r;
+  r.with(crl(lasting(kAt - 5 * kDay, kAt + 35 * kDay)));
+  r.with(crl(ca_list(kNow - 3600, {unreadable_since(kAt - 4 * kDay)})));
+  EXPECT_STATUS(r.leaf(), GCERT_OUTCOME_REVOKED);
+  /* After the instant, the date that was not read may have been before it. */
+  Past s;
+  s.with(crl(ca_list(kNow - 3600, {unreadable_since(kAt + kDay)})));
+  EXPECT_UNCHECKED(s.leaf(), GCERT_REVOCATION_MALFORMED);
+}
+
+/* A negative use_deltas means deltas are not read, here as anywhere. */
+TEST(RevPast, WhatOnlyADeltaStatesIsNotSeenWhenDeltasAreNotRead) {
+  Past r;
+  r.with(crl(base(kAt - 5 * kDay, kAt + 5 * kDay)));
+  r.with(crl(delta(kAt - 3600, kAt + kDay, {entry(kAt - 4 * kDay, 1)})));
+  EXPECT_STATUS(r.leaf(), GCERT_OUTCOME_REVOKED);
+  r.policy.use_deltas = -1;
+  EXPECT_STATUS(r.leaf(), GCERT_OUTCOME_GOOD);
+}
+
+/* A hold stands unless something issued after everything that says the
+ * certificate is held, and by the instant, calls it good: whichever of a list
+ * and its delta expires first, and whether or not either is still in force. */
+TEST(RevPast, AHoldIsSaidAsOfTheLaterOfAListAndItsDelta) {
+  const int64_t held = kAt - 6 * kDay;
+  struct Hold {
+    std::string name;
+    std::vector<Ev> ev;
+    int64_t said;
+  };
+  std::vector<Hold> holds = {
+      {"list", {crl(base(kAt - 5 * kDay, kAt + 20 * kDay, {entry(held, 6)}))}, kAt - 5 * kDay},
+      {"response", {ocsp(revoked_answer(kAt - 5 * kDay, held, 6))}, kAt - 5 * kDay},
+      {"on the delta",
+          {crl(base(kAt - 5 * kDay, kAt + 20 * kDay)),
+              crl(delta(kAt - 7200, kAt + 22 * 3600, {entry(held, 6)}))},
+          kAt - 7200},
+  };
+  /* The list expiring before the delta, after it, and both over before the
+   * instant. */
+  const int64_t ends[][2] = {{kAt + 3600, kAt + 22 * 3600}, {kAt + kDay, kAt + 5 * kDay},
+      {kAt + 20 * kDay, kAt + 5 * kDay}, {kAt - kDay, kAt - 3600}};
+  for (const auto & e : ends) {
+    holds.push_back({"list, then a delta: " + std::to_string((e[0] - kAt) / 3600) + " "
+            + std::to_string((e[1] - kAt) / 3600),
+        {crl(base(kAt - 5 * kDay, e[0], {entry(held, 6)})), crl(delta(kAt - 7200, e[1]))},
+        kAt - 7200});
+  }
+  struct Release {
+    Ev ev;
+    int64_t issued;
+  };
+  ocspb::Response early = response(ca_cert(), leaf_cert(), kAt - 3 * kDay);
+  early.singles[0].next_update = kAt + 30 * kDay;
+  const std::vector<Release> releases = {
+      {ocsp(early), kAt - 3 * kDay},
+      {ocsp(response(ca_cert(), leaf_cert(), kAt - 60)), kAt - 60},
+  };
+  for (const Hold & h : holds) {
+    for (unsigned mask = 0; mask < (1u << releases.size()); mask++) {
+      std::vector<const Ev *> set;
+      for (const Ev & e : h.ev) {
+        set.push_back(&e);
+      }
+      bool released = false;
+      for (size_t i = 0; i < releases.size(); i++) {
+        if (mask & (1u << i)) {
+          set.push_back(&releases[i].ev);
+          released = released || releases[i].issued > h.said;
+        }
+      }
+      for (const std::vector<size_t> & order : orderings(set.size())) {
+        Past r;
+        for (size_t i : order) {
+          r.with(*set[i]);
+        }
+        const GCERT_RevocationOutcome o = r.leaf();
+        SCOPED_TRACE(h.name + " releases " + std::to_string(mask));
+        EXPECT_STATUS(o, released ? GCERT_OUTCOME_GOOD : GCERT_OUTCOME_REVOKED);
+        /* Nor does any budget lift it. */
+        for (uint32_t max = 1; !released && max <= 16; max++) {
+          r.max_checks = max;
+          EXPECT_NE(r.leaf().status, GCERT_OUTCOME_GOOD) << max;
+        }
+      }
+    }
+  }
+  /* A delta nobody vouches for holds nothing. */
+  crlb::Crl forged = delta(kAt - 7200, kAt + 22 * 3600);
+  forged.signer = kStrangerKey;
+  Past r;
+  r.with(crl(base(kAt - 5 * kDay, kAt + 20 * kDay, {entry(held, 6)})));
+  r.with(crl(forged));
+  r.with(releases[0].ev);
+  EXPECT_STATUS(r.leaf(), GCERT_OUTCOME_GOOD);
 }
 
 } /* namespace */

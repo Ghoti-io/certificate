@@ -129,7 +129,8 @@ typedef struct GCERT_RevocationPolicy {
   /**
    * Whether ::gcert_crl_check applies delta CRLs (RFC 5280's use-deltas):
    * 0 (the default) or positive, it does; negative, it ignores them and
-   * judges by complete lists alone.
+   * judges by complete lists alone. That holds in a check of a past instant
+   * too: a revocation or a hold that only a delta states is then not seen.
    */
   int use_deltas;
   /**

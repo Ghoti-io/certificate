@@ -269,7 +269,9 @@ typedef struct GCERT_CrlIndex GCERT_CrlIndex;
  * 5.3 defines are read whether or not they are critical: reasonCode (an
  * ENUMERATED, 0 to 10 except 7), invalidityDate (a GeneralizedTime) and
  * certificateIssuer (a GeneralNames, by the rules above
- * ::gcert_x509_aia_next). More than ::GCERT_CRL_ENTRY_EXTENSIONS_MAX
+ * ::gcert_x509_aia_next). An invalidityDate that is no GeneralizedTime does
+ * not fail the list: its entry revokes from its revocationDate, and a check
+ * of a past instant before that date takes no good from the list. More than ::GCERT_CRL_ENTRY_EXTENSIONS_MAX
  * extensions in one entry is ::GCERT_ERR_LIMIT; any entry extension in a v1
  * list (one without a version) is ::GCERT_ERR_CORRUPT (RFC 5280 5.1.2.1). A
  * critical flag that is an explicit BOOLEAN FALSE is read as not critical,

@@ -172,6 +172,7 @@ static int same_tbs(const GCERT_X509 * a, const GCERT_X509 * b);
  * `unused`, names no reason, so a list need not cover it. */
 #define ALL_REASONS 0x1feu
 #define REASON_REMOVE_FROM_CRL 8
+#define REASON_CERTIFICATE_HOLD 6
 
 /* The reasons a list can fail for, least telling first. When no list
  * decides, the answer is the most telling reason any list failed for, which
@@ -430,6 +431,9 @@ typedef struct Gather {
   int has_later;
   GCERT_CrlEntry later;
   int64_t said;
+  /* The latest delta of a list read by itself that leaves the list's hold on
+   * the certificate standing: the hold is lifted only after that. */
+  int64_t held;
 } Gather;
 
 static int same_bytes(const unsigned char * a, size_t a_len, const unsigned char * b,
@@ -1902,6 +1906,11 @@ static void consider_list(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * i
   /* 9. The status. Every step before it passed: the list, and its delta,
    * decide. */
   hit = revoking_entry(&look, d != NULL ? &dlook : NULL);
+  /* A later revocation's date that cannot be read may be an earlier one. */
+  if (hit != NULL && !weak && hit->invalidity_unreadable && only_later(c, cert, hit)) {
+    failed(g, GCERT_REVOCATION_MALFORMED, l, &c->p, NULL, 0);
+    return;
+  }
   /* A revocation dated after the instant asked about is a statement that the
    * certificate stood then, and from here is read as one: it passes what a
    * good answer passes or the list gives no answer. From what may only revoke
@@ -2115,6 +2124,36 @@ static void consider_delta(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * 
   revoke(c, g, i, depth, &look.entry, 0, 1, l, NULL, floor);
 }
 
+/* A delta of @p l that does not name @p cert says that, as of its own time,
+ * nothing about it has changed: a hold @p l states stands then too, whether or
+ * not the two are still in force at any instant they are read at. One whose
+ * signature there is no verification left for is taken at its word, which can
+ * only keep the hold. */
+static void held_by_deltas(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * issuer,
+    int depth, const Point * at, const GCERT_Crl * l, Gather * g) {
+  size_t k;
+  for (k = 0; k < c->count && c->error == GCERT_OK; k++) {
+    const size_t j = c->rows[k].i;
+    const GCERT_Crl * d = c->crls[j].crl;
+    const GCERT_X509 * signer = NULL;
+    long pool_at = -1;
+    GCERT_RevocationReason why;
+    GCERT_CrlLookup look;
+
+    if (!d->delta || d->this_update <= g->held || !delta_fits(d, l) ||
+        in_scope(c, cert, at, j, g) == 0 || crl_strength(d, &c->p) == SIG_BROKEN) {
+      continue;
+    }
+    why = find_signer(c, j, cert, at->dp.crl_issuer != NULL, issuer, depth, 0, g, &signer,
+        &pool_at);
+    if (c->error == GCERT_OK &&
+        (why == GCERT_REVOCATION_NONE || c->memo[j].signer_refused) &&
+        readable(c, j, cert, &look) && !look.found) {
+      g->held = d->this_update;
+    }
+  }
+}
+
 /* Does candidate @p i, complete or delta, state that @p cert is revoked? Asked
  * by a check of a past instant of each list by itself (GCERT_RevHook::collect):
  * what a list states does not depend on whether it was still in force, on a
@@ -2154,6 +2193,9 @@ static void consider_statement(Ctx * c, const GCERT_X509 * cert, const GCERT_X50
     return;
   }
   revoke(c, g, i, depth, &look.entry, 0, l->delta, l, NULL, floor);
+  if (!l->delta && look.entry.reason_code == REASON_CERTIFICATE_HOLD) {
+    held_by_deltas(c, cert, issuer, depth, at, l, g);
+  }
 }
 
 static void points_free(Ctx * c, Point * points, size_t n) {
@@ -2248,6 +2290,7 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
   g.fail = GCERT_REVOCATION_NONE;
   g.floor = INT64_MAX;
   g.said = INT64_MAX;
+  g.held = INT64_MIN;
   c->error = points_of(c, cert, &g, &points, &npoints);
   if (c->error == GCERT_OK && c->count != 0) {
     late = (const Row **)c->alloc->calloc_fn(c->alloc->ctx, c->count, sizeof *late);
@@ -2331,6 +2374,9 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
     out->this_update = g.this_update;
     out->next_update = g.next_update;
     out->expires = g.expires;
+    if (about_subject(c->hook, cert) && c->hook->issued != NULL) {
+      *c->hook->issued = g.held;
+    }
     return c->error;
   }
   if (g.mask == ALL_REASONS) {
@@ -3132,10 +3178,30 @@ static GCERT_Result choose_signer(const GCERT_Ocsp * ocsp, const GCERT_X509 * is
  * @p answer when *why is GCERT_REVOCATION_NONE; otherwise why there is none.
  * It looks at no signature, so that a check can know what a response would say
  * before it spends one on it. */
+/* Of two revocations one response states for a certificate, is @p a the one
+ * that says more? One that is no hold, then the earlier date, then the lesser
+ * reason: whatever the order of the entries. */
+static int says_more(const GCERT_Ocsp_Single * a, const GCERT_Ocsp_Single * b) {
+  const int ha = a->reason_code == REASON_CERTIFICATE_HOLD;
+  const int hb = b->reason_code == REASON_CERTIFICATE_HOLD;
+  const int pa = gcert_crl_reason_permanent(a->reason_code);
+  const int pb = gcert_crl_reason_permanent(b->reason_code);
+  if (ha != hb) {
+    return hb;
+  }
+  if (pa != pb) {
+    return pa;
+  }
+  if (a->revoked_at != b->revoked_at) {
+    return a->revoked_at < b->revoked_at;
+  }
+  return a->reason_code < b->reason_code;
+}
+
 static GCERT_Result find_answer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
     const GCERT_X509 * cert, uint32_t max_singles, GCERT_Ocsp_Single * answer,
     GCERT_RevocationReason * why, int * keeps, int64_t * since, int64_t * invalidity,
-    int * bad_date) {
+    int * bad_date, const int64_t * at, int64_t skew) {
   const unsigned char * names[2];
   size_t name_lens[2];
   size_t name_count;
@@ -3143,6 +3209,9 @@ static GCERT_Result find_answer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issu
   unsigned char key_hash[4][64];
   int found = 0;
   int conflict = 0;
+  GCERT_Ocsp_Single stated;   /* of the entries, a revocation in effect at *at */
+  int have_stated = 0;
+  int64_t latest = INT64_MIN; /* the latest thisUpdate of any entry */
   uint32_t walked = 0;
   const unsigned char * rp;
   size_t rleft;
@@ -3232,6 +3301,21 @@ static GCERT_Result find_answer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issu
         *invalidity = date;
       }
     }
+    if (e.single.this_update > latest) {
+      latest = e.single.this_update;
+    }
+    if (at != NULL && e.single.status == GCERT_OCSP_REVOKED) {
+      int64_t date = 0;
+      if (e.extensions == NULL ||
+          gcert_ocsp_invalidity_date(e.extensions, e.extensions_len, &date) <= 0) {
+        date = 0;
+      }
+      if (gcert_revocation_by(e.single.revoked_at, date, *at, skew) &&
+          (!have_stated || says_more(&e.single, &stated))) {
+        stated = e.single;
+        have_stated = 1;
+      }
+    }
     if (!found) {
       *answer = e.single;
       found = 1;
@@ -3258,6 +3342,18 @@ static GCERT_Result find_answer(const GCERT_Ocsp * ocsp, const GCERT_X509 * issu
   /* Agreeing entries merged from different SingleResponses can end before
    * they begin, an order gcert_ocsp_entry_next refuses within one entry. */
   if (conflict || (found && answer->have_next_update && answer->next_update < answer->this_update)) {
+    /* A check of a past instant takes a revocation that stood then from a
+     * response that contradicts itself: believing it can only refuse. */
+    if (have_stated) {
+      *answer = stated;
+      answer->this_update = latest;
+      if (answer->next_update < latest) {
+        answer->have_next_update = 0;
+      }
+      *why = GCERT_REVOCATION_NONE;
+      return GCERT_OK;
+    }
+    answer->this_update = latest;
     *why = GCERT_REVOCATION_CONFLICT;
     return GCERT_OK;
   }
@@ -3275,13 +3371,15 @@ int gcert_ocsp_answer_time(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
   GCERT_RevocationReason why;
   if (issuer->key_bits == NULL || issuer->subject == NULL || cert->serial == NULL ||
       !issued_by(cert, issuer) ||
-      find_answer(ocsp, issuer, cert, max_singles, &answer, &why, NULL, NULL, NULL, NULL) != GCERT_OK) {
+      find_answer(ocsp, issuer, cert, max_singles, &answer, &why, NULL, NULL, NULL, NULL,
+          NULL, 0) != GCERT_OK) {
     return 0;
   }
   if (why == GCERT_REVOCATION_UNKNOWN_CERT) {
     return -1;
   }
-  if (why != GCERT_REVOCATION_NONE) {
+  /* Entries that disagree are still dated: the latest of them. */
+  if (why != GCERT_REVOCATION_NONE && why != GCERT_REVOCATION_CONFLICT) {
     return 0;
   }
   *this_update = answer.this_update;
@@ -3413,7 +3511,8 @@ GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * i
     return GCERT_OK;
   }
   found = find_answer(ocsp, issuer, cert, lim.max_ocsp_singles, &answer, &says, &keeps,
-      &since, &invalidity, &bad_date);
+      &since, &invalidity, &bad_date,
+      hook != NULL && hook->at != 0 && hook->subject == cert ? &hook->at : NULL, p.clock_skew);
   if (found == GCERT_OK && says == GCERT_REVOCATION_NONE &&
       answer.status == GCERT_OCSP_REVOKED) {
     later_answer = about_subject(hook, cert) &&

@@ -631,7 +631,10 @@ static GCERT_Result entry_extensions(const GCERT_Der * seq, GCERT_CrlEntry * out
       if (whole(value.value, value.value_len, &inner) != GCERT_OK ||
           !gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 0, 24) ||
           gcert_der_time(&inner, &out->invalidity_date) != GCERT_OK) {
-        return GCERT_ERR_CORRUPT;
+        /* The entry still revokes, as an OCSP answer with such a date does:
+         * refusing the list would lose every revocation on it. */
+        out->invalidity_date = 0;
+        out->invalidity_unreadable = 1;
       }
     } else if (gcert_der_oid_is(&oid, OID_CERT_ISSUER, sizeof OID_CERT_ISSUER)) {
       if (whole(value.value, value.value_len, &inner) != GCERT_OK ||

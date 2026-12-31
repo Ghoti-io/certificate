@@ -60,6 +60,7 @@ typedef struct GCERT_CrlEntry {
    * certificateHold is among them, alone or beside others. */
   int permanent;
   size_t at;                      /* its offset in GCERT_Crl::revoked */
+  int invalidity_unreadable;      /* an invalidityDate that is no GeneralizedTime */
 } GCERT_CrlEntry;
 
 /* One step of the walk. *cursor starts at 0; *carry and *carry_len hold the

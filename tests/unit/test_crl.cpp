@@ -430,7 +430,14 @@ TEST(CrlEntries, TheEntryRules) {
   crlb::Entry utc = crlb::entry(5);
   utc.extra = {pki::extension(Bytes{0x55, 0x1d, 0x18}, false, pki::utc_time(kNow))};
   c.entries = {utc};
-  EXPECT_EQ(index_of(crlb::build(c)), GCERT_ERR_CORRUPT);
+  /* One that is not does not cost the list: the entry revokes. */
+  EXPECT_EQ(index_of(crlb::build(c)), GCERT_OK);
+  {
+    Bytes der = crlb::build(c);
+    const unsigned char five = 5;
+    ASSERT_EQ(parse(der, &crl), GCERT_OK);
+    EXPECT_EQ(gcert_crl_contains(&crl, &five, 1), GCERT_OK);
+  }
   /* A serial written with a needless leading zero. */
   crlb::Entry padded;
   padded.serial = Bytes{0x00, 0x05};
