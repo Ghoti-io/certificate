@@ -1430,7 +1430,8 @@ TEST(RevPast, AnUnreadableExpiredCertsOnCrlIsNotACorruptList) {
     GCERT_Crl parsed;
     ASSERT_EQ(gcert_crl_parse(der.data(), der.size(), nullptr, &parsed), GCERT_OK) << critical;
     EXPECT_EQ(parsed.expired_certs_set, 0);
-    const GCERT_X509 leaf_x = x509(leaf_cert());
+    const Bytes leaf_der = leaf_cert();
+    const GCERT_X509 leaf_x = x509(leaf_der);
     const Bytes ca_der = ca_cert();
     const GCERT_X509 ca_x = x509(ca_der);
     const GCERT_CrlCandidate cand = {&parsed, nullptr};
