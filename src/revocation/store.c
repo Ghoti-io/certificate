@@ -933,6 +933,7 @@ void gcert_revocation_limits(const GCERT_Limits * in, GCERT_Limits * out) {
   TAKE(max_crl_entries);
   TAKE(max_store_bytes);
   TAKE(max_store_entries);
+  TAKE(max_crl_weak_work);
 #undef TAKE
 }
 

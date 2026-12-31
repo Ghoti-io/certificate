@@ -301,6 +301,234 @@ TEST(WeakSignature, TheRespondersOwnListIsHeldToTheSamePolicy) {
   EXPECT_GOOD(ocsp("good", "delegated-good-checked", 1, nullptr, "list-sha1"));
 }
 
+/* --- The bound on reading weak lists ------------------------------------- */
+
+namespace {
+
+/* A list of the fixtures, or with @p forged one whose signature does not
+ * verify. */
+struct Held {
+  const char * name;
+  bool forged;
+};
+
+struct Bounded {
+  GCERT_Result result;
+  Verdict v;
+};
+
+/* @p with_signer: the CA's second key is in the pool. */
+Bounded bounded(const char * cert, const std::vector<Held> & names, uint32_t work,
+    bool with_signer = false) {
+  Cert ca("ca");
+  Cert signer("signer");
+  Cert c(cert);
+  std::vector<std::unique_ptr<Bytes>> der;
+  std::vector<std::unique_ptr<GCERT_Crl>> parsed;
+  std::vector<GCERT_CrlCandidate> cands;
+  for (const Held & h : names) {
+    der.emplace_back(new Bytes(load(std::string(h.name) + ".crl")));
+    if (h.forged) {
+      der.back()->back() ^= 1;
+    }
+    parsed.emplace_back(new GCERT_Crl);
+    EXPECT_EQ(gcert_crl_parse(der.back()->data(), der.back()->size(), nullptr,
+                  parsed.back().get()),
+        GCERT_OK)
+        << h.name;
+    cands.push_back({parsed.back().get(), nullptr});
+  }
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.max_crl_weak_work = work;
+  GCERT_CrlOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.limits = &limits;
+  const void * pool[1] = {signer.der.data()};
+  const size_t pool_lens[1] = {signer.der.size()};
+  if (with_signer) {
+    opt.anchor = ca.der.data();
+    opt.anchor_len = ca.der.size();
+    opt.pool = pool;
+    opt.pool_lens = pool_lens;
+    opt.pool_count = 1;
+  }
+  GCERT_Revocation out;
+  const GCERT_Result r =
+      gcert_crl_check(&c.x, &ca.x, cands.data(), cands.size(), &opt, kNow, &out);
+  return {r, verdict(out)};
+}
+
+void expect_refused(const Bounded & b) {
+  EXPECT_EQ(b.result, GCERT_ERR_LIMIT);
+  EXPECT_EQ(b.v.status, GCERT_REVOCATION_UNUSABLE);
+  EXPECT_EQ(b.v.reason, GCERT_REVOCATION_LIMIT);
+}
+
+void expect_answer(const Bounded & b, GCERT_RevocationStatus status) {
+  EXPECT_EQ(b.result, GCERT_OK);
+  EXPECT_EQ(b.v.status, status) << "reason " << b.v.reason;
+}
+
+/* The later of the two is dated ahead and says nothing yet; the earlier,
+ * stale, revokes `bad` for good. */
+const Held kAhead = {"future-sha1", false};
+const Held kOld = {"old-sha1", false};
+
+} /* namespace */
+
+TEST(WeakBound, AnUnreadListThatNamesTheCertificateRefusesTheCheck) {
+  expect_answer(bounded("bad", {kAhead, kOld}, 0), GCERT_REVOCATION_REVOKED);
+  expect_answer(bounded("bad", {kAhead, kOld}, 2), GCERT_REVOCATION_REVOKED);
+  /* One reading is always made, and it is the later list's. */
+  expect_refused(bounded("bad", {kAhead, kOld}, 1));
+  expect_refused(bounded("bad", {kOld, kAhead}, 1));
+  /* A strong list counts in the work: two readings of two lists. */
+  expect_answer(bounded("bad", {{"plain-sha256", false}, kAhead, kOld}, 4),
+      GCERT_REVOCATION_REVOKED);
+  expect_refused(bounded("bad", {{"plain-sha256", false}, kAhead, kOld}, 3));
+}
+
+TEST(WeakBound, ARevocationFoundWithinTheBoundIsTheAnswer) {
+  std::vector<Held> many(20, Held{"list-sha1", false});
+  const Bounded b = bounded("bad", many, 1);
+  expect_answer(b, GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(b.v.weak, 1);
+}
+
+TEST(WeakBound, ARevocationStrongListsStateNeedsNoRoom) {
+  std::vector<Held> many(20, Held{"delta-rehold-sha1", false});
+  many.push_back({"list-sha256", false});
+  const Bounded b = bounded("bad", many, 1);
+  expect_answer(b, GCERT_REVOCATION_REVOKED);
+  EXPECT_EQ(b.v.weak, 0);
+}
+
+TEST(WeakBound, AListThatChangesNothingCostsNothing) {
+  /* Ones that name nobody, beside strong lists that do not name `good`. */
+  std::vector<Held> many(20, Held{"delta-empty-sha1", false});
+  many.push_back({"list-sha256", false});
+  expect_answer(bounded("good", many, 1), GCERT_REVOCATION_GOOD);
+  /* Forged ones that name `bad`, later than the list that revokes it. */
+  std::vector<Held> forged(20, Held{"delta-rehold-sha1", true});
+  forged.push_back(kOld);
+  expect_answer(bounded("bad", forged, 1), GCERT_REVOCATION_REVOKED);
+}
+
+/* A good answer the unread lists could withdraw is not given: here they name
+ * the CA's CRL signer, not the certificate asked about. */
+TEST(WeakBound, AnUnreadListThatCouldWithdrawAGoodAnswerRefuses) {
+  const std::vector<Held> set = {{"plain-sha256", false}, {"by-signer", false},
+      {"no-signer-sha1", false}, {"no-signer-sha1", false}};
+  expect_answer(bounded("good", set, 0, true), GCERT_REVOCATION_GOOD);
+  expect_refused(bounded("good", set, 1, true));
+}
+
+/* A responder's own lists are bounded too: nothing is called good, and what
+ * the response states revoked stays so. */
+TEST(WeakBound, AResponseStatingARevocationKeepsItPastTheBound) {
+  Cert ca("ca");
+  List ahead("future-responder-sha1");
+  List old("old-no-responder-sha1");
+  const GCERT_Crl * lists[2] = {&ahead.crl, &old.crl};
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.max_crl_weak_work = 1;
+  GCERT_OcspOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.responder_crls = lists;
+  opt.responder_crl_count = 2;
+  opt.limits = &limits;
+  for (const char * which : {"good", "bad"}) {
+    SCOPED_TRACE(which);
+    const bool bad = which[0] == 'b';
+    Cert c(which);
+    Bytes der = load(bad ? "delegated-revoked-checked.ocsp" : "delegated-good-checked.ocsp");
+    GCERT_Ocsp r;
+    ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &r), GCERT_OK);
+    GCERT_Revocation out;
+    const GCERT_Result result = gcert_ocsp_check(&r, &ca.x, &c.x, kNow, &opt, &out);
+    if (bad) {
+      EXPECT_EQ(result, GCERT_OK);
+      EXPECT_EQ(out.status, GCERT_REVOCATION_REVOKED) << "reason " << out.reason;
+    } else {
+      EXPECT_EQ(result, GCERT_ERR_LIMIT);
+      EXPECT_EQ(out.status, GCERT_REVOCATION_UNUSABLE);
+      EXPECT_EQ(out.reason, GCERT_REVOCATION_LIMIT);
+      /* With room, the unread list is found to revoke the responder. */
+      limits.max_crl_weak_work = 0;
+      EXPECT_EQ(gcert_ocsp_check(&r, &ca.x, &c.x, kNow, &opt, &out), GCERT_OK);
+      EXPECT_EQ(out.reason, GCERT_REVOCATION_RESPONDER);
+      limits.max_crl_weak_work = 1;
+    }
+  }
+}
+
+/* Over random sets of the fixtures' lists, each in two orders: whatever the
+ * room, a revocation is reported as one or refused, never anything else; nothing
+ * is good that would not be with all the room; and the order chooses nothing. */
+TEST(WeakBound, NoRoomMakesAnAnswerBetter) {
+  static const char * const names[] = {"plain-sha256", "list-sha256", "hold-sha256",
+      "empty-sha256", "delta-lift-sha256", "delta-empty-sha256", "old-sha256",
+      "by-signer", "no-signer-sha256", "list-sha1", "old-sha1", "empty-sha1",
+      "newer-sha1", "delta-add-sha1", "delta-lift-sha1", "delta-hold-sha1",
+      "delta-rehold-sha1", "delta-later-sha1", "delta-empty-sha1", "no-signer-sha1",
+      "newer-hold-sha1", "delta-nine-sha1"};
+  const size_t count = sizeof names / sizeof names[0];
+  uint32_t state = 1;
+  const auto next = [&state](uint32_t below) {
+    state = state * 1103515245u + 12345u;
+    return (state >> 16) % below;
+  };
+  size_t refusals = 0;
+  for (int round = 0; round < 600; round++) {
+    std::vector<Held> set;
+    const uint32_t n = 1 + next(6);
+    for (uint32_t i = 0; i < n; i++) {
+      set.push_back({names[next(count)], next(8) == 0});
+    }
+    const bool pool = next(2) != 0;
+    const char * cert = next(2) != 0 ? "bad" : "good";
+    const Bounded all = bounded(cert, set, UINT32_MAX, pool);
+    ASSERT_EQ(all.result, GCERT_OK) << round;
+    std::vector<Held> reversed(set.rbegin(), set.rend());
+    for (uint32_t work : {1u, 2u, 4u, 8u}) {
+      SCOPED_TRACE(testing::Message() << "round " << round << " work " << work);
+      const Bounded some = bounded(cert, set, work, pool);
+      const Bounded back = bounded(cert, reversed, work, pool);
+      EXPECT_EQ(some.result, back.result);
+      EXPECT_EQ(some.v.status, back.v.status);
+      EXPECT_EQ(some.v.reason_code, back.v.reason_code);
+      EXPECT_EQ(some.v.revoked_at, back.v.revoked_at);
+      if (some.result != GCERT_OK) {
+        expect_refused(some);
+        refusals++;
+        continue;
+      }
+      EXPECT_EQ(some.v.status == GCERT_REVOCATION_REVOKED,
+          all.v.status == GCERT_REVOCATION_REVOKED);
+      if (some.v.status == GCERT_REVOCATION_GOOD) {
+        EXPECT_EQ(all.v.status, GCERT_REVOCATION_GOOD);
+      }
+      if (some.v.status == GCERT_REVOCATION_REVOKED && all.v.weak == 0) {
+        EXPECT_EQ(some.v.weak, 0);
+        EXPECT_EQ(some.v.revoked_at, all.v.revoked_at);
+        EXPECT_EQ(some.v.reason_code, all.v.reason_code);
+      }
+    }
+  }
+  /* The bound was met often enough for the above to mean something. */
+  EXPECT_GT(refusals, 20u);
+}
+
+/* The point of the bound: with thousands of each, the default stops the work
+ * long before their product. Without the bound this is an answer. */
+TEST(WeakBound, ThousandsOfEachAreRefusedByDefault) {
+  std::vector<Held> many(3000, Held{"empty-sha256", false});
+  many.insert(many.end(), 3000, Held{"delta-rehold-sha1", false});
+  expect_refused(bounded("bad", many, 0));
+}
+
 /* --- The path check and the store ----------------------------------------- */
 
 namespace {
@@ -799,9 +1027,16 @@ TEST(WeakSignature, ManyListsOfBothKindsAreVerifiedOnceEach) {
     }
     cands.push_back({&lists.back()->crl, nullptr});
   }
+  /* Room for all 400 readings, past the default bound. */
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.max_crl_weak_work = 400 * 401;
+  GCERT_CrlOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.limits = &limits;
   GCERT_Revocation out;
   const auto start = std::chrono::steady_clock::now();
-  ASSERT_EQ(gcert_crl_check(&good.x, &ca.x, cands.data(), cands.size(), nullptr, kNow, &out),
+  ASSERT_EQ(gcert_crl_check(&good.x, &ca.x, cands.data(), cands.size(), &opt, kNow, &out),
       GCERT_OK);
   /* A fraction of a second; verifying anew in each reading is ten. */
   EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));

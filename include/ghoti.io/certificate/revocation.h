@@ -264,10 +264,11 @@ typedef enum GCERT_RevocationReason {
    */
   GCERT_REVOCATION_SIGNER_UNCHECKED,
   /**
-   * The path check only (::GCERT_RevocationOutcome::reason): the
-   * certificate was not decided because GCERT_RevocationCheck's
-   * signature-verification budget was spent before its evidence could be
-   * read. Never reported by the single-evidence checks.
+   * Not decided for want of room to read the evidence. In the path check
+   * (::GCERT_RevocationOutcome::reason), GCERT_RevocationCheck's
+   * signature-verification budget was spent first. From ::gcert_crl_check and
+   * ::gcert_ocsp_check, only beside ::GCERT_ERR_LIMIT: the lists signed with
+   * SHA-1 passed GCERT_Limits::max_crl_weak_work.
    */
   GCERT_REVOCATION_LIMIT,
   /**
@@ -467,7 +468,7 @@ typedef struct GCERT_OcspLocalResponder {
  */
 typedef struct GCERT_OcspOptions {
   const GCERT_RevocationPolicy * policy;  ///< NULL for the defaults.
-  const GCERT_Limits * limits;            ///< NULL for the defaults; ::GCERT_Limits::max_ocsp_singles and ::GCERT_Limits::max_ocsp_certs are read.
+  const GCERT_Limits * limits;            ///< NULL for the defaults; ::GCERT_Limits::max_ocsp_singles, ::GCERT_Limits::max_ocsp_certs and, over @p responder_crls, ::GCERT_Limits::max_crl_weak_work are read.
   const GCERT_X509 * responder;           ///< A delegated responder's certificate the caller holds, tried before the response's `certs`; NULL for none.
   const GCERT_OcspLocalResponder * local_responders; ///< Locally trusted responders; NULL only when @p local_count is 0.
   size_t local_count;                     ///< Number of @p local_responders.
@@ -702,6 +703,18 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * only ever explains why there is none
  * (::GCERT_REVOCATION_WEAK_SIGNATURE).
  *
+ * That reading once for each such list is bounded by
+ * GCERT_Limits::max_crl_weak_work (::gcert_ocsp_check reads its responder's
+ * lists so too: past the bound it returns ::GCERT_ERR_LIMIT, unless the
+ * response states the certificate revoked, which it then goes on saying). A list that cannot change the answer (no
+ * certificate at hand signed it, or it and the other lists name nothing that
+ * matters) costs no reading. Past the bound the lists that name @p cert are
+ * read first, the latest first: a revocation found by then is the answer (of
+ * several weak ones, not necessarily the one a check with more room reports),
+ * and otherwise the result is ::GCERT_ERR_LIMIT with @p out unusable for
+ * ::GCERT_REVOCATION_LIMIT. Treat it as a refusal: the certificate may be
+ * revoked.
+ *
  * @param cert The certificate. Not NULL.
  * @param issuer Its issuer, from the validated path. Not NULL.
  * @param crls @p count candidates; NULL only when @p count is 0.
@@ -709,7 +722,8 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * @param out Always written. Not NULL.
  * @return ::GCERT_OK; ::GCERT_ERR_LIMIT when GCERT_CrlOptions::pool_count is
  *   above GCERT_Limits::max_chain_pool (and @p out says
- *   ::GCERT_REVOCATION_MALFORMED); ::GCERT_ERR_OOM, which ends the check:
+ *   ::GCERT_REVOCATION_MALFORMED), or past GCERT_Limits::max_crl_weak_work as
+ *   above; ::GCERT_ERR_OOM, which ends the check:
  *   @p out says ::GCERT_REVOCATION_REVOKED, as above, when a revocation was
  *   found before it, and ::GCERT_REVOCATION_MALFORMED otherwise; or
  *   ::GCERT_ERR_INVALID for a malformed call (a NULL argument, a count

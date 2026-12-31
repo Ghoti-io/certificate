@@ -250,6 +250,15 @@ def main():
         # The CA revoking the responder that is checked (0x25).
         for how in ("sha256", "sha1"):
             crl("no-responder-" + how, how, [(0x25, compromise)], 5)
+        # SHA-1 only, about `bad` and about that responder: a list dated a day
+        # ahead, which says nothing yet, and for the responder an older list,
+        # past its nextUpdate, that revokes it for good.
+        for which, serial in (("future-sha1", 0x11),
+                              ("future-responder-sha1", 0x25)):
+            crl(which, "sha1", [(serial, compromise)], 10,
+                issued=NOW + DAY, until=NOW + 2 * DAY)
+        crl("old-no-responder-sha1", "sha1", [(0x25, compromise)], 5,
+            issued=NOW - 10 * DAY, until=NOW - 5 * DAY)
 
         def cert_id(serial):
             bits = items(spki["ca"])[1]  # the BIT STRING, header and all

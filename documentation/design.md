@@ -195,6 +195,22 @@ good, and the outcome says that something was unread
 (`GCERT_RevocationOutcome::unread`). The cost is one reading more for each
 weak list, and one for the reason; a signature is verified once, however many
 readings look at it.
+A direct `gcert_crl_check` has no allowance of verifications, and one reading
+for each weak list is the number of weak lists times the number of the others
+in list walking: seconds at a few thousand of each. It therefore reads only
+the weak lists that can change the answer (signed by the issuer or a
+certificate of the pool, and naming the certificate or one of the pool, or any
+of them when a strong list names the certificate), and bounds those
+(`GCERT_Limits::max_crl_weak_work`, the readings times one more than the strong
+lists, 65,536 by default). Past the bound they are read in a fixed order,
+those naming the certificate first and then the latest, so the order the
+caller passed them in still chooses nothing. A revocation found by then is
+the answer. With none, the check returns `GCERT_ERR_LIMIT` with the reason
+`GCERT_REVOCATION_LIMIT`: an error, not an answer a soft-failing caller can
+take, because an unread list may revoke. So the bound never turns a revoked
+answer into a good one or into one that may be passed over. An OCSP response
+that itself states the certificate revoked keeps saying so when its
+responder's lists pass the bound, no weak list being able to take that away.
 `GCERT_RevocationPolicy::allow_sha1`
 restores the ordinary reading, for a private deployment that still signs with
 SHA-1; the CA/Browser Forum Baseline Requirements (7.1.3.2) allow no SHA-1

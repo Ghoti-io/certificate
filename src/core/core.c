@@ -84,4 +84,5 @@ void gcert_limits_default(GCERT_Limits * limits) {
   limits->max_cms_depth = GCERT_CMS_DEPTH_DEFAULT;
   limits->max_cms_elements = GCERT_CMS_ELEMENTS_DEFAULT;
   limits->max_cms_entries = GCERT_CMS_ENTRIES_DEFAULT;
+  limits->max_crl_weak_work = GCERT_CRL_WEAK_WORK_DEFAULT;
 }

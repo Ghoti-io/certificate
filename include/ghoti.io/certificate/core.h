@@ -107,6 +107,9 @@ GCERT_API const char * gcert_result_string(GCERT_Result result);
 /** Default for ::GCERT_Limits::max_crl_entries. */
 #define GCERT_CRL_ENTRIES_DEFAULT 4000000u
 
+/** Default for ::GCERT_Limits::max_crl_weak_work. */
+#define GCERT_CRL_WEAK_WORK_DEFAULT (1u << 16)
+
 /** Default for ::GCERT_Limits::max_store_bytes: 256 MiB. */
 #define GCERT_STORE_BYTES_DEFAULT (256u * 1024u * 1024u)
 
@@ -284,6 +287,19 @@ typedef struct GCERT_Limits {
    * is ::GCERT_ERR_LIMIT.
    */
   uint32_t max_cms_entries;
+  /**
+   * Most lists ::gcert_crl_check reads again for lists signed with SHA-1 that
+   * the policy does not allow. Each such list that could matter is read
+   * together with all the others (see "Weak signatures" there), so the work
+   * is the number of those, times one more than the number of the others.
+   * Default ::GCERT_CRL_WEAK_WORK_DEFAULT; 0 means the default. One such
+   * reading is always made. Past the bound the lists are read in a fixed
+   * order until it is reached: a revocation found by then is the answer, and
+   * otherwise the check ends in ::GCERT_ERR_LIMIT and calls nothing good. It
+   * bounds no other check: ::gcert_revocation_check_path has
+   * GCERT_RevocationCheck::max_revocation_checks.
+   */
+  uint32_t max_crl_weak_work;
 } GCERT_Limits;
 
 /**
