@@ -315,6 +315,7 @@ struct Held {
 struct Bounded {
   GCERT_Result result;
   Verdict v;
+  GCERT_Revocation out;
 };
 
 /* @p with_signer: the CA's second key is in the pool. */
@@ -356,13 +357,22 @@ Bounded bounded(const char * cert, const std::vector<Held> & names, uint32_t wor
   GCERT_Revocation out;
   const GCERT_Result r =
       gcert_crl_check(&c.x, &ca.x, cands.data(), cands.size(), &opt, kNow, &out);
-  return {r, verdict(out)};
+  return {r, verdict(out), out};
+}
+
+GCERT_Result soft_verdict(const std::vector<GCERT_Revocation> & evidence) {
+  GCERT_RevocationPolicy soft;
+  gcert_revocation_policy_default(&soft);
+  soft.soft_fail = 1;
+  return gcert_revocation_verdict(evidence.data(), evidence.size(), &soft);
 }
 
 void expect_refused(const Bounded & b) {
   EXPECT_EQ(b.result, GCERT_ERR_LIMIT);
   EXPECT_EQ(b.v.status, GCERT_REVOCATION_UNUSABLE);
   EXPECT_EQ(b.v.reason, GCERT_REVOCATION_LIMIT);
+  /* A caller that ignores the result is refused too. */
+  EXPECT_EQ(soft_verdict({b.out}), GCERT_ERR_MISMATCH);
 }
 
 void expect_answer(const Bounded & b, GCERT_RevocationStatus status) {
@@ -387,6 +397,29 @@ TEST(WeakBound, AnUnreadListThatNamesTheCertificateRefusesTheCheck) {
   expect_answer(bounded("bad", {{"plain-sha256", false}, kAhead, kOld}, 4),
       GCERT_REVOCATION_REVOKED);
   expect_refused(bounded("bad", {{"plain-sha256", false}, kAhead, kOld}, 3));
+}
+
+TEST(WeakBound, AnAnswerStoppedByTheBoundOutweighsAGoodOne) {
+  const Bounded stopped = bounded("bad", {kAhead, kOld}, 1);
+  const Bounded good = bounded("good", {{"list-sha256", false}}, 0);
+  ASSERT_EQ(good.v.status, GCERT_REVOCATION_GOOD);
+  EXPECT_EQ(soft_verdict({good.out}), GCERT_OK);
+  EXPECT_EQ(soft_verdict({good.out, stopped.out}), GCERT_ERR_MISMATCH);
+  EXPECT_EQ(soft_verdict({stopped.out, good.out}), GCERT_ERR_MISMATCH);
+}
+
+/* A reading costs more with certificates to try each list against, and more
+ * than in proportion with more lists. */
+TEST(WeakBound, ACostlierReadingSpendsMore) {
+  expect_answer(bounded("bad", {kAhead, kOld}, 2), GCERT_REVOCATION_REVOKED);
+  expect_refused(bounded("bad", {kAhead, kOld}, 2, true));
+  /* 301 lists a reading: 301 + 301 * 301 / 256 = 654, and a little for their
+   * bytes, where the count alone would be 301. */
+  std::vector<Held> set(300, Held{"plain-sha256", false});
+  set.push_back(kAhead);
+  set.push_back(kOld);
+  expect_answer(bounded("bad", set, 1500), GCERT_REVOCATION_REVOKED);
+  expect_refused(bounded("bad", set, 1307));
 }
 
 TEST(WeakBound, ARevocationFoundWithinTheBoundIsTheAnswer) {
@@ -1030,7 +1063,7 @@ TEST(WeakSignature, ManyListsOfBothKindsAreVerifiedOnceEach) {
   /* Room for all 400 readings, past the default bound. */
   GCERT_Limits limits;
   gcert_limits_default(&limits);
-  limits.max_crl_weak_work = 400 * 401;
+  limits.max_crl_weak_work = UINT32_MAX;
   GCERT_CrlOptions opt;
   std::memset(&opt, 0, sizeof opt);
   opt.limits = &limits;

@@ -201,13 +201,15 @@ in list walking: seconds at a few thousand of each. It therefore reads only
 the weak lists that can change the answer (signed by the issuer or a
 certificate of the pool, and naming the certificate or one of the pool, or any
 of them when a strong list names the certificate), and bounds those
-(`GCERT_Limits::max_crl_weak_work`, the readings times one more than the strong
-lists, 65,536 by default). Past the bound they are read in a fixed order,
+(`GCERT_Limits::max_crl_weak_work`, 65,536 by default). A reading is not one
+price: it looks at every list, at every list again for the deltas, and tries
+each against every certificate of the pool, so each costs
+(n + n*n/256) * (p + 1) + b/4096 for n lists of b signed bytes and a pool of p. Past the bound they are read in a fixed order,
 those naming the certificate first and then the latest, so the order the
 caller passed them in still chooses nothing. A revocation found by then is
 the answer. With none, the check returns `GCERT_ERR_LIMIT` with the reason
-`GCERT_REVOCATION_LIMIT`: an error, not an answer a soft-failing caller can
-take, because an unread list may revoke. So the bound never turns a revoked
+`GCERT_REVOCATION_LIMIT`, which `gcert_revocation_verdict` refuses under soft
+fail too, because an unread list may revoke. So the bound never turns a revoked
 answer into a good one or into one that may be passed over. An OCSP response
 that itself states the certificate revoked keeps saying so when its
 responder's lists pass the bound, no weak list being able to take that away.
@@ -1601,8 +1603,8 @@ key's numbers, which do not carry it. What the limit, the modulus or the
 digest rules do not allow is `GCERT_ERR_INVALID`: another digest or mask
 digest than the limit's, a shorter salt, a salt longer than RFC 8017 9.1.1
 leaves room for, and a signature over MD5, SHA-1 or a SHAKE, or with a mask
-over one. A subject key may be limited to SHA-1, which is the key owner's
-limit to state, though a chain then refuses what that key signs. A
+over one. A subject key's limit is held to the same digests: RFC 4055 allows
+SHA-1 there, but a chain would refuse whatever that key signed. A
 certificate over the very key that signs it, limited to RSASSA-PSS, is not
 signed outside that limit. RFC 4055 3 says a certification authority SHOULD
 have parameters in its own certificate; issuing does not insist, as the RFC

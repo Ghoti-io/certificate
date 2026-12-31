@@ -288,10 +288,12 @@ typedef struct GCERT_Limits {
    */
   uint32_t max_cms_entries;
   /**
-   * Most lists ::gcert_crl_check reads again for lists signed with SHA-1 that
-   * the policy does not allow. Each such list that could matter is read
-   * together with all the others (see "Weak signatures" there), so the work
-   * is the number of those, times one more than the number of the others.
+   * The most work ::gcert_crl_check does reading again for lists signed with
+   * SHA-1 that the policy does not allow. Each such list that could matter is
+   * read together with all the others (see "Weak signatures" there). With n
+   * the number of those others plus one, p the certificates of the pool and b
+   * the signed bytes of the n lists, one such reading costs
+   * (n + n*n/256) * (p + 1) + b/4096.
    * Default ::GCERT_CRL_WEAK_WORK_DEFAULT; 0 means the default. One such
    * reading is always made. Past the bound the lists are read in a fixed
    * order until it is reached: a revocation found by then is the answer, and

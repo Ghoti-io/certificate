@@ -267,8 +267,8 @@ typedef enum GCERT_RevocationReason {
    * Not decided for want of room to read the evidence. In the path check
    * (::GCERT_RevocationOutcome::reason), GCERT_RevocationCheck's
    * signature-verification budget was spent first. From ::gcert_crl_check and
-   * ::gcert_ocsp_check, only beside ::GCERT_ERR_LIMIT: the lists signed with
-   * SHA-1 passed GCERT_Limits::max_crl_weak_work.
+   * ::gcert_ocsp_check, only beside ::GCERT_ERR_LIMIT, whichever limit it
+   * was. ::gcert_revocation_verdict refuses on it in every mode.
    */
   GCERT_REVOCATION_LIMIT,
   /**
@@ -721,9 +721,9 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  * @param opt NULL for the defaults; see ::GCERT_CrlOptions.
  * @param out Always written. Not NULL.
  * @return ::GCERT_OK; ::GCERT_ERR_LIMIT when GCERT_CrlOptions::pool_count is
- *   above GCERT_Limits::max_chain_pool (and @p out says
- *   ::GCERT_REVOCATION_MALFORMED), or past GCERT_Limits::max_crl_weak_work as
- *   above; ::GCERT_ERR_OOM, which ends the check:
+ *   above GCERT_Limits::max_chain_pool, or past
+ *   GCERT_Limits::max_crl_weak_work as above (@p out says
+ *   ::GCERT_REVOCATION_LIMIT unless it says revoked); ::GCERT_ERR_OOM, which ends the check:
  *   @p out says ::GCERT_REVOCATION_REVOKED, as above, when a revocation was
  *   found before it, and ::GCERT_REVOCATION_MALFORMED otherwise; or
  *   ::GCERT_ERR_INVALID for a malformed call (a NULL argument, a count
@@ -851,6 +851,9 @@ GCERT_API GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp,
 /**
  * @brief Decide, from the results of single-evidence checks for one
  * certificate, whether to go on.
+ *
+ * An answer of ::GCERT_REVOCATION_LIMIT refuses, beside any good answer and
+ * under soft fail too: what that check did not read may revoke.
  *
  * Any revoked answer refuses, beside any good answer: RFC 6960 2.2 makes good
  * only the absence of a known revocation. That includes one from stale

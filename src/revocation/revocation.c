@@ -2430,10 +2430,21 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
   return GCERT_OK;
 }
 
+/* Whatever limit stopped a single-evidence check, @p out says so, and
+ * gcert_revocation_verdict refuses it even from a caller that ignored the
+ * result. A revocation already found stands. */
+static GCERT_Result limit_reason(GCERT_Result r, GCERT_Revocation * out) {
+  if (r == GCERT_ERR_LIMIT && out != NULL && out->status != GCERT_REVOCATION_REVOKED) {
+    unusable(out, GCERT_REVOCATION_LIMIT);
+  }
+  return r;
+}
+
 GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509 * issuer,
     const GCERT_CrlCandidate * crls, size_t count, const GCERT_CrlOptions * opt,
     int64_t now, GCERT_Revocation * out) {
-  return gcert_crl_check_hook(cert, issuer, crls, count, opt, now, NULL, out);
+  return limit_reason(
+      gcert_crl_check_hook(cert, issuer, crls, count, opt, now, NULL, out), out);
 }
 
 static void ctx_free(Ctx * c, void * p) {
@@ -2761,6 +2772,17 @@ static int weak_read_cmp(const void * x, const void * y) {
   return c != 0 ? c : gcert_crl_bytes_cmp(l->sig, l->sig_len, m->sig, m->sig_len);
 }
 
+/* What one reading of @p lists lists holding @p bytes of signed content costs
+ * against GCERT_Limits::max_crl_weak_work, with @p pool certificates to find
+ * their signers among. A reading looks at each list, and for the deltas among
+ * them at each list again; each certificate of the pool is one more that each
+ * list is tried against. */
+static uint64_t reading_cost(size_t lists, uint64_t bytes, size_t pool) {
+  const uint64_t n = lists < (1u << 18) ? lists : (1u << 18);
+  const uint64_t p = pool < (1u << 30) ? pool : (1u << 30);
+  return (n + n * n / 256u) * (p + 1u) + bytes / 4096u;
+}
+
 /* The candidates weighed by their signatures (revocation.h, "Weak
  * signatures"; documentation/design.md gives the rule and why). Those signed
 
@@ -2813,7 +2835,10 @@ static GCERT_Result weighed(const Ctx * in, const GCERT_X509 * cert,
   size_t done_reads = 0;
   const int direct = in->hook == NULL;
   int strong_names = 0;              /* a strong one lists @p cert */
+  int unread = 0;                    /* one that could matter was not read */
   int unread_revokes = 0;            /* one not read could state a revocation */
+  uint64_t strong_bytes = 0;
+  uint64_t spent = 0;
   GCERT_Result r = GCERT_OK;
   const uint32_t max_work = in->lim.max_crl_weak_work != 0 ? in->lim.max_crl_weak_work
                                                            : GCERT_CRL_WEAK_WORK_DEFAULT;
@@ -2896,7 +2921,6 @@ static GCERT_Result weighed(const Ctx * in, const GCERT_X509 * cert,
   for (i = 0; i < in->count && r == GCERT_OK; i++) {
     const GCERT_CrlCandidate * w = &in->crls[i];
     WeakRead one = {w, 0, 0};
-    int refused_lookup;
     if (crl_strength(w->crl, &in->p) != SIG_WEAK) {
       continue;
     }
@@ -2904,38 +2928,50 @@ static GCERT_Result weighed(const Ctx * in, const GCERT_X509 * cert,
     for (k = 0; k < pool_count && !one.names_other; k++) {
       one.names_other = lists(w, &pool[k]);
     }
-    if (direct) {
-      int signed_one;
-      refused_lookup = lookup_refused(w, cert);
-      if (!one.names_cert && !one.names_other && !strong_names) {
-        continue;
-      }
-      signed_one = signs(hook, w, issuer, &r);
-      for (k = 0; k < pool_count && !signed_one; k++) {
-        signed_one = signs(hook, w, &pool[k], &r);
-      }
-      if (!signed_one && !refused_lookup) {
-        continue;
-      }
+    /* Whose signature it is waits until the list is wanted: past the bound,
+     * verifying each would be the cost. */
+    if (direct && !one.names_cert && !one.names_other && !strong_names &&
+        !lookup_refused(w, cert)) {
+      continue;
     }
     reads[nreads++] = one;
   }
   if (direct && r == GCERT_OK && nreads > 1) {
     qsort(reads, nreads, sizeof *reads, weak_read_cmp);
   }
+  for (i = 0; i < strong; i++) {
+    strong_bytes += set[i].crl->tbs_len;
+  }
   for (n = 0; n < nreads && r == GCERT_OK; n++) {
     const GCERT_CrlCandidate * w = reads[n].candidate;
-    /* In 64 bits: both factors are counts of lists in memory. */
-    if (direct && n != 0 &&
-        (uint64_t)(n + 1) * ((uint64_t)strong + 1u) > (uint64_t)max_work) {
-      break;
+    if (direct) {
+      uint64_t cost;
+      int signed_one = signs(hook, w, issuer, &r);
+      for (k = 0; k < pool_count && !signed_one; k++) {
+        signed_one = signs(hook, w, &pool[k], &r);
+      }
+      if (r != GCERT_OK) {
+        break;
+      }
+      if (!signed_one && !lookup_refused(w, cert)) {
+        continue;  /* no reading takes it for evidence */
+      }
+      cost = reading_cost(strong + 1, strong_bytes + w->crl->tbs_len, pool_count);
+      if (done_reads != 0 && spent + cost > (uint64_t)max_work) {
+        /* Those that name @p cert sort first, so the first left unread says
+         * whether any of them does. */
+        unread = 1;
+        unread_revokes = strong_names || reads[n].names_cert;
+        break;
+      }
+      spent += cost;
     }
     if (hook != NULL) {
       quiet.used_only = w->crl;
     }
     set[strong] = *w;
     r = reading(in, set, strong + 1, q, cert, issuer, &term, &more);
-    done_reads = n + 1;
+    done_reads++;
     unread_add(left, &more);
     if (about_subject(hook, cert) && term.status == GCERT_REVOCATION_REVOKED &&
         !gcert_revocation_by(term.revoked_at, term.invalidity_date, hook->at,
@@ -2945,10 +2981,7 @@ static GCERT_Result weighed(const Ctx * in, const GCERT_X509 * cert,
     term_take(&t, &term, (reads[n].names_cert || reads[n].names_other) &&
         out->status == GCERT_REVOCATION_GOOD);
   }
-  for (n = done_reads; n < nreads; n++) {
-    unread_revokes |= strong_names || reads[n].names_cert;
-  }
-  if (r == GCERT_OK && !t.revoked && done_reads < nreads &&
+  if (r == GCERT_OK && !t.revoked && unread &&
       (unread_revokes || (!t.withdrawn && out->status == GCERT_REVOCATION_GOOD))) {
     /* Not known either way: an error, as running out of memory is, so that
      * no caller takes it for an answer. */
@@ -3532,7 +3565,8 @@ static void answer_unread(const GCERT_Ocsp_Single * answer, int64_t now,
 GCERT_Result gcert_ocsp_check(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
     const GCERT_X509 * cert, int64_t now, const GCERT_OcspOptions * opt,
     GCERT_Revocation * out) {
-  return gcert_ocsp_check_hook(ocsp, issuer, cert, now, opt, NULL, 0, NULL, NULL, out);
+  return limit_reason(gcert_ocsp_check_hook(ocsp, issuer, cert, now, opt, NULL, 0, NULL,
+      NULL, out), out);
 }
 
 GCERT_Result gcert_ocsp_check_hook(const GCERT_Ocsp * ocsp, const GCERT_X509 * issuer,
@@ -3916,6 +3950,7 @@ GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidence, size_t 
     const GCERT_RevocationPolicy * policy) {
   size_t i;
   int good = 0;
+  int unread = 0;
 
   if (evidence == NULL && count != 0) {
     return GCERT_ERR_INVALID;
@@ -3925,6 +3960,12 @@ GCERT_Result gcert_revocation_verdict(const GCERT_Revocation * evidence, size_t 
       return GCERT_ERR_MISMATCH;
     }
     good |= evidence[i].status == GCERT_REVOCATION_GOOD;
+    unread |= evidence[i].status == GCERT_REVOCATION_UNUSABLE &&
+        evidence[i].reason == GCERT_REVOCATION_LIMIT;
+  }
+  /* A check stopped by a limit: what it did not read may revoke. */
+  if (unread) {
+    return GCERT_ERR_MISMATCH;
   }
   if (good) {
     return GCERT_OK;

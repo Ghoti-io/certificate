@@ -301,8 +301,10 @@ static int subject_pss_ok(const GCERT_X509_Tbs * tbs) {
   if (p->hash == 0) {
     return pss_zero(p);
   }
+  /* RFC 4055 allows a key limited to SHA-1, but the path check accepts no
+   * signature such a key could make. */
   return tbs->subject_key == GCERT_X509_RSA_PSS && gcert_pss_params_ok(p) &&
-      tbs->n != NULL && salt_fits(tbs->n, tbs->n_len, p->hash, p->salt_len);
+      signing_digest(p->hash) && signing_digest(p->mgf_hash) && tbs->n != NULL && salt_fits(tbs->n, tbs->n_len, p->hash, p->salt_len);
 }
 
 /* A certificate over the very key that signs it, limited to RSASSA-PSS, is

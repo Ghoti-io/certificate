@@ -1125,7 +1125,7 @@ TEST(Ocsp6960, TheLimits) {
   EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
   r.singles.push_back(filler);
   GCERT_Revocation out = check(w, r, nullptr, kNow, GCERT_ERR_LIMIT);
-  EXPECT_EQ(out.reason, GCERT_REVOCATION_MALFORMED);
+  EXPECT_EQ(out.reason, GCERT_REVOCATION_LIMIT);
   /* The caller's limit, either way. */
   GCERT_Limits lim;
   gcert_limits_default(&lim);
@@ -1138,7 +1138,7 @@ TEST(Ocsp6960, TheLimits) {
   r.singles.push_back(filler);
   EXPECT_EQ(check(w, r, &opt).status, GCERT_REVOCATION_GOOD);
   r.singles.push_back(filler);
-  EXPECT_EQ(check(w, r, &opt, kNow, GCERT_ERR_LIMIT).reason, GCERT_REVOCATION_MALFORMED);
+  EXPECT_EQ(check(w, r, &opt, kNow, GCERT_ERR_LIMIT).reason, GCERT_REVOCATION_LIMIT);
 
   /* certs: four are read, five are refused, here and by the walk. */
   r = w.by_responder(w.nocheck);
@@ -1147,7 +1147,7 @@ TEST(Ocsp6960, TheLimits) {
   }
   EXPECT_EQ(check(w, r).status, GCERT_REVOCATION_GOOD);
   r.certs.insert(r.certs.begin(), w.no_eku.der);
-  EXPECT_EQ(check(w, r, nullptr, kNow, GCERT_ERR_LIMIT).reason, GCERT_REVOCATION_MALFORMED);
+  EXPECT_EQ(check(w, r, nullptr, kNow, GCERT_ERR_LIMIT).reason, GCERT_REVOCATION_LIMIT);
   Built b(r);
   size_t cursor = 0;
   const unsigned char * der = nullptr;

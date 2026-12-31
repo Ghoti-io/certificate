@@ -439,18 +439,31 @@ TEST(X509IssuePss, WeakDigestsSignNothing) {
     c.signer.sig_pss = p;
     EXPECT_EQ(c.issue(), GCERT_ERR_INVALID);
   }
-  /* A key may still be certified as limited to SHA-1: that is its limit. */
-  Pss c(GCERT_X509_RSA_PSS, GCERT_X509_RSA);
-  Pss other(GCERT_X509_RSA_PSS, GCERT_X509_P256);
+}
+
+/* RFC 4055 allows a key limited to SHA-1; the path check would refuse all it
+ * signed, so none is issued. */
+TEST(X509IssuePss, NoKeyIsLimitedToAWeakDigest) {
+  const GCERT_PssParams weak[] = {
+    params(GSEC_RSA_SHA1, GSEC_RSA_SHA1, 20),
+    params(GSEC_RSA_SHA1, GSEC_RSA_SHA256, 20),
+    params(GSEC_RSA_SHA256, GSEC_RSA_SHA1, 32),
+    params(GSEC_RSA_MD5, GSEC_RSA_MD5, 16),
+  };
   unsigned char scalar[GSEC_ECDSA_P256_LEN] = {0};
   scalar[sizeof scalar - 1] = 1;
-  std::memset(&other.signer, 0, sizeof other.signer);
-  other.signer.key = GCERT_X509_P256;
-  other.signer.d = scalar;
-  other.signer.d_len = sizeof scalar;
-  other.tbs.subject_pss = params(GSEC_RSA_SHA1, GSEC_RSA_SHA1, 20);
-  ASSERT_EQ(other.issue(), GCERT_OK);
-  EXPECT_EQ(other.parsed.key_pss.hash, static_cast<uint32_t>(GSEC_RSA_SHA1));
+  for (const auto & p : weak) {
+    Pss c(GCERT_X509_RSA_PSS, GCERT_X509_P256);
+    std::memset(&c.signer, 0, sizeof c.signer);
+    c.signer.key = GCERT_X509_P256;
+    c.signer.d = scalar;
+    c.signer.d_len = sizeof scalar;
+    c.tbs.subject_pss = p;
+    EXPECT_EQ(c.issue(), GCERT_ERR_INVALID) << p.hash << " " << p.mgf_hash;
+    /* The control: the same request with SHA-256 throughout is issued. */
+    c.tbs.subject_pss = params(GSEC_RSA_SHA256, GSEC_RSA_SHA256, 32);
+    EXPECT_EQ(c.issue(), GCERT_OK);
+  }
 }
 
 TEST(X509IssuePss, ParametersGoOnlyWhereTheyMeanSomething) {
