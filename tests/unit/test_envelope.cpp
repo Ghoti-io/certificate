@@ -35,6 +35,13 @@
 #include <gtest/gtest.h>
 
 #include <ghoti.io/certificate/envelope.h>
+#include <ghoti.io/security/aes.h>
+#include <ghoti.io/security/aes_gcm.h>
+#include <ghoti.io/security/hkdf.h>
+#include <ghoti.io/security/hmac.h>
+#include <ghoti.io/security/rc2.h>
+#include <ghoti.io/security/sha256.h>
+#include <ghoti.io/security/x25519.h>
 
 #include "../test_helpers.h"
 
@@ -718,6 +725,399 @@ TEST(Envelope, EveryAllocationFailureIsOutOfMemory) {
       EXPECT_GT(at, 5u);
     }
   }
+}
+
+/* ---- messages no writer here makes --------------------------------------- */
+
+/* A DER value taken apart, so that a test can change one part and have every
+ * length around it follow. */
+struct Node {
+  unsigned char tag = 0;
+  Bytes value;            /* primitive */
+  std::vector<Node> kids; /* constructed */
+
+  Node() = default;
+  Node(unsigned char t, Bytes v) : tag(t), value(std::move(v)) {}
+  Node(unsigned char t, std::initializer_list<Node> k) : tag(t), kids(k) {}
+
+  Bytes der() const {
+    Bytes body = value;
+    if ((tag & 0x20u) != 0) {
+      for (const Node & k : kids) {
+        const Bytes b = k.der();
+        body.insert(body.end(), b.begin(), b.end());
+      }
+    }
+    Bytes out(1, tag);
+    if (body.size() < 0x80u) {
+      out.push_back(static_cast<unsigned char>(body.size()));
+    } else {
+      Bytes n;
+      for (size_t v = body.size(); v != 0; v >>= 8) {
+        n.insert(n.begin(), static_cast<unsigned char>(v & 0xffu));
+      }
+      out.push_back(static_cast<unsigned char>(0x80u | n.size()));
+      out.insert(out.end(), n.begin(), n.end());
+    }
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+  }
+
+  static Node parse(const unsigned char *& p) {
+    Node node;
+    node.tag = *p++;
+    size_t n = *p++;
+    if (n >= 0x80u) {
+      size_t octets = n & 0x7fu;
+      for (n = 0; octets != 0; octets--) {
+        n = n * 256u + *p++;
+      }
+    }
+    const unsigned char * end = p + n;
+    if ((node.tag & 0x20u) != 0) {
+      while (p < end) {
+        node.kids.push_back(parse(p));
+      }
+    } else {
+      node.value.assign(p, end);
+      p = end;
+    }
+    return node;
+  }
+  static Node parse(const Bytes & b) {
+    const unsigned char * p = b.data();
+    return parse(p);
+  }
+};
+
+/* The parts of a message built or fixture-made in DER, without
+ * originatorInfo. */
+Node & body(Node & m) { return m.kids[1].kids[0]; }
+Node & first_recipient(Node & m) { return body(m).kids[1].kids[0]; }
+Node & content_algorithm(Node & m) { return body(m).kids[2].kids[1]; }
+Node & content_of(Node & m) { return body(m).kids[2].kids[2]; }
+
+const Bytes kRc4 = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x04};
+const Bytes kRc2 = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x02};
+const Bytes kAes128Cbc = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02};
+const Bytes kAes128Gcm = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x06};
+
+/* Zeros, or another octet, where the stack below the caller has been. */
+__attribute__((noinline)) void paint(unsigned char with) {
+  volatile unsigned char area[1u << 16];
+  for (size_t i = 0; i < sizeof area; i++) {
+    area[i] = with;
+  }
+}
+
+/* Decrypt with the stack below painted after the parse, so that what a
+ * buffer nobody writes would hold is @p with. */
+Opened open_painted(const Bytes & message, const GCERT_CmsDecryptInput & in,
+    unsigned char with) {
+  View v(message);
+  Opened o;
+  unsigned char * out = nullptr;
+  size_t len = 0;
+  paint(with);
+  o.result = gcert_cms_decrypt(nullptr, v.e, GCERT_CMS_ANY_RECIPIENT, &in,
+      &out, &len);
+  if (o.result == GCERT_OK) {
+    o.content.assign(out, out + len);
+    gcert_cms_encoding_free(nullptr, out);
+  }
+  return o;
+}
+
+/* Put @p text under @p key with the message's own GCM nonce. */
+void seal_gcm(Node & m, const Bytes & key, const Bytes & text) {
+  const Bytes nonce = content_algorithm(m).kids[1].kids[0].value;
+  Bytes ct(text.size()), tag(16);
+  ASSERT_EQ(gsec_aes_gcm_encrypt(key.data(), key.size(), nonce.data(),
+      nonce.size(), nullptr, 0, text.data(), text.size(), ct.data(),
+      tag.data(), tag.size()), GSEC_OK);
+  content_of(m).value = ct;
+  body(m).kids.back().value = tag;
+}
+
+/* RFC 3394 section 2.2.1. */
+Bytes wrap_key(const Bytes & kek, const Bytes & cek) {
+  GSEC_Aes aes;
+  EXPECT_EQ(gsec_aes_encrypt_init(&aes, kek.data(), kek.size()), GSEC_OK);
+  const size_t n = cek.size() / 8u;
+  Bytes out(8, 0xa6);
+  out.insert(out.end(), cek.begin(), cek.end());
+  for (size_t j = 0; j < 6; j++) {
+    for (size_t i = 1; i <= n; i++) {
+      unsigned char block[16];
+      std::memcpy(block, out.data(), 8);
+      std::memcpy(block + 8, out.data() + 8u * i, 8);
+      EXPECT_EQ(gsec_aes_encrypt_block(&aes, block, block), GSEC_OK);
+      block[7] ^= static_cast<unsigned char>(n * j + i);
+      std::memcpy(out.data(), block, 8);
+      std::memcpy(out.data() + 8u * i, block + 8, 8);
+    }
+  }
+  return out;
+}
+
+/* A v1.5 recipient's altered encrypted key must not come out as a key anyone
+ * can know: content sealed under zeros, the stack zeroed first. */
+TEST(Envelope, AnAlteredRsaV15KeyIsNeverAKeyTheSenderKnows) {
+  Who rsa("rsa");
+  const Bytes forged(32, 'F');
+  Node m = Node::parse(build(Bytes(32, 1), GCERT_CMS_AES_128_GCM,
+      {rsa.to(GCERT_CMS_ENCRYPT_PKCS1_V15)}));
+  seal_gcm(m, Bytes(16, 0), forged);
+  GCERT_CmsDecryptInput in = rsa.input();
+  in.flags = GCERT_CMS_DECRYPT_AUTHENTICATED_ONLY;
+  for (size_t i = 0; i < 16; i++) {
+    Node bad = m;
+    first_recipient(bad).kids.back().value[1 + i * 7] ^= 1u;
+    const Bytes message = bad.der();
+    EXPECT_EQ(open_painted(message, in, 0).result, GCERT_ERR_MISMATCH) << i;
+    EXPECT_EQ(open_painted(message, in, 0).result, GCERT_ERR_MISMATCH) << i;
+  }
+}
+
+/* With RC4 the substitute key shows: it is another for every ciphertext, the
+ * same for the same one, and not what the stack held. */
+TEST(Envelope, TheRsaV15SubstituteKeyComesFromTheCiphertext) {
+  Who rsa("rsa");
+  const Node m = Node::parse(load("to-rc4.der"));
+  std::vector<Bytes> seen = {load("message")};
+  for (size_t i = 0; i < 8; i++) {
+    Node bad = m;
+    first_recipient(bad).kids.back().value[3 + i * 11] ^= 0x10u;
+    const Bytes message = bad.der();
+    const Opened once = open_painted(message, rsa.input(), 0);
+    const Opened again = open_painted(message, rsa.input(), 0xaa);
+    ASSERT_EQ(once.result, GCERT_OK) << i;
+    EXPECT_EQ(once.content, again.content) << i;
+    for (const Bytes & other : seen) {
+      EXPECT_NE(once.content, other) << i;
+    }
+    seen.push_back(once.content);
+  }
+}
+
+TEST(Envelope, TheContentCipherMustSuitTheContentType) {
+  Who rsa("rsa");
+  const Bytes content(16, 5);
+  Node aead = Node::parse(build(content, GCERT_CMS_AES_128_GCM, {rsa.to()}));
+  content_algorithm(aead) = Node(0x30, {Node(0x06, kAes128Cbc),
+      Node(0x04, Bytes(16, 0))});
+  body(aead).kids.back().value.clear();
+  EXPECT_EQ(open(aead.der(), rsa.input()).result, GCERT_ERR_CORRUPT);
+  Node plain = Node::parse(build(content, GCERT_CMS_AES_128_CBC, {rsa.to()}));
+  content_algorithm(plain) = Node(0x30, {Node(0x06, kAes128Gcm),
+      Node(0x30, {Node(0x04, Bytes(12, 0)), Node(0x02, {16})})});
+  EXPECT_EQ(open(plain.der(), rsa.input()).result, GCERT_ERR_CORRUPT);
+}
+
+TEST(Envelope, GcmTagLengths) {
+  Who rsa("rsa");
+  const Bytes content(20, 5);
+  const Node m = Node::parse(build(content, GCERT_CMS_AES_128_GCM, {rsa.to()}));
+  const struct {
+    unsigned char declared;
+    size_t given;
+    GCERT_Result want;
+  } cases[] = {{16, 16, GCERT_OK}, {12, 12, GCERT_OK},
+      {16, 12, GCERT_ERR_CORRUPT}, {12, 16, GCERT_ERR_CORRUPT},
+      {16, 17, GCERT_ERR_CORRUPT}, {11, 11, GCERT_ERR_UNSUPPORTED},
+      {1, 1, GCERT_ERR_UNSUPPORTED}, {17, 16, GCERT_ERR_CORRUPT}};
+  for (const auto & c : cases) {
+    Node changed = m;
+    content_algorithm(changed).kids[1] = Node(0x30,
+        {content_algorithm(changed).kids[1].kids[0],
+            Node(0x02, {c.declared})});
+    body(changed).kids.back().value.resize(c.given, 0);
+    EXPECT_EQ(open(changed.der(), rsa.input()).result, c.want)
+        << (int)c.declared << " " << c.given;
+  }
+}
+
+/* The message's X25519 recipient given another originator key, user keying
+ * material and derivation, with the wrapped key and content made to match. */
+void rekey_x25519(Node & m, const Bytes & z, const Bytes * ukm, bool hkdf,
+    const Bytes & text) {
+  Node & kari = first_recipient(m);
+  Node wrap = kari.kids[2].kids[1];
+  if (hkdf) { /* dhSinglePass-stdDH-hkdf-sha256-scheme (RFC 8418) */
+    kari.kids[2].kids[0].value = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01,
+        0x09, 0x10, 0x03, 0x13};
+  }
+  /* ECC-CMS-SharedInfo (RFC 5753 7.2). */
+  Node info(0x30, {wrap});
+  if (ukm != nullptr) {
+    info.kids.push_back(Node(0xa0, {Node(0x04, *ukm)}));
+  }
+  info.kids.push_back(Node(0xa2, {Node(0x04, {0, 0, 0, 128})}));
+  const Bytes si = info.der();
+  unsigned char kek[32];
+  if (hkdf) {
+    ASSERT_EQ(gsec_hkdf(GSEC_HMAC_SHA256,
+        ukm != nullptr ? ukm->data() : nullptr,
+        ukm != nullptr ? ukm->size() : 0, z.data(), z.size(), si.data(),
+        si.size(), kek, 16), GSEC_OK);
+  } else {
+    Bytes input = z;
+    const unsigned char counter[] = {0, 0, 0, 1};
+    input.insert(input.end(), counter, counter + 4);
+    input.insert(input.end(), si.begin(), si.end());
+    ASSERT_EQ(gsec_sha256(input.data(), input.size(), kek), GSEC_OK);
+  }
+  const Bytes cek(16, 0x42);
+  kari.kids[3].kids[0].kids[1].value = wrap_key(Bytes(kek, kek + 16), cek);
+  if (ukm != nullptr) {
+    kari.kids.insert(kari.kids.begin() + 2,
+        Node(0xa1, {Node(0x04, *ukm)}));
+  }
+  seal_gcm(m, cek, text);
+}
+
+TEST(Envelope, UserKeyingMaterialEntersTheDerivation) {
+  Who x("x25519");
+  const Bytes text(24, 'u');
+  const Bytes ukm(20, 0x77);
+  const Bytes message = build(Bytes(8, 0), GCERT_CMS_AES_128_GCM, {x.to()});
+  /* The private key is the last 32 octets of its PKCS #8. */
+  const Bytes scalar(x.pk8.end() - 32, x.pk8.end());
+  Node m = Node::parse(message);
+  const Bytes point = first_recipient(m).kids[1].kids[0].kids[1].value;
+  Bytes z(32);
+  ASSERT_EQ(gsec_x25519(scalar.data(), point.data() + 1, z.data()), GSEC_OK);
+  for (bool hkdf : {false, true}) {
+    for (const Bytes * with : {static_cast<const Bytes *>(nullptr), &ukm}) {
+      Node changed = m;
+      rekey_x25519(changed, z, with, hkdf, text);
+      const Opened o = open(changed.der(), x.input());
+      EXPECT_EQ(o.result, GCERT_OK) << hkdf << " " << (with != nullptr);
+      EXPECT_EQ(o.content, text);
+    }
+  }
+}
+
+/* RFC 7748 section 6.1: an all-zero shared secret is refused, though the key
+ * wrapped under it is right. */
+TEST(Envelope, AnX25519PointOfSmallOrderIsRefused) {
+  Who x("x25519");
+  Node m = Node::parse(build(Bytes(8, 0), GCERT_CMS_AES_128_GCM, {x.to()}));
+  Bytes & point = first_recipient(m).kids[1].kids[0].kids[1].value;
+  std::memset(point.data() + 1, 0, 32);
+  rekey_x25519(m, Bytes(32, 0), nullptr, false, Bytes(24, 's'));
+  EXPECT_EQ(open_painted(m.der(), x.input(), 0).result, GCERT_ERR_MISMATCH);
+}
+
+/* RC4 content checks nothing, so only the wrap can refuse. */
+TEST(Envelope, TheKeyWrapChecksItself) {
+  const Bytes kek(32, 0x33), wrong(32, 0x34);
+  Node m = Node::parse(build(Bytes(32, 1), GCERT_CMS_AES_128_CBC,
+      {kek_to(kek)}));
+  content_algorithm(m) = Node(0x30, {Node(0x06, kRc4)});
+  EXPECT_EQ(open(m.der(), kek_input(kek)).result, GCERT_OK);
+  EXPECT_EQ(open(m.der(), kek_input(wrong)).result, GCERT_ERR_MISMATCH);
+  first_recipient(m).kids.back().value[9] ^= 1u;
+  EXPECT_EQ(open(m.der(), kek_input(kek)).result, GCERT_ERR_MISMATCH);
+  /* The Triple DES wrap, in OpenSSL's message. */
+  Who p256("p256");
+  Node d = Node::parse(load("to-p256-des3.der"));
+  content_algorithm(d) = Node(0x30, {Node(0x06, kRc4)});
+  GCERT_CmsDecryptInput in = p256.input();
+  in.content_key_len = 24;
+  EXPECT_EQ(open(d.der(), in).result, GCERT_OK);
+  first_recipient(d).kids[3].kids[0].kids[1].value[9] ^= 1u;
+  EXPECT_EQ(open(d.der(), in).result, GCERT_ERR_MISMATCH);
+}
+
+TEST(Envelope, TheContentKeyHasTheLengthTheCipherImplies) {
+  const Bytes kek(32, 0x33);
+  Node m = Node::parse(build(Bytes(32, 1), GCERT_CMS_AES_192_CBC,
+      {kek_to(kek)}));
+  content_algorithm(m).kids[0].value = kAes128Cbc;
+  EXPECT_EQ(open(m.der(), kek_input(kek)).result, GCERT_ERR_MISMATCH);
+  /* A stream cipher would take 24 octets as it takes 16. */
+  content_algorithm(m) = Node(0x30, {Node(0x06, kRc4)});
+  EXPECT_EQ(open(m.der(), kek_input(kek)).result, GCERT_ERR_MISMATCH);
+  /* RC2 at 40 effective bits implies 5 octets: a longer key is taken only
+   * from a caller who says so. */
+  Node r = Node::parse(build(Bytes(32, 1), GCERT_CMS_AES_128_CBC,
+      {kek_to(kek)}));
+  content_algorithm(r) = Node(0x30, {Node(0x06, kRc4)});
+  GCERT_CmsDecryptInput in = kek_input(kek);
+  in.content_key_len = 5;
+  EXPECT_EQ(open(r.der(), in).result, GCERT_ERR_MISMATCH);
+  content_algorithm(r) = Node(0x30, {Node(0x06, kRc2),
+      Node(0x30, {Node(0x02, {0x00, 0xa0}), Node(0x04, Bytes(8, 0))})});
+  content_of(r).value.assign(32, 0);
+  EXPECT_EQ(open(r.der(), kek_input(kek)).result, GCERT_ERR_MISMATCH);
+}
+
+/* RFC 2268 6: the version 160, 120 and 58 are 40, 64 and 128 effective
+ * bits. */
+TEST(Envelope, Rc2EffectiveKeyBits) {
+  const Bytes kek(32, 0x33);
+  const Node m = Node::parse(build(Bytes(8, 1), GCERT_CMS_AES_128_CBC,
+      {kek_to(kek)}));
+  const struct {
+    Bytes version;
+    uint32_t bits;
+  } cases[] = {{{0x00, 0xa0}, 40}, {{0x78}, 64}, {{0x3a}, 128}};
+  const Bytes iv(8, 0x24);
+  for (const auto & c : cases) {
+    for (unsigned seed = 0; seed < 8; seed++) {
+      Bytes cek(16);
+      for (size_t i = 0; i < cek.size(); i++) {
+        cek[i] = static_cast<unsigned char>(seed * 37u + i * 91u + 3u);
+      }
+      /* "block" and its padding. */
+      const Bytes padded = {'b', 'l', 'o', 'c', 'k', 3, 3, 3};
+      Bytes ct(8);
+      ASSERT_EQ(gsec_rc2_cbc_encrypt(cek.data(), cek.size(), c.bits,
+          iv.data(), padded.data(), padded.size(), ct.data()), GSEC_OK);
+      Node r = m;
+      first_recipient(r).kids.back().value = wrap_key(kek, cek);
+      content_algorithm(r) = Node(0x30, {Node(0x06, kRc2),
+          Node(0x30, {Node(0x02, c.version), Node(0x04, iv)})});
+      content_of(r).value = ct;
+      GCERT_CmsDecryptInput in = kek_input(kek);
+      in.content_key_len = cek.size();
+      const Opened o = open(r.der(), in);
+      EXPECT_EQ(o.result, GCERT_OK) << c.bits << " " << seed;
+      EXPECT_EQ(o.content, Bytes(padded.begin(), padded.begin() + 5));
+    }
+  }
+}
+
+TEST(Envelope, KemParametersMustMatchTheKey) {
+  Who kem("mlkem768");
+  const Node m = Node::parse(build(Bytes(8, 1), GCERT_CMS_AES_128_GCM,
+      {kem.to()}));
+  /* OtherRecipientInfo: the type, then KEMRecipientInfo. */
+  Node shorter = m;
+  first_recipient(shorter).kids[1].kids[5].value = {16};
+  EXPECT_EQ(open(shorter.der(), kem.input()).result, GCERT_ERR_CORRUPT);
+  Node other = m;
+  first_recipient(other).kids[1].kids[2].kids[0].value.back() = 1; /* 512 */
+  EXPECT_EQ(open(other.der(), kem.input()).result, GCERT_ERR_MISMATCH);
+}
+
+/* RFC 9935: a key holding the seed and the expanded key must hold one key. */
+TEST(Envelope, AnMlKemSeedOfAnotherKeyIsRefused) {
+  Bytes pk8 = load("rfc9936.pk8");
+  const Bytes message = load("rfc9936.der");
+  GCERT_CmsDecryptInput in;
+  std::memset(&in, 0, sizeof in);
+  in.private_key = pk8.data();
+  in.private_key_len = pk8.size();
+  EXPECT_EQ(open(message, in).result, GCERT_OK);
+  size_t seed = 0;
+  while (seed + 2 < pk8.size() && !(pk8[seed] == 0x04 && pk8[seed + 1] == 0x40)) {
+    seed++;
+  }
+  ASSERT_LT(seed + 2 + 64, pk8.size());
+  pk8[seed + 2 + 40] ^= 1u;
+  EXPECT_EQ(open(message, in).result, GCERT_ERR_CORRUPT);
 }
 
 }  // namespace

@@ -34,15 +34,16 @@
  * **Reading decrypts nothing.** ::gcert_cms_envelope_parse takes the message
  * apart, BER or DER, within the bounds of ::GCERT_Limits, as
  * ::gcert_cms_parse does a signed one. ::gcert_cms_decrypt does at most one
- * private-key operation, for the one recipient that public information picks.
+ * private-key operation, for the one recipient that public information picks
+ * (two with the same key for RSA PKCS #1 v1.5).
  *
  * **A decryption that fails says one thing.** Every failure that depends on a
  * secret, whether the key was wrong, the recipient's encrypted key was altered,
  * a key would not unwrap, a tag did not match or the padding was bad, is
  * ::GCERT_ERR_MISMATCH with no output. RSA PKCS #1 v1.5 never reports a bad
- * padding: security's decryption puts a pseudorandom content key of the
- * expected length in its place (implicit rejection), in the same time, and the
- * content then fails as under any wrong key.
+ * padding: a content key of the expected length, derived from the private key
+ * and the ciphertext, takes its place (implicit rejection), and the content
+ * then fails as under any wrong key.
  *
  * **What that cannot do for EnvelopedData.** Its content is encrypted in CBC or
  * with a stream cipher and nothing authenticates it. Whether a message
@@ -51,7 +52,12 @@
  * padding oracle), and can change the content without knowing it. No
  * implementation of the format removes this. A program that decrypts what
  * others send and lets them see the outcome should require AuthEnvelopedData
- * (::GCERT_CMS_DECRYPT_AUTHENTICATED_ONLY). A wrong key also decrypts to
+ * (::GCERT_CMS_DECRYPT_AUTHENTICATED_ONLY). Nothing in the format binds a
+ * content key to its cipher (RFC 9709, which does, is not done), so an
+ * AuthEnvelopedData can be rewritten as a CBC EnvelopedData around the same
+ * wrapped key; requiring AuthEnvelopedData is what stops that.
+ *
+ * A wrong key also decrypts to
  * meaningless octets that pass the padding check about once in 256 times, and
  * always with a stream cipher, so ::GCERT_OK from unauthenticated content is
  * not proof that the content is right.

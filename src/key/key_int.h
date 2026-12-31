@@ -56,9 +56,10 @@ GCERT_Result gcert_key_same_numbers(const GCERT_Key * key,
 
 /**
  * RSAES-PKCS1-v1_5 decryption to exactly @p msg_len octets, with implicit
- * rejection: a bad padding or another length gives a pseudorandom message and
- * ::GCERT_OK. An RSA key only; ::GCERT_ERR_MISMATCH for another, and for a
- * ciphertext that is not the modulus's length.
+ * rejection: a bad padding or another length gives ::GCERT_OK and a message
+ * derived from the private key and the ciphertext, the same every time. All
+ * @p msg_len octets are written. An RSA key only; ::GCERT_ERR_MISMATCH for
+ * another, and for a ciphertext that is not the modulus's length.
  */
 GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
     const void * cipher, size_t cipher_len, void * msg, size_t msg_len);

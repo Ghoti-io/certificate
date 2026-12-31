@@ -229,7 +229,7 @@ static GCERT_Result rsa_recipient(Buf * b, const GCERT_CmsNewRecipient * r,
 static GCERT_Result agree(const GCERT_CmsCert * cert, size_t width,
     unsigned char * public_out, size_t * public_len, unsigned char * z) {
   unsigned char scalar[66];
-  unsigned char point[2u * 66u];
+  unsigned char point[2u * 66u] = {0};
   GSEC_Result made;
 
   if (width == 0) { /* X25519 */

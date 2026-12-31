@@ -2110,11 +2110,15 @@ message's.
 of a private or shared key on, a failure is `GCERT_ERR_MISMATCH` with no
 output: a wrong key, an altered encrypted key, a key that does not unwrap, a
 tag that does not match and a bad content padding cannot be told apart. RSA
-PKCS #1 v1.5 has no padding failure to report at all: security's decryption
-substitutes a pseudorandom key of the length the content cipher needs
-(implicit rejection), in the same time. The CBC padding check is the
-constant-time one the PKCS #8 reader uses. The recipient is chosen from public
-values only, and at most one private-key operation is done for a call.
+PKCS #1 v1.5 has no padding failure to report at all. security's decryption of
+a known length keeps the caller's octets on a bad padding, so this library
+first fills them with a substitute derived, by HKDF, from what security's
+general decryption of the same ciphertext gives: the message, or for a bad
+padding one derived from the private key and the ciphertext. The substitute is
+secret and the same every time (implicit rejection). That is two private-key
+operations for v1.5, both made whatever the padding is. The CBC padding check
+is the constant-time one the PKCS #8 reader uses. The recipient is chosen from
+public values only, and no other private-key operation is done for a call.
 `tests/unit/test_envelope.cpp` alters each of these and requires the same
 result.
 
@@ -2125,6 +2129,10 @@ allows no defense short of refusing it, which
 `GCERT_CMS_DECRYPT_AUTHENTICATED_ONLY` does. A program reading PDF files, where
 the message is EnvelopedData by the standard, must not report to a remote
 party whether a chosen file decrypted.
+
+Nothing in the format binds a content key to its cipher (RFC 9709 is not
+done), so without that flag an AuthEnvelopedData can be rewritten as a CBC
+EnvelopedData around the same wrapped key.
 
 **Old algorithms** are decrypted because old files hold them, reported in the
 `weaknesses` bits, and never written.
@@ -2139,7 +2147,9 @@ certificate cannot be checked by this library.
 ML-KEM keys are given as unencrypted PKCS #8 in DER (RFC 8410, RFC 9935). An
 ML-KEM key must hold the expanded decapsulation key: the seed-only form needs
 ML-KEM key generation from a seed, which security does not offer, and is
-`GCERT_ERR_UNSUPPORTED`.
+`GCERT_ERR_UNSUPPORTED`. A key holding both forms is used in the
+expanded one; only the half of the seed that the expanded key repeats is
+compared.
 
 **Not done.** Password recipients are listed and not opened. An originator
 named by certificate (static-static ECDH) is not opened. AES-CCM and

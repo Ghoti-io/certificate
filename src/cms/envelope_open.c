@@ -330,6 +330,14 @@ static GCERT_Result private_read(const void * der, size_t len, Private * out) {
         n != 0) {
       return GCERT_ERR_CORRUPT;
     }
+    /* The seed's second half is the expanded key's last 32 octets (FIPS 203).
+     * Its first half can be checked only by expanding it, which security does
+     * not offer: the expanded key is what is used. */
+    if (v.value_len != out->kem->dk_len ||
+        gsec_equal(seed.value + 32, v.value + v.value_len - 32u, 32) !=
+            GSEC_OK) {
+      return GCERT_ERR_CORRUPT;
+    }
   }
   if (!gcert_der_is(&v, GCERT_DER_UNIVERSAL, 0, OCTET_STRING) ||
       v.value_len != out->kem->dk_len) {
@@ -836,11 +844,9 @@ GCERT_Result gcert_cms_decrypt(const GCERT_Allocator * allocator,
       result = GCERT_ERR_UNSUPPORTED;
       break;
   }
-  /* A key that unwrapped says its own length; one the caller insisted on, and
-   * AES's, has to be that. */
-  if (result == GCERT_OK &&
-      ((input->content_key_len != 0 && cek_len != wanted) ||
-          !key_length_fits(&c, cek_len))) {
+  /* A key that unwrapped says its own length; it has to be the one the
+   * content algorithm implies, or the one the caller gave. */
+  if (result == GCERT_OK && cek_len != wanted) {
     result = GCERT_ERR_MISMATCH;
   }
   if (result == GCERT_OK) {

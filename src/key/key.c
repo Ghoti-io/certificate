@@ -36,6 +36,7 @@
 #include <ghoti.io/security/ecdsa_p384.h>
 #include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
+#include <ghoti.io/security/hkdf.h>
 #include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/random.h>
 #include <ghoti.io/security/rsa.h>
@@ -1461,6 +1462,37 @@ GCERT_Result gcert_x509_verify_signature_tls12(const GCERT_X509 * cert,
   return verify_by(cert, scheme, 1, msg, msg_len, sig, sig_len);
 }
 
+/* What security's decryption of a fixed length keeps when the padding is bad
+ * is what it was handed, so this hands it a substitute that only the key's
+ * holder can compute and that is the same every time for the same ciphertext:
+ * a digest of what the general decryption gives, which is itself the message
+ * or, for a bad padding, one derived from the private key and the ciphertext.
+ * A fresh random substitute would not do, because the answer to one
+ * ciphertext would then vary only when its padding is bad. Two private-key
+ * operations, both made whatever the padding is. */
+static GSEC_Result substitute_v15(const GCERT_Key * key, const void * cipher,
+    size_t cipher_len, unsigned char * msg, size_t msg_len) {
+  static const unsigned char kLabel[] = "gcert v1.5 substitute";
+  unsigned char opened[GSEC_RSA_MODULUS_MAX] = {0};
+  size_t n = 0;
+  GSEC_Result made;
+
+  if (key->rsa != NULL) {
+    made = gsec_rsa_private_key_pkcs1_v15_decrypt(key->rsa, cipher,
+        cipher_len, opened, sizeof opened, &n);
+  } else {
+    made = gsec_rsa_pkcs1_v15_decrypt(key->n, key->n_len, key->e, key->e_len,
+        key->d, key->d_len, cipher, cipher_len, opened, sizeof opened, &n);
+  }
+  /* The whole buffer, so that the length, which is secret, is not used. */
+  if (made == GSEC_OK) {
+    made = gsec_hkdf(GSEC_HMAC_SHA256, cipher, cipher_len, opened,
+        sizeof opened, kLabel, sizeof kLabel - 1u, msg, msg_len);
+  }
+  (void)gsec_wipe(opened, sizeof opened);
+  return made;
+}
+
 GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
     const void * cipher, size_t cipher_len, void * msg, size_t msg_len) {
   GSEC_Result made;
@@ -1468,14 +1500,17 @@ GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
   if (key->kind != GCERT_X509_RSA) {
     return GCERT_ERR_MISMATCH;
   }
-  if (key->rsa != NULL) {
+  made = substitute_v15(key, cipher, cipher_len, (unsigned char *)msg,
+      msg_len);
+  if (made == GSEC_OK && key->rsa != NULL) {
     made = gsec_rsa_private_key_pkcs1_v15_decrypt_fixed(key->rsa, cipher,
         cipher_len, msg, msg_len);
-  } else {
+  } else if (made == GSEC_OK) {
     made = gsec_rsa_pkcs1_v15_decrypt_fixed(key->n, key->n_len, key->e,
         key->e_len, key->d, key->d_len, cipher, cipher_len, msg, msg_len);
   }
-  /* A content key too long for the modulus is a public fact about the message. */
+  /* A ciphertext or a content key that does not fit the modulus is a public
+   * fact about the message. */
   return made == GSEC_ERR_INVALID || made == GSEC_ERR_LIMIT
       ? GCERT_ERR_MISMATCH : gcert_from_gsec(made);
 }
