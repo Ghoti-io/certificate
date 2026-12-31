@@ -35,6 +35,7 @@
 #include <ghoti.io/certificate/allocator.h>
 #include <ghoti.io/certificate/chain.h>
 #include <ghoti.io/certificate/cms.h>
+#include <ghoti.io/certificate/envelope.h>
 #include <ghoti.io/certificate/core.h>
 #include <ghoti.io/certificate/crl.h>
 #include <ghoti.io/certificate/der.h>

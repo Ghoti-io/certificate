@@ -37,6 +37,7 @@
 #include "../der/der_int.h"
 #include "../key/key_int.h"
 #include "../pqsig/pqsig_int.h"
+#include "buf.h"
 #include "cms_int.h"
 #include "../core/pss_int.h"
 
@@ -53,119 +54,6 @@
 
 /* The nesting of anything taken into a message. */
 #define DEPTH 64u
-
-/* ---- a growing buffer ---------------------------------------------------- */
-
-/* The first failure is kept, and everything after it does nothing, so a whole
- * structure is written and the result looked at once. */
-typedef struct {
-  const GCERT_Allocator * allocator;
-  unsigned char * p;
-  size_t len;
-  size_t cap;
-  GCERT_Result result;
-} Buf;
-
-static void buf_init(Buf * b, const GCERT_Allocator * allocator) {
-  b->allocator = allocator;
-  b->p = NULL;
-  b->len = 0;
-  b->cap = 0;
-  b->result = GCERT_OK;
-}
-
-static void buf_fail(Buf * b, GCERT_Result result) {
-  if (b->result == GCERT_OK) {
-    b->result = result;
-  }
-}
-
-static void buf_free(Buf * b) {
-  gcert_wiped_free(b->allocator, b->p);
-  b->p = NULL;
-  b->len = 0;
-  b->cap = 0;
-}
-
-static int buf_room(Buf * b, size_t n) {
-  unsigned char * bigger;
-  size_t cap;
-
-  if (b->result != GCERT_OK) {
-    return 0;
-  }
-  if (n <= b->cap - b->len) {
-    return 1;
-  }
-  if (n > SIZE_MAX / 4u || b->len > SIZE_MAX / 4u) {
-    b->result = GCERT_ERR_LIMIT;
-    return 0;
-  }
-  cap = (b->len + n) * 2u + 64u;
-  bigger = (unsigned char *)gcert_wiped_calloc(b->allocator, cap, 1);
-  if (bigger == NULL) {
-    b->result = GCERT_ERR_OOM;
-    return 0;
-  }
-  if (b->len != 0) {
-    memcpy(bigger, b->p, b->len);
-  }
-  gcert_wiped_free(b->allocator, b->p);
-  b->p = bigger;
-  b->cap = cap;
-  return 1;
-}
-
-static void put(Buf * b, const void * p, size_t n) {
-  if (n != 0 && buf_room(b, n)) {
-    memcpy(b->p + b->len, p, n);
-    b->len += n;
-  }
-}
-
-/* Make what was written from `from` on the contents of a value with this tag. */
-static void wrap(Buf * b, size_t from, unsigned char tag) {
-  if (b->result == GCERT_OK && b->len - from > UINT32_MAX) {
-    b->result = GCERT_ERR_LIMIT;
-  }
-  if (buf_room(b, GCERT_DER_HEAD_MAX)) {
-    b->len = from + gcert_der_wrap(b->p + from, b->len - from, tag);
-  }
-}
-
-static void put_value(Buf * b, unsigned char tag, const void * p, size_t n) {
-  size_t from = b->len;
-
-  put(b, p, n);
-  wrap(b, from, tag);
-}
-
-static void put_oid(Buf * b, GCERT_CmsOid oid) {
-  put_value(b, TAG_OID, oid.p, oid.len);
-}
-
-static void put_version(Buf * b, unsigned char version) {
-  put_value(b, TAG_INTEGER, &version, 1);
-}
-
-static void put_null(Buf * b) {
-  static const unsigned char null_value[] = {0x05, 0x00};
-  put(b, null_value, sizeof null_value);
-}
-
-static void put_buf(Buf * b, const Buf * from) {
-  if (from->result != GCERT_OK) {
-    buf_fail(b, from->result);
-  }
-  put(b, from->p, from->len);
-}
-
-/* Order the values written from `from` on as a SET OF has them. */
-static void sort_from(Buf * b, size_t from) {
-  if (b->result == GCERT_OK) {
-    buf_fail(b, gcert_ber_sort(b->allocator, b->p + from, b->len - from));
-  }
-}
 
 /* ---- what is taken in ---------------------------------------------------- */
 

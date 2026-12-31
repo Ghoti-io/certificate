@@ -48,6 +48,8 @@
  * anything is for whoever reads it, with ::gcert_x509_parse or
  * ::gcert_crl_parse for example.
  *
+ * Encrypted messages, EnvelopedData and AuthEnvelopedData, are envelope.h.
+ *
  * **What arrives as BER.** Attribute values, certificates, CRLs and the other
  * whole values are as received, so der.h may refuse one. The signed attributes
  * are also given in DER, in ::GCERT_CmsSigner::signed_input, and that is where

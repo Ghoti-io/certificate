@@ -29,6 +29,9 @@
 #include <ghoti.io/certificate/key.h>
 #include <ghoti.io/certificate/pem.h>
 #include <ghoti.io/certificate/pkcs8.h>
+#include <ghoti.io/security/ecdh_p256.h>
+#include <ghoti.io/security/ecdh_p384.h>
+#include <ghoti.io/security/ecdh_p521.h>
 #include <ghoti.io/security/ecdsa_p256.h>
 #include <ghoti.io/security/ecdsa_p384.h>
 #include <ghoti.io/security/ecdsa_p521.h>
@@ -1456,4 +1459,65 @@ GCERT_Result gcert_x509_verify_signature_tls12(const GCERT_X509 * cert,
     GCERT_SigScheme scheme, const void * msg, size_t msg_len, const void * sig,
     size_t sig_len) {
   return verify_by(cert, scheme, 1, msg, msg_len, sig, sig_len);
+}
+
+GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
+    const void * cipher, size_t cipher_len, void * msg, size_t msg_len) {
+  GSEC_Result made;
+
+  if (key->kind != GCERT_X509_RSA) {
+    return GCERT_ERR_MISMATCH;
+  }
+  if (key->rsa != NULL) {
+    made = gsec_rsa_private_key_pkcs1_v15_decrypt_fixed(key->rsa, cipher,
+        cipher_len, msg, msg_len);
+  } else {
+    made = gsec_rsa_pkcs1_v15_decrypt_fixed(key->n, key->n_len, key->e,
+        key->e_len, key->d, key->d_len, cipher, cipher_len, msg, msg_len);
+  }
+  /* A content key too long for the modulus is a public fact about the message. */
+  return made == GSEC_ERR_INVALID || made == GSEC_ERR_LIMIT
+      ? GCERT_ERR_MISMATCH : gcert_from_gsec(made);
+}
+
+GCERT_Result gcert_key_rsa_decrypt_oaep(const GCERT_Key * key, uint32_t hash,
+    uint32_t mgf_hash, const void * label, size_t label_len,
+    const void * cipher, size_t cipher_len, void * msg, size_t msg_cap,
+    size_t * msg_len) {
+  GSEC_Result made;
+
+  if (key->kind != GCERT_X509_RSA) {
+    return GCERT_ERR_MISMATCH;
+  }
+  if (key->rsa != NULL) {
+    made = gsec_rsa_private_key_oaep_decrypt(key->rsa, hash, mgf_hash, label,
+        label_len, cipher, cipher_len, msg, msg_cap, msg_len);
+  } else {
+    made = gsec_rsa_oaep_mgf_decrypt(hash, mgf_hash, key->n, key->n_len,
+        key->e, key->e_len, key->d, key->d_len, label, label_len, cipher,
+        cipher_len, msg, msg_cap, msg_len);
+  }
+  return made == GSEC_ERR_INVALID || made == GSEC_ERR_LIMIT
+      ? GCERT_ERR_MISMATCH : gcert_from_gsec(made);
+}
+
+GCERT_Result gcert_key_ecdh(const GCERT_Key * key, const void * peer,
+    size_t peer_len, unsigned char * shared, size_t * shared_len) {
+  const Curve * c = curve_of(key->kind);
+  GSEC_Result made;
+
+  if (c == NULL || peer_len != 2u * c->width) {
+    return GCERT_ERR_MISMATCH;
+  }
+  made = key->kind == GCERT_X509_P256
+      ? gsec_ecdh_p256(key->scalar, peer, shared)
+      : key->kind == GCERT_X509_P384
+          ? gsec_ecdh_p384(key->scalar, peer, shared)
+          : gsec_ecdh_p521(key->scalar, peer, shared);
+  if (made != GSEC_OK) {
+    return made == GSEC_ERR_IO || made == GSEC_ERR_OOM
+        ? gcert_from_gsec(made) : GCERT_ERR_MISMATCH;
+  }
+  *shared_len = c->width;
+  return GCERT_OK;
 }

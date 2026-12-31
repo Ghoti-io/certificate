@@ -54,4 +54,28 @@ GCERT_Result gcert_key_sign_hashed(const GCERT_Key * key, uint32_t hash,
 GCERT_Result gcert_key_same_numbers(const GCERT_Key * key,
     const GCERT_X509 * cert);
 
+/**
+ * RSAES-PKCS1-v1_5 decryption to exactly @p msg_len octets, with implicit
+ * rejection: a bad padding or another length gives a pseudorandom message and
+ * ::GCERT_OK. An RSA key only; ::GCERT_ERR_MISMATCH for another, and for a
+ * ciphertext that is not the modulus's length.
+ */
+GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
+    const void * cipher, size_t cipher_len, void * msg, size_t msg_len);
+
+/** RSAES-OAEP decryption. Every bad input is ::GCERT_ERR_MISMATCH. */
+GCERT_Result gcert_key_rsa_decrypt_oaep(const GCERT_Key * key, uint32_t hash,
+    uint32_t mgf_hash, const void * label, size_t label_len,
+    const void * cipher, size_t cipher_len, void * msg, size_t msg_cap,
+    size_t * msg_len);
+
+/**
+ * ECDH with an elliptic-curve key and a peer's point, x then y: the shared x
+ * coordinate, the curve's width of octets, into @p shared, which has room for
+ * 66. ::GCERT_ERR_MISMATCH for a key that is no curve key, or a point that is
+ * not on the curve.
+ */
+GCERT_Result gcert_key_ecdh(const GCERT_Key * key, const void * peer,
+    size_t peer_len, unsigned char * shared, size_t * shared_len);
+
 #endif /* GHOTI_IO_GCERT_KEY_INT_H */

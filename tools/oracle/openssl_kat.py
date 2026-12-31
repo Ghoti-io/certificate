@@ -51,6 +51,7 @@ SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 COVERED = (
     "der", "pem", "pkcs8", "x509", "crl", "ocsp", "pkcs12",
     "x509_verify", "ip", "chain", "policy", "key", "revocation", "cms", "tsp",
+    "cms_envelope",
 )
 SEEN = set()
 
@@ -96,7 +97,8 @@ def main():
         # success for the target, because coverage is not checked.
         known = {"names": diff_names, "chain": diff_chain, "policy": diff_policy,
                  "signature": diff_signature, "revocation": diff_revocation,
-                 "cms": diff_cms, "pss": diff_pss, "tsp": diff_tsp}
+                 "cms": diff_cms, "pss": diff_pss, "tsp": diff_tsp,
+                 "envelope": diff_envelope}
         for name in only:
             if known[name]() != 0:
                 return 1
@@ -254,7 +256,7 @@ def diff_certs():
             or diff_chain() != 0 or diff_policy() != 0 or diff_signature() != 0 \
             or diff_revocation() != 0 or diff_issue() != 0 or diff_key_write() != 0 \
             or diff_cms() != 0 or diff_hashes() != 0 or diff_pss() != 0 \
-            or diff_tsp() != 0:
+            or diff_tsp() != 0 or diff_envelope() != 0:
         return 1
     return finish()
 
@@ -392,6 +394,144 @@ def diff_tsp():
         counts["refused"] += 1
     print("tsp %d verified, %d refused, as openssl ts says" %
           (counts["verified"], counts["refused"]))
+    return 0
+
+
+# Recipients of the CMS EnvelopedData comparison: genpkey's arguments and the
+# options that openssl cms -encrypt takes for the recipient, one set a run.
+# OpenSSL 3.5 does not encrypt or decrypt for X25519 or ML-KEM recipients.
+ENVELOPE_RECIPIENTS = {
+    "rsa": (["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], (
+        [], ["-keyopt", "rsa_padding_mode:oaep"],
+        ["-keyopt", "rsa_padding_mode:oaep", "-keyopt", "rsa_oaep_md:sha256",
+         "-keyopt", "rsa_mgf1_md:sha256"])),
+    "p256": (["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"], (
+        [], ["-keyopt", "ecdh_kdf_md:sha256"])),
+    "p384": (["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"], (
+        ["-keyopt", "ecdh_kdf_md:sha384"],)),
+    "p521": (["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521"], (
+        ["-keyopt", "ecdh_kdf_md:sha512"],)),
+}
+ENVELOPE_CIPHERS = {
+    "aes128-cbc": "-aes-128-cbc", "aes192-cbc": "-aes-192-cbc",
+    "aes256-cbc": "-aes-256-cbc", "aes128-gcm": "-aes-128-gcm",
+    "aes192-gcm": "-aes-192-gcm", "aes256-gcm": "-aes-256-gcm",
+}
+# Ciphers this library only decrypts.
+ENVELOPE_OLD_CIPHERS = ("-des-ede3-cbc", "-des-cbc", "-rc2-40-cbc",
+                        "-rc2-64-cbc", "-rc2-cbc", "-rc4")
+
+
+def diff_envelope():
+    """Each side decrypts what the other encrypted."""
+    saw("cms_envelope")
+    binary = os.path.abspath(os.environ["GCERT_ENVELOPE_BIN"])
+    checked = 0
+    with tempfile.TemporaryDirectory() as scratch:
+        def path(name):
+            return os.path.join(scratch, name)
+
+        message = b"".join(b"line %d of what is encrypted\n" % i
+                           for i in range(300))
+        with open(path("message"), "wb") as handle:
+            handle.write(message)
+        for name, (genpkey, _) in ENVELOPE_RECIPIENTS.items():
+            must(ossl(["genpkey"] + genpkey + ["-out", path(name + ".key")],
+                      scratch), "genpkey")
+            must(ossl(["req", "-x509", "-new", "-key", path(name + ".key"),
+                       "-subj", "/CN=envelope " + name, "-days", "30",
+                       "-addext", "subjectKeyIdentifier=hash",
+                       "-out", path(name + ".pem")], scratch), "req -x509")
+            to_der(scratch, path(name + ".pem"), path(name + ".der"))
+        kek = bytes(range(32))
+        with open(path("kek"), "wb") as handle:
+            handle.write(kek)
+
+        def agrees(out, what):
+            if read_bytes(out) != message:
+                raise SystemExit("envelope: other content after " + what)
+
+        def ours_opens(sealed, args, what):
+            out = path("opened")
+            done = subprocess.run([binary, "decrypt", sealed, out] + args,
+                                  capture_output=True)
+            if done.returncode != 0:
+                raise SystemExit("envelope decrypt failed: %s: %s" % (
+                    what, done.stderr.decode("utf-8", "replace")))
+            agrees(out, what)
+            os.remove(out)
+
+        def theirs_opens(sealed, args, what):
+            out = path("plain")
+            must(ossl(["cms", "-decrypt", "-binary", "-inform", "DER",
+                       "-in", sealed, "-out", out] + args, scratch), what)
+            agrees(out, what)
+            os.remove(out)
+
+        def keyed(name):
+            return ["--key", path(name + ".key"),
+                    "--certificate", path(name + ".der")]
+
+        def theirs_keyed(name):
+            return ["-recip", path(name + ".pem"),
+                    "-inkey", path(name + ".key")]
+
+        for name, (_, option_sets) in ENVELOPE_RECIPIENTS.items():
+            flags = [[], ["--key-id"]]
+            if name == "rsa":
+                flags += [["--v15"]]
+            for cipher, theirs in ENVELOPE_CIPHERS.items():
+                for flag in flags:
+                    sealed = path("ours.der")
+                    subprocess.run([binary, "encrypt", path("message"), sealed,
+                                    cipher] + flag + ["--to",
+                                    path(name + ".der")], check=True)
+                    theirs_opens(sealed, theirs_keyed(name),
+                                 "openssl decrypts %s %s %s" % (
+                                     name, cipher, flag))
+                    checked += 1
+                for options in option_sets:
+                    sealed = path("theirs.der")
+                    must(ossl(["cms", "-encrypt", "-binary", "-outform", "DER",
+                               "-in", path("message"), "-out", sealed, theirs,
+                               "-recip", path(name + ".pem")] + options,
+                              scratch), "cms -encrypt " + name)
+                    ours_opens(sealed, keyed(name), "openssl's %s %s %s" % (
+                        name, cipher, options))
+                    checked += 1
+        ident = b"shared"
+        secret = ["-secretkey", kek.hex(), "-secretkeyid", ident.hex()]
+        for cipher, theirs in ENVELOPE_CIPHERS.items():
+            sealed = path("kek.der")
+            subprocess.run([binary, "encrypt", path("message"), sealed, cipher,
+                            "--kek", path("kek"), "shared"], check=True)
+            theirs_opens(sealed, secret, "openssl decrypts a kek " + cipher)
+            must(ossl(["cms", "-encrypt", "-binary", "-outform", "DER",
+                       "-in", path("message"), "-out", sealed, theirs]
+                      + secret, scratch), "cms -encrypt kek")
+            ours_opens(sealed, ["--kek", path("kek"), "--kek-id", "shared"],
+                       "openssl's kek " + cipher)
+            checked += 2
+        for cipher in ENVELOPE_OLD_CIPHERS:
+            sealed = path("old.der")
+            must(ossl(["cms", "-encrypt", "-binary", "-provider", "default",
+                       "-provider", "legacy", "-outform", "DER",
+                       "-in", path("message"), "-out", sealed, cipher,
+                       "-recip", path("rsa.pem")], scratch),
+                 "cms -encrypt " + cipher)
+            ours_opens(sealed, keyed("rsa"), "openssl's " + cipher)
+            checked += 1
+        # Every recipient of one message, from either side.
+        sealed = path("many.der")
+        to = []
+        for name in ENVELOPE_RECIPIENTS:
+            to += ["--to", path(name + ".der")]
+        subprocess.run([binary, "encrypt", path("message"), sealed,
+                        "aes256-cbc"] + to, check=True)
+        for name in ENVELOPE_RECIPIENTS:
+            theirs_opens(sealed, theirs_keyed(name), "one of many " + name)
+            checked += 1
+    print("cms envelopes: %d agree" % checked)
     return 0
 
 

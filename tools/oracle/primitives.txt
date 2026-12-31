@@ -28,6 +28,7 @@ chain	implemented	openssl-diff	-
 policy	implemented	openssl-diff	-
 revocation	implemented	openssl-diff	-
 revstore	implemented	self	-
+cms_envelope	implemented	openssl-diff	-
 key	implemented	openssl-diff	-
 cms	implemented	openssl-diff	-
 tsp	implemented	openssl-diff	-

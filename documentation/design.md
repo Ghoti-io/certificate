@@ -66,6 +66,7 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_selftest` | A DER header and a PEM round trip. The parsers with no writer are in `check_foundation.py`'s `SELFTEST_EXCLUDED`, with the reason: their known answers are fixtures and vector files. |
 | `gcert_cms_parse`, `gcert_cms_signed_data`, `gcert_cms_free` | A CMS SignedData message, RFC 5652 5, in BER or DER, taken apart. Nothing is verified. The message is copied, so the view lives as long as the `GCERT_Cms`. See "CMS SignedData". |
 | `gcert_tsp_request_build`, `gcert_tsp_request_parse`, `gcert_tsp_response_parse` | An RFC 3161 TimeStampReq written and read, and a TimeStampResp read. The caller transports. See "RFC 3161 time-stamps". |
+| `gcert_cms_envelope_parse`, `gcert_cms_decrypt`, `gcert_cms_encrypt` | A CMS encrypted message read, decrypted for one recipient, or built. See "CMS encrypted messages". |
 | `gcert_tsp_token_parse`, `gcert_tsp_token_info`, `gcert_tsp_token_cms`, `gcert_tsp_token_free` | A TimeStampToken read: its TSTInfo and the CMS message around it. Nothing is verified. |
 | `gcert_tsp_token_verify`, `gcert_tsp_token_verify_signature` | A token verified against a request, data or a digest, or as the time-stamp over a CMS signature. It does not decide trust. |
 | `gcert_allocator_default`, `gcert_limits_default`, `gcert_result_string`, `gcert_version_string`, `gcert_version_number` | As in every library of the suite. |
@@ -2088,6 +2089,64 @@ CMS message, and `GCERT_CMS_ZERO_PADDED` allows a PDF file's padding.
 certReq is checked one way only as a failure: a token that omits a
 certificate that was asked for does not verify, and one that carries
 certificates that were not asked for gets a note.
+
+### CMS encrypted messages
+
+`gcert_cms_envelope_parse`, `gcert_cms_decrypt` and `gcert_cms_encrypt`
+(`envelope.h`) read, decrypt and build EnvelopedData and AuthEnvelopedData with
+AES-GCM. It is what mail encryption uses and what the public-key security
+handler of a PDF file stores. The reader and its bounds are the signed
+message's.
+
+| Part | Decrypted | Encrypted |
+| --- | --- | --- |
+| RSA key transport | PKCS #1 v1.5; OAEP with any SHA-1 or SHA-2 digest, mask digest and label | OAEP (SHA-256 by default) or v1.5 |
+| Key agreement | ECDH P-256, P-384, P-521 with the X9.63 derivations, standard and cofactor (RFC 5753); X25519 with those or HKDF (RFC 8418) | ECDH and X25519, ephemeral-static, X9.63 with SHA-256, -384 or -512 |
+| Shared key | AES key wrap; Triple DES key wrap | AES key wrap |
+| KEM (RFC 9629) | ML-KEM-512, -768, -1024 with HKDF-SHA256, -384, -512 and AES wrap (RFC 9936) | HKDF-SHA256 and AES-256 wrap |
+| Content | AES-CBC, AES-GCM, Triple DES, DES, RC2, RC4 | AES-CBC, AES-GCM |
+
+**One answer for every failure that depends on a secret.** From the first use
+of a private or shared key on, a failure is `GCERT_ERR_MISMATCH` with no
+output: a wrong key, an altered encrypted key, a key that does not unwrap, a
+tag that does not match and a bad content padding cannot be told apart. RSA
+PKCS #1 v1.5 has no padding failure to report at all: security's decryption
+substitutes a pseudorandom key of the length the content cipher needs
+(implicit rejection), in the same time. The CBC padding check is the
+constant-time one the PKCS #8 reader uses. The recipient is chosen from public
+values only, and at most one private-key operation is done for a call.
+`tests/unit/test_envelope.cpp` alters each of these and requires the same
+result.
+
+**What that cannot do.** Nothing authenticates the content of EnvelopedData, so
+success or failure is itself an answer about it: a party who may send altered
+CBC messages and see which fail can read one (the padding oracle). The format
+allows no defense short of refusing it, which
+`GCERT_CMS_DECRYPT_AUTHENTICATED_ONLY` does. A program reading PDF files, where
+the message is EnvelopedData by the standard, must not report to a remote
+party whether a chosen file decrypted.
+
+**Old algorithms** are decrypted because old files hold them, reported in the
+`weaknesses` bits, and never written.
+
+**The recipient's certificate is read, not validated**, both when encrypting to
+it and when it only picks a recipient. The reader takes the issuer, serial,
+subject key identifier and public key, so it reads certificates with X25519
+and ML-KEM keys, which `gcert_x509_parse` refuses; a path to such a
+certificate cannot be checked by this library.
+
+**Private keys.** RSA and elliptic-curve keys are `GCERT_Key`. X25519 and
+ML-KEM keys are given as unencrypted PKCS #8 in DER (RFC 8410, RFC 9935). An
+ML-KEM key must hold the expanded decapsulation key: the seed-only form needs
+ML-KEM key generation from a seed, which security does not offer, and is
+`GCERT_ERR_UNSUPPORTED`.
+
+**Not done.** Password recipients are listed and not opened. An originator
+named by certificate (static-static ECDH) is not opened. AES-CCM and
+ChaCha20-Poly1305 content are not done, nor is writing a detached message.
+OpenSSL 3.5 neither encrypts nor decrypts for X25519 or ML-KEM recipients, so
+those two have no outside judge here beyond the ML-KEM-512 example of
+RFC 9936 appendix C.
 
 ## 3. The stack an embedder has to have
 
