@@ -26,9 +26,12 @@
  */
 
 #include <ghoti.io/certificate/macros.h>
+#include "../core/digest_int.h"
+#include "../core/pss_int.h"
 #include "../core/sec_result.h"
 #include "../der/der_int.h"
 #include "../pqsig/pqsig_int.h"
+#include "crl_int.h"
 #include "signed.h"
 
 #include <ghoti.io/certificate/allocator.h>
@@ -37,6 +40,7 @@
 #include <ghoti.io/security/ecdsa_p384.h>
 #include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
+#include <ghoti.io/security/random.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/secret.h>
 #include <ghoti.io/certificate/x509.h>
@@ -202,8 +206,128 @@ static const unsigned char OID_SKI[] = {0x55, 0x1d, 0x0e};
 static const unsigned char OID_AKI[] = {0x55, 0x1d, 0x23};
 static const unsigned char NULL_TLV[] = {0x05, 0x00};
 
-static int alg_for(const GCERT_X509_Signer * signer, const unsigned char ** alg,
+static int pss_zero(const GCERT_PssParams * p) {
+  return p->hash == 0 && p->mgf_hash == 0 && p->salt_len == 0;
+}
+
+/* A digest something new is signed with: MD5 and SHA-1 collide, and a SHAKE
+ * has other identifiers than these. */
+static int signing_digest(uint32_t hash) {
+  return hash != GSEC_RSA_MD5 && hash != GSEC_RSA_SHA1 &&
+      !gcert_digest_is_shake(hash) && gcert_digest_len(hash) != 0;
+}
+
+/* RFC 8017 9.1.1 step 3: emLen at least hLen + sLen + 2, emLen being the
+ * bytes of one bit less than the modulus. */
+static int salt_fits(const void * modulus, size_t len, uint32_t hash,
+    size_t salt_len) {
+  const unsigned char * n = (const unsigned char *)modulus;
+  size_t bits;
+  size_t em_len;
+  unsigned top;
+
+  while (len > 0 && n[0] == 0x00) {
+    n++;
+    len--;
+  }
+  if (len == 0 || len > 512u) {
+    return 0;
+  }
+  bits = (len - 1u) * 8u;
+  for (top = n[0]; top != 0; top >>= 1) {
+    bits++;
+  }
+  em_len = (bits - 1u + 7u) / 8u;
+  return salt_len <= GCERT_PSS_SALT_MAX &&
+      gcert_digest_len(hash) + salt_len + 2u <= em_len;
+}
+
+/* The same number, leading zeros apart. */
+static int same_number(const void * a, size_t a_len, const void * b, size_t b_len) {
+  const unsigned char * x = (const unsigned char *)a;
+  const unsigned char * y = (const unsigned char *)b;
+
+  if (x == NULL || y == NULL) {
+    return 0;
+  }
+  while (a_len > 0 && x[0] == 0x00) {
+    x++;
+    a_len--;
+  }
+  while (b_len > 0 && y[0] == 0x00) {
+    y++;
+    b_len--;
+  }
+  return a_len != 0 && gcert_crl_bytes_cmp(x, a_len, y, b_len) == 0;
+}
+
+/*
+ * The RSASSA-PSS parameters a signature is made with, into @p out, whose hash
+ * stays 0 for any other signature. 0 when what @p signer asks cannot be done.
+ */
+static int pss_for(const GCERT_X509_Signer * signer, GCERT_PssParams * out) {
+  memset(out, 0, sizeof *out);
+  if (signer->key != GCERT_X509_RSA_PSS) {
+    if (!pss_zero(&signer->key_pss) ||
+        (signer->key != GCERT_X509_RSA && !pss_zero(&signer->sig_pss))) {
+      return 0;
+    }
+    if (pss_zero(&signer->sig_pss)) {
+      return 1;
+    }
+  } else if (signer->key_pss.hash == 0 ? !pss_zero(&signer->key_pss)
+                 : !gcert_pss_params_ok(&signer->key_pss)) {
+    return 0;
+  }
+  if (!pss_zero(&signer->sig_pss)) {
+    *out = signer->sig_pss;
+    if (signer->hash != 0 && signer->hash != out->hash) {
+      return 0;
+    }
+  } else if (!gcert_pss_choose(&signer->key_pss,
+                 signer->hash != 0 ? signer->hash : signer->key_pss.hash, out)) {
+    return 0;
+  }
+  return signing_digest(out->hash) && signing_digest(out->mgf_hash) &&
+      gcert_pss_allows(&signer->key_pss, out) && signer->n != NULL &&
+      salt_fits(signer->n, signer->n_len, out->hash, out->salt_len);
+}
+
+/* What a subject key is limited to must be something that can be written and
+ * that the key can do. */
+static int subject_pss_ok(const GCERT_X509_Tbs * tbs) {
+  const GCERT_PssParams * p = &tbs->subject_pss;
+
+  if (p->hash == 0) {
+    return pss_zero(p);
+  }
+  return tbs->subject_key == GCERT_X509_RSA_PSS && gcert_pss_params_ok(p) &&
+      tbs->n != NULL && salt_fits(tbs->n, tbs->n_len, p->hash, p->salt_len);
+}
+
+/* A certificate over the very key that signs it, limited to RSASSA-PSS, is
+ * not signed outside its own limit: nothing could verify it under itself. */
+static int own_limit_kept(const GCERT_X509_Tbs * tbs,
+    const GCERT_X509_Signer * signer, const GCERT_PssParams * pss) {
+  if (tbs->subject_key != GCERT_X509_RSA_PSS ||
+      (signer->key != GCERT_X509_RSA && signer->key != GCERT_X509_RSA_PSS) ||
+      !same_number(tbs->n, tbs->n_len, signer->n, signer->n_len) ||
+      !same_number(tbs->e, tbs->e_len, signer->e, signer->e_len)) {
+    return 1;
+  }
+  return pss->hash != 0 && gcert_pss_allows(&tbs->subject_pss, pss);
+}
+
+/* The signature AlgorithmIdentifier. @p pss is ::pss_for's answer, and @p
+ * buffer holds the identifier when its parameters make it. */
+static int alg_for(const GCERT_X509_Signer * signer, const GCERT_PssParams * pss,
+    unsigned char buffer[GCERT_PSS_ALGORITHM_MAX], const unsigned char ** alg,
     size_t * alg_len) {
+  if (pss->hash != 0) {
+    *alg = buffer;
+    *alg_len = gcert_pss_algorithm_write(pss, buffer);
+    return *alg_len != 0;
+  }
   if (signer->key == GCERT_X509_P256) {
     *alg = ALG_ECDSA_SHA256;
     *alg_len = sizeof ALG_ECDSA_SHA256;
@@ -301,17 +425,24 @@ static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
     add_byte(o, 0x00);
     add(o, tbs->point, want);
     close_tlv(o, mark, 0x03);
-  } else if (tbs->subject_key == GCERT_X509_RSA) {
+  } else if (gcert_key_is_rsa(tbs->subject_key)) {
     size_t key;
     if (tbs->n == NULL || tbs->e == NULL || tbs->n_len == 0 || tbs->e_len == 0 ||
         tbs->n_len > 512u) {
       o->bad = 1;
       return;
     }
-    mark = open_tlv(o);
-    add_oid(o, OID_RSA, sizeof OID_RSA);
-    add(o, NULL_TLV, sizeof NULL_TLV);
-    close_tlv(o, mark, 0x30);
+    if (tbs->subject_key == GCERT_X509_RSA_PSS) {
+      /* No parameters at all where the key has no limit (RFC 4055 3.1): an
+       * rsaEncryption key's NULL would not be RSASSA-PSS-params. */
+      unsigned char pss[GCERT_PSS_ALGORITHM_MAX] = {0};
+      add(o, pss, gcert_pss_algorithm_write(&tbs->subject_pss, pss));
+    } else {
+      mark = open_tlv(o);
+      add_oid(o, OID_RSA, sizeof OID_RSA);
+      add(o, NULL_TLV, sizeof NULL_TLV);
+      close_tlv(o, mark, 0x30);
+    }
     mark = open_tlv(o);
     add_byte(o, 0x00);
     key = open_tlv(o);
@@ -481,7 +612,8 @@ typedef struct {
 /* Sign @p msg with the issuer's key. ECDSA leaves r then s; @p sig_len says
  * how many bytes were written. */
 static GCERT_Result sign_tbs(Work * work, const GCERT_X509_Signer * signer,
-    const void * msg, size_t msg_len, size_t * sig_len) {
+    const GCERT_PssParams * pss, const void * msg, size_t msg_len,
+    size_t * sig_len) {
   const GCERT_PqSig * pq = gcert_pqsig_by_kind(signer->key);
   unsigned char * sig = work->sig;
 
@@ -544,6 +676,20 @@ static GCERT_Result sign_tbs(Work * work, const GCERT_X509_Signer * signer,
       return GCERT_ERR_INVALID;
     }
     *sig_len = k;
+    if (pss->hash != 0) {
+      unsigned char salt[GCERT_PSS_SALT_MAX];
+      GSEC_Result made = GSEC_OK;
+      if (pss->salt_len != 0) {
+        made = gsec_random_bytes(salt, pss->salt_len, NULL);
+      }
+      if (made == GSEC_OK) {
+        made = gsec_rsa_private_pss_sign(pss->hash, pss->mgf_hash, signer->n,
+            signer->n_len, signer->e, signer->e_len, signer->d, signer->d_len,
+            msg, msg_len, sig, k, salt, pss->salt_len);
+      }
+      (void)gsec_wipe(salt, sizeof salt);
+      return gcert_from_gsec(made);
+    }
     return gcert_from_gsec(gsec_rsa_private_pkcs1_v15_sign(signer->hash, signer->n,
         signer->n_len, signer->e, signer->e_len, signer->d, signer->d_len,
         msg, msg_len, sig, k));
@@ -552,8 +698,8 @@ static GCERT_Result sign_tbs(Work * work, const GCERT_X509_Signer * signer,
 
 /* The TBSCertificate, the algorithm and the signature, composed in @p work. */
 static GCERT_Result compose(Work * work, const GCERT_X509_Tbs * tbs,
-    const GCERT_X509_Signer * signer, const unsigned char * alg, size_t alg_len,
-    size_t * cert_len) {
+    const GCERT_X509_Signer * signer, const GCERT_PssParams * pss,
+    const unsigned char * alg, size_t alg_len, size_t * cert_len) {
   static const unsigned char version[3] = {0x02, 0x01, 0x02};
   Buf o = {work->cert, 0, 0};
   size_t cert = open_tlv(&o);
@@ -577,7 +723,7 @@ static GCERT_Result compose(Work * work, const GCERT_X509_Tbs * tbs,
   if (o.bad) {
     return GCERT_ERR_LIMIT;
   }
-  result = sign_tbs(work, signer, o.b + mark, o.n - mark, &sig_len);
+  result = sign_tbs(work, signer, pss, o.b + mark, o.n - mark, &sig_len);
   if (result != GCERT_OK) {
     return result;
   }
@@ -605,8 +751,10 @@ GCERT_Result gcert_x509_issue(const GCERT_X509_Tbs * tbs,
     const GCERT_X509_Signer * signer, void * out, size_t out_cap,
     size_t * out_len) {
   const GCERT_Allocator * alloc = gcert_allocator_default();
+  unsigned char alg_buffer[GCERT_PSS_ALGORITHM_MAX];
   const unsigned char * alg = NULL;
   size_t alg_len = 0;
+  GCERT_PssParams pss;
   size_t cert_len = 0;
   Work * work;
   GCERT_Result result;
@@ -621,14 +769,16 @@ GCERT_Result gcert_x509_issue(const GCERT_X509_Tbs * tbs,
       tbs->serial_len > 20u || signer->d == NULL || signer->d_len == 0) {
     return issue_fail(out, out_cap, GCERT_ERR_INVALID);
   }
-  if (!alg_for(signer, &alg, &alg_len)) {
+  if (!pss_for(signer, &pss) || !subject_pss_ok(tbs) ||
+      !own_limit_kept(tbs, signer, &pss) ||
+      !alg_for(signer, &pss, alg_buffer, &alg, &alg_len)) {
     return issue_fail(out, out_cap, GCERT_ERR_INVALID);
   }
   work = (Work *)alloc->calloc_fn(alloc->ctx, 1, sizeof *work);
   if (work == NULL) {
     return issue_fail(out, out_cap, GCERT_ERR_OOM);
   }
-  result = compose(work, tbs, signer, alg, alg_len, &cert_len);
+  result = compose(work, tbs, signer, &pss, alg, alg_len, &cert_len);
   if (result == GCERT_OK) {
     /* What was built is what a reader will see, so it is read before it is
      * handed back. The caller's extensions are copied in unchecked, and a

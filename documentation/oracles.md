@@ -11,7 +11,9 @@ and this library reads them. A difference fails the
 target. A comparison the probe skips is a failure, and an encoding with an
 outside judge that the probe never asks about is a failure. It also has
 OpenSSL read and verify certificates this library issues, for every key kind
-and each of ML-DSA's three private-key forms. OpenSSL has no HashSLH-DSA
+and each of ML-DSA's three private-key forms, for id-RSASSA-PSS keys unlimited and
+limited (SHA-256, SHA-384, SHA3-256, and a mask digest and salt unlike the
+message digest's), and RSASSA-PSS from an rsaEncryption key. OpenSSL has no HashSLH-DSA
 object identifiers, but it signs and verifies a message exactly as given, so
 `tools/slhdsa_prehash.py` builds the message FIPS 205 algorithm 23 signs, and
 OpenSSL checks this library's twelve HashSLH-DSA certificates against it (the

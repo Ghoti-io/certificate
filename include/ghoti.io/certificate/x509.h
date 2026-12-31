@@ -1067,7 +1067,11 @@ GCERT_API GCERT_Result gcert_x509_hostname(const GCERT_X509 * cert,
  *
  * @p issuer and @p subject are Name values, the whole SEQUENCE. @p serial
  * is the unsigned magnitude, 1 to 20 bytes. @p point is x then y for a
- * curve, or the 32-byte Ed25519 public key. @p dns, when @p dns_len is
+ * curve, or the 32-byte Ed25519 public key. An RSA key is certified under
+ * rsaEncryption (::GCERT_X509_RSA), which limits it to nothing, or under
+ * id-RSASSA-PSS (::GCERT_X509_RSA_PSS), which limits it to RSASSA-PSS and,
+ * when @p subject_pss names a digest, to that digest, that MGF1 digest and a
+ * salt at least that long (RFC 4055 1.2 and 3.3). @p dns, when @p dns_len is
  * not 0, is one dNSName. @p ca emits a critical basicConstraints.
  */
 typedef struct GCERT_X509_Tbs {
@@ -1103,12 +1107,30 @@ typedef struct GCERT_X509_Tbs {
   size_t aki_len;          ///< Length of @p aki.
   const void * extensions; ///< Zero or more whole Extension TLVs, appended verbatim after the extensions written from the fields above; NULL only when @p extensions_len is 0.
   size_t extensions_len;   ///< Length of @p extensions.
+  GCERT_PssParams subject_pss; ///< What a ::GCERT_X509_RSA_PSS subject key is limited to; @c hash 0, with the rest 0, writes no parameters. All zeros for every other kind.
 } GCERT_X509_Tbs;
 
 /**
  * @brief The issuer's private key.
  *
- * @p hash selects the RSA digest. P-256 signs with SHA-256, P-384 with
+ * @p hash selects the RSA digest. An ::GCERT_X509_RSA key signs with
+ * RSASSA-PKCS1-v1_5, or, when @p sig_pss names a digest, with RSASSA-PSS under
+ * those parameters. An ::GCERT_X509_RSA_PSS key signs only with RSASSA-PSS.
+ * Give @p key_pss what the key is limited to (::GCERT_Pkcs8 and
+ * ::GCERT_KeyPublic have it, and so does the issuer's certificate): a
+ * signature outside it does not verify against that certificate, and this
+ * library cannot learn the limit any other way. With @p sig_pss zero the
+ * parameters are chosen within the limit: the digest @p hash, or the limit's
+ * when @p hash is 0; MGF1 over the same digest, or the limit's mask digest;
+ * and a salt of the digest's length, or the limit's when that is longer.
+ *
+ * The digests signed with are SHA-224 to SHA-512 and SHA-3, for MGF1 too:
+ * MD5 and SHA-1 are refused. A salt must fit the modulus: with @c hLen the
+ * digest's length and @c emLen the modulus's bits less one, in bytes,
+ * rounded up, it is at most @c emLen - @c hLen - 2 (RFC 8017 9.1.1). When both
+ * @p hash and @p sig_pss name a digest, they must name the same one.
+ *
+ * P-256 signs with SHA-256, P-384 with
  * SHA-384 and P-521 with SHA-512. Ed25519, ML-DSA and SLH-DSA ignore @p hash: each SLH-DSA kind
  * fixes its own. @p d is the private exponent, the scalar, the Ed25519 seed,
  * for ML-DSA either the 32-byte seed or the expanded private key of FIPS 204
@@ -1126,6 +1148,8 @@ typedef struct GCERT_X509_Signer {
   size_t e_len;        ///< Length of @p e.
   const void * d;      ///< The private exponent, scalar, Ed25519 seed, ML-DSA seed or expanded key, or SLH-DSA private key.
   size_t d_len;        ///< Length of @p d.
+  GCERT_PssParams key_pss; ///< What an ::GCERT_X509_RSA_PSS signing key is limited to; @c hash 0 for no limit. All zeros for every other kind.
+  GCERT_PssParams sig_pss; ///< The RSASSA-PSS parameters to sign with; @c hash 0, with the rest 0, for the choice above. All zeros for a key that is not RSA.
 } GCERT_X509_Signer;
 
 /**
@@ -1137,8 +1161,18 @@ typedef struct GCERT_X509_Signer {
  * subject and authority key identifiers when theirs are; and then
  * @p tbs->extensions, as given. Nothing else is written.
  *
- * A certificate with an ML-DSA or SLH-DSA subject key whose keyUsage its RFC
- * forbids (see ::gcert_x509_path) is ::GCERT_ERR_INVALID.
+ * A certificate with an id-RSASSA-PSS, ML-DSA or SLH-DSA subject key whose
+ * keyUsage its RFC forbids (see ::gcert_x509_path) is ::GCERT_ERR_INVALID.
+ *
+ * An RSASSA-PSS signature is identified by id-RSASSA-PSS with its parameters
+ * written out, in DER, a value that is the default being left out (RFC 4055
+ * 3.1; RFC 5756 requires the parameters in every signature identifier). Also
+ * ::GCERT_ERR_INVALID are: parameters the signing key's limit does not allow;
+ * a digest or salt ::GCERT_X509_Signer does not allow; a subject key limited
+ * to a salt its modulus cannot hold; @p subject_pss or the signer's two on a
+ * kind of key that takes none; and a certificate whose subject key is the
+ * signing key, certified under id-RSASSA-PSS, signed in a way that very limit
+ * forbids.
  *
  * The certificate is parsed with ::gcert_x509_parse before it is returned,
  * and a certificate that parse refuses is ::GCERT_ERR_INVALID with the

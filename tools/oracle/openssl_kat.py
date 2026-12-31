@@ -2841,15 +2841,35 @@ def diff_issue():
                     "-algorithm", "ML-DSA-" + bits]))
         for name in slhdsa_prehash.SETS:
             kinds.append(("slhdsa-" + name, ["-algorithm", "SLH-DSA-" + name.upper()]))
+        # An id-RSASSA-PSS key, unlimited and limited (the limit's mask digest
+        # or salt unlike the defaults), and an rsaEncryption key signing PSS.
+        # No SHA-3 limit: the pinned OpenSSL does not write such a key.
+        pss = ["-algorithm", "RSA-PSS", "-pkeyopt", "rsa_keygen_bits:2048"]
+        kinds.append(("rsa-pss", pss))
+        for label, md, mgf, salt in (("sha256", "sha256", "sha256", "32"),
+                                     ("sha384", "sha384", "sha384", "64"),
+                                     ("mixed", "sha512", "sha256", "20")):
+            kinds.append(("rsa-pss-" + label, pss + [
+                "-pkeyopt", "rsa_pss_keygen_md:" + md,
+                "-pkeyopt", "rsa_pss_keygen_mgf1_md:" + mgf,
+                "-pkeyopt", "rsa_pss_keygen_saltlen:" + salt]))
+        kinds.append(("rsa-signs-pss", ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]))
         for name, genargs in kinds:
             key = os.path.join(scratch, name + ".key")
             der = os.path.join(scratch, name + ".der")
             pem = os.path.join(scratch, name + ".pem")
             must(ossl(["genpkey"] + genargs + ["-out", key], scratch), "genpkey " + name)
-            done = subprocess.run([binary, key, der], capture_output=True, text=True)
+            extra = ["pss"] if name == "rsa-signs-pss" else []
+            done = subprocess.run([binary, key, der] + extra, capture_output=True, text=True)
             if done.returncode != 0:
                 sys.stderr.write("issue %s: %s\n" % (name, done.stderr))
                 return 1
+            if "pss" in name:
+                text = ossl(["x509", "-inform", "DER", "-in", der, "-noout", "-text"], scratch)
+                must(text, "reference prints " + name)
+                if b"Signature Algorithm: rsassaPss" not in text.stdout:
+                    sys.stderr.write("issue %s: not signed with RSASSA-PSS\n" % name)
+                    return 1
             must(ossl(["x509", "-inform", "DER", "-in", der, "-out", pem], scratch),
                  "reference reads " + name)
             must(ossl(["verify", "-check_ss_sig", "-x509_strict", "-CAfile", pem, pem], scratch),

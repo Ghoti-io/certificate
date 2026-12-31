@@ -23,9 +23,12 @@
  *
  * Issue a self-signed CA certificate for a private key.
  *
- * `issue <key.pem> <out.der>` reads an unencrypted PKCS#8 key of any kind
- * gcert_x509_issue signs with and writes the certificate. RSA signs with
- * SHA-256. `make check-oracle` has OpenSSL verify what this issues.
+ * `issue <key.pem> <out.der> [pss]` reads an unencrypted PKCS#8 key of any
+ * kind gcert_x509_issue signs with and writes the certificate. RSA signs with
+ * PKCS#1 v1.5 and SHA-256, or with RSASSA-PSS when `pss` is given. An
+ * id-RSASSA-PSS key signs with RSASSA-PSS either way, within the limit its
+ * file gives it, and the certificate states that limit. `make check-oracle`
+ * has OpenSSL verify what this issues.
  */
 
 #include <ghoti.io/certificate/macros.h>
@@ -48,11 +51,19 @@ static unsigned char der[1 << 16];
 static unsigned char cert[GCERT_X509_DER_MAX];
 
 /* The issuer's side of the key in @p v, whose kind is @p kind. */
-static void signer_of(const GCERT_Pkcs8 * v, uint32_t kind, GCERT_X509_Signer * s) {
+static void signer_of(const GCERT_Pkcs8 * v, uint32_t kind, int pss,
+    GCERT_X509_Signer * s) {
   memset(s, 0, sizeof *s);
   s->key = kind;
-  if (v->kind == GCERT_PKCS8_RSA) {
-    s->hash = GSEC_RSA_SHA256;
+  if (v->kind == GCERT_PKCS8_RSA || v->kind == GCERT_PKCS8_RSA_PSS) {
+    /* A limited key names its own digest. */
+    s->key_pss = v->pss;
+    s->hash = v->pss.hash != 0 ? v->pss.hash : GSEC_RSA_SHA256;
+    if (pss && v->kind == GCERT_PKCS8_RSA) {
+      s->sig_pss.hash = GSEC_RSA_SHA256;
+      s->sig_pss.mgf_hash = GSEC_RSA_SHA256;
+      s->sig_pss.salt_len = 32;
+    }
     s->n = v->n;
     s->n_len = v->n_len;
     s->e = v->e;
@@ -82,9 +93,10 @@ int main(int argc, char ** argv) {
   GCERT_X509_Signer signer;
   GCERT_Result r;
 
-  if (argc != 3) {
+  /* check-secret: allow strcmp -- command-line words, never a secret */
+  if (argc != 3 && (argc != 4 || strcmp(argv[3], "pss") != 0)) {
     /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
-    fprintf(stderr, "usage: issue <key.pem> <out.der>\n");
+    fprintf(stderr, "usage: issue <key.pem> <out.der> [pss]\n");
     return 2;
   }
   f = fopen(argv[1], "rb");
@@ -120,13 +132,14 @@ int main(int argc, char ** argv) {
     tbs.not_after = 4000000000;
     tbs.ca = 1;
     tbs.subject_key = pub.kind;
+    tbs.subject_pss = pub.pss;
     tbs.n = pub.n;
     tbs.n_len = pub.n_len;
     tbs.e = pub.e;
     tbs.e_len = pub.e_len;
     tbs.point = pub.point;
     tbs.point_len = pub.point_len;
-    signer_of(&view, pub.kind, &signer);
+    signer_of(&view, pub.kind, argc == 4, &signer);
     r = gcert_x509_issue(&tbs, &signer, cert, sizeof cert, &cert_len);
   }
   gcert_key_free(key);

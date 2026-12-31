@@ -251,3 +251,250 @@ int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+/* ---- RSASSA-PSS ------------------------------------------------------- */
+
+namespace {
+
+GCERT_PssParams params(uint32_t hash, uint32_t mgf_hash, size_t salt_len) {
+  GCERT_PssParams p;
+  p.hash = hash;
+  p.mgf_hash = mgf_hash;
+  p.salt_len = salt_len;
+  return p;
+}
+
+/* A self-signed CA over the test RSA key, not yet issued. */
+struct Pss {
+  unsigned char serial[1] = {0x01};
+  unsigned char der[4096];
+  size_t n = 0;
+  GCERT_X509_Tbs tbs;
+  GCERT_X509_Signer signer;
+  GCERT_X509 parsed;
+
+  Pss(uint32_t subject, uint32_t signing) {
+    std::memset(&tbs, 0, sizeof tbs);
+    std::memset(&signer, 0, sizeof signer);
+    tbs.issuer = kName;
+    tbs.issuer_len = sizeof kName;
+    tbs.subject = kName;
+    tbs.subject_len = sizeof kName;
+    tbs.not_before = kNotBefore;
+    tbs.not_after = kNotAfter;
+    tbs.serial = serial;
+    tbs.serial_len = 1;
+    tbs.subject_key = subject;
+    tbs.n = kRsaN;
+    tbs.n_len = sizeof kRsaN;
+    tbs.e = kRsaE;
+    tbs.e_len = sizeof kRsaE;
+    tbs.ca = 1;
+    signer.key = signing;
+    signer.hash = GSEC_RSA_SHA256;
+    signer.n = kRsaN;
+    signer.n_len = sizeof kRsaN;
+    signer.e = kRsaE;
+    signer.e_len = sizeof kRsaE;
+    signer.d = kRsaD;
+    signer.d_len = sizeof kRsaD;
+  }
+  GCERT_Result issue() {
+    n = 0;
+    GCERT_Result r = gcert_x509_issue(&tbs, &signer, der, sizeof der, &n);
+    if (r != GCERT_OK) {
+      expect_zeros(der, sizeof der);
+      return r;
+    }
+    return gcert_x509_parse(der, n, &parsed);
+  }
+  GCERT_Result path() {
+    return gcert_x509_path(der, n, nullptr, nullptr, 0, der, n, kInside, 0);
+  }
+};
+
+void expect_signature(const Pss & c, uint32_t hash, uint32_t mgf, size_t salt) {
+  EXPECT_EQ(c.parsed.sig_key, GCERT_X509_RSA_PSS);
+  EXPECT_EQ(c.parsed.sig_pss.hash, hash);
+  EXPECT_EQ(c.parsed.sig_pss.mgf_hash, mgf);
+  EXPECT_EQ(c.parsed.sig_pss.salt_len, salt);
+  EXPECT_EQ(gcert_x509_signed_by(&c.parsed, &c.parsed), GCERT_OK);
+}
+
+bool holds(const Pss & c, const unsigned char * what, size_t len) {
+  for (size_t i = 0; i + len <= c.n; i++) {
+    if (std::memcmp(c.der + i, what, len) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} /* namespace */
+
+TEST(X509IssuePss, AnUnlimitedKeyIsCertifiedWithoutParameters) {
+  Pss c(GCERT_X509_RSA_PSS, GCERT_X509_RSA_PSS);
+  ASSERT_EQ(c.issue(), GCERT_OK);
+  EXPECT_EQ(c.parsed.key, GCERT_X509_RSA_PSS);
+  EXPECT_EQ(c.parsed.key_pss.hash, 0u);
+  expect_signature(c, GSEC_RSA_SHA256, GSEC_RSA_SHA256, 32);
+  EXPECT_EQ(c.path(), GCERT_OK);
+  /* SEQUENCE { id-RSASSA-PSS }, nothing after it: not even a NULL. */
+  const unsigned char bare[] = {0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48,
+      0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
+  EXPECT_TRUE(holds(c, bare, sizeof bare));
+}
+
+TEST(X509IssuePss, ALimitedKeyStatesItsLimitAndSignsWithinIt) {
+  const struct {
+    uint32_t hash, mgf;
+    size_t salt, want;
+  } rows[] = {
+    {GSEC_RSA_SHA256, GSEC_RSA_SHA256, 32, 32},
+    {GSEC_RSA_SHA384, GSEC_RSA_SHA384, 64, 64},
+    /* A shorter limit than the digest: the digest's length is used. */
+    {GSEC_RSA_SHA512, GSEC_RSA_SHA256, 20, 64},
+    {GSEC_RSA_SHA3_256, GSEC_RSA_SHA3_256, 0, 32},
+  };
+  for (const auto & row : rows) {
+    SCOPED_TRACE(row.hash);
+    Pss c(GCERT_X509_RSA_PSS, GCERT_X509_RSA_PSS);
+    c.tbs.subject_pss = params(row.hash, row.mgf, row.salt);
+    c.signer.key_pss = c.tbs.subject_pss;
+    c.signer.hash = 0;
+    ASSERT_EQ(c.issue(), GCERT_OK);
+    EXPECT_EQ(c.parsed.key_pss.hash, row.hash);
+    EXPECT_EQ(c.parsed.key_pss.mgf_hash, row.mgf);
+    EXPECT_EQ(c.parsed.key_pss.salt_len, row.salt);
+    expect_signature(c, row.hash, row.mgf, row.want);
+    EXPECT_EQ(c.path(), GCERT_OK);
+  }
+}
+
+TEST(X509IssuePss, AnRsaKeySignsPssWhenAsked) {
+  Pss c(GCERT_X509_RSA, GCERT_X509_RSA);
+  c.signer.hash = 0;
+  c.signer.sig_pss = params(GSEC_RSA_SHA384, GSEC_RSA_SHA256, 0);
+  ASSERT_EQ(c.issue(), GCERT_OK);
+  EXPECT_EQ(c.parsed.key, GCERT_X509_RSA);
+  expect_signature(c, GSEC_RSA_SHA384, GSEC_RSA_SHA256, 0);
+  EXPECT_EQ(c.path(), GCERT_OK);
+}
+
+TEST(X509IssuePss, WhatTheSigningKeysLimitForbidsIsNotSigned) {
+  const GCERT_PssParams limit = params(GSEC_RSA_SHA256, GSEC_RSA_SHA256, 40);
+  const GCERT_PssParams within = params(GSEC_RSA_SHA256, GSEC_RSA_SHA256, 41);
+  const GCERT_PssParams outside[] = {
+    params(GSEC_RSA_SHA384, GSEC_RSA_SHA256, 48),
+    params(GSEC_RSA_SHA256, GSEC_RSA_SHA384, 40),
+    params(GSEC_RSA_SHA256, GSEC_RSA_SHA256, 39),
+  };
+  /* The subject is another kind of claim: only the signing limit is tried. */
+  Pss good(GCERT_X509_RSA, GCERT_X509_RSA_PSS);
+  good.signer.key_pss = limit;
+  good.signer.sig_pss = within;
+  ASSERT_EQ(good.issue(), GCERT_OK);
+  expect_signature(good, GSEC_RSA_SHA256, GSEC_RSA_SHA256, 41);
+  for (const auto & p : outside) {
+    Pss c(GCERT_X509_RSA, GCERT_X509_RSA_PSS);
+    c.signer.key_pss = limit;
+    c.signer.sig_pss = p;
+    c.signer.hash = 0;
+    EXPECT_EQ(c.issue(), GCERT_ERR_INVALID);
+  }
+  Pss other(GCERT_X509_RSA, GCERT_X509_RSA_PSS);
+  other.signer.key_pss = limit;
+  other.signer.hash = GSEC_RSA_SHA384;
+  EXPECT_EQ(other.issue(), GCERT_ERR_INVALID);
+}
+
+TEST(X509IssuePss, ASaltMustFitTheModulus) {
+  /* 2048 bits: emLen 256, so SHA-256 leaves at most 222. */
+  Pss c(GCERT_X509_RSA, GCERT_X509_RSA);
+  c.signer.sig_pss = params(GSEC_RSA_SHA256, GSEC_RSA_SHA256, 222);
+  ASSERT_EQ(c.issue(), GCERT_OK);
+  expect_signature(c, GSEC_RSA_SHA256, GSEC_RSA_SHA256, 222);
+  c.signer.sig_pss.salt_len = 223;
+  EXPECT_EQ(c.issue(), GCERT_ERR_INVALID);
+
+  Pss subject(GCERT_X509_RSA_PSS, GCERT_X509_RSA_PSS);
+  subject.tbs.subject_pss = params(GSEC_RSA_SHA256, GSEC_RSA_SHA256, 222);
+  subject.signer.key_pss = subject.tbs.subject_pss;
+  EXPECT_EQ(subject.issue(), GCERT_OK);
+  subject.tbs.subject_pss.salt_len = 223;
+  subject.signer.key_pss.salt_len = 0;
+  EXPECT_EQ(subject.issue(), GCERT_ERR_INVALID);
+}
+
+TEST(X509IssuePss, WeakDigestsSignNothing) {
+  const GCERT_PssParams weak[] = {
+    params(GSEC_RSA_SHA1, GSEC_RSA_SHA1, 20),
+    params(GSEC_RSA_SHA256, GSEC_RSA_SHA1, 32),
+    params(GSEC_RSA_MD5, GSEC_RSA_MD5, 16),
+    params(GSEC_RSA_SHA256, 0, 32),
+  };
+  for (const auto & p : weak) {
+    Pss c(GCERT_X509_RSA, GCERT_X509_RSA);
+    c.signer.hash = 0;
+    c.signer.sig_pss = p;
+    EXPECT_EQ(c.issue(), GCERT_ERR_INVALID);
+  }
+  /* A key may still be certified as limited to SHA-1: that is its limit. */
+  Pss c(GCERT_X509_RSA_PSS, GCERT_X509_RSA);
+  Pss other(GCERT_X509_RSA_PSS, GCERT_X509_P256);
+  unsigned char scalar[GSEC_ECDSA_P256_LEN] = {0};
+  scalar[sizeof scalar - 1] = 1;
+  std::memset(&other.signer, 0, sizeof other.signer);
+  other.signer.key = GCERT_X509_P256;
+  other.signer.d = scalar;
+  other.signer.d_len = sizeof scalar;
+  other.tbs.subject_pss = params(GSEC_RSA_SHA1, GSEC_RSA_SHA1, 20);
+  ASSERT_EQ(other.issue(), GCERT_OK);
+  EXPECT_EQ(other.parsed.key_pss.hash, static_cast<uint32_t>(GSEC_RSA_SHA1));
+}
+
+TEST(X509IssuePss, ParametersGoOnlyWhereTheyMeanSomething) {
+  const GCERT_PssParams p = params(GSEC_RSA_SHA256, GSEC_RSA_SHA256, 32);
+  Pss subject(GCERT_X509_RSA, GCERT_X509_RSA);
+  subject.tbs.subject_pss = p;
+  EXPECT_EQ(subject.issue(), GCERT_ERR_INVALID);
+  Pss partial(GCERT_X509_RSA_PSS, GCERT_X509_RSA_PSS);
+  partial.tbs.subject_pss = params(0, 0, 32);
+  EXPECT_EQ(partial.issue(), GCERT_ERR_INVALID);
+  Pss limit(GCERT_X509_RSA, GCERT_X509_RSA);
+  limit.signer.key_pss = p;
+  EXPECT_EQ(limit.issue(), GCERT_ERR_INVALID);
+  Pss half(GCERT_X509_RSA, GCERT_X509_RSA);
+  half.signer.sig_pss = params(0, 0, 32);
+  EXPECT_EQ(half.issue(), GCERT_ERR_INVALID);
+  Pss disagree(GCERT_X509_RSA, GCERT_X509_RSA);
+  disagree.signer.hash = GSEC_RSA_SHA384;
+  disagree.signer.sig_pss = p;
+  EXPECT_EQ(disagree.issue(), GCERT_ERR_INVALID);
+}
+
+TEST(X509IssuePss, AKeysOwnCertificateKeepsItsLimit) {
+  /* PKCS#1 v1.5 over itself, from a key the certificate says does PSS only. */
+  Pss v15(GCERT_X509_RSA_PSS, GCERT_X509_RSA);
+  EXPECT_EQ(v15.issue(), GCERT_ERR_INVALID);
+  /* The limit left off the signer is still seen. */
+  Pss forgot(GCERT_X509_RSA_PSS, GCERT_X509_RSA_PSS);
+  forgot.tbs.subject_pss = params(GSEC_RSA_SHA384, GSEC_RSA_SHA384, 48);
+  EXPECT_EQ(forgot.issue(), GCERT_ERR_INVALID);
+}
+
+TEST(X509IssuePss, KeyUsageMustNameSigning) {
+  /* keyUsage, critical: keyEncipherment alone, and digitalSignature alone. */
+  const unsigned char encipher[] = {0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f,
+      0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x05, 0x20};
+  const unsigned char sign[] = {0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f,
+      0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80};
+  Pss c(GCERT_X509_RSA_PSS, GCERT_X509_RSA_PSS);
+  c.tbs.ca = 0;
+  c.tbs.extensions = sign;
+  c.tbs.extensions_len = sizeof sign;
+  EXPECT_EQ(c.issue(), GCERT_OK);
+  c.tbs.extensions = encipher;
+  c.tbs.extensions_len = sizeof encipher;
+  EXPECT_EQ(c.issue(), GCERT_ERR_INVALID);
+}
