@@ -2430,11 +2430,13 @@ static GCERT_Result run(Ctx * c, const GCERT_X509 * cert, const GCERT_X509 * iss
   return GCERT_OK;
 }
 
-/* Whatever limit stopped a single-evidence check, @p out says so, and
- * gcert_revocation_verdict refuses it even from a caller that ignored the
- * result. A revocation already found stands. */
+/* Whatever limit stopped a single-evidence check, or memory running out, what
+ * was not read may revoke: @p out says so, and gcert_revocation_verdict
+ * refuses it even from a caller that ignored the result. A revocation already
+ * found stands. */
 static GCERT_Result limit_reason(GCERT_Result r, GCERT_Revocation * out) {
-  if (r == GCERT_ERR_LIMIT && out != NULL && out->status != GCERT_REVOCATION_REVOKED) {
+  if ((r == GCERT_ERR_LIMIT || r == GCERT_ERR_OOM) && out != NULL &&
+      out->status != GCERT_REVOCATION_REVOKED) {
     unusable(out, GCERT_REVOCATION_LIMIT);
   }
   return r;

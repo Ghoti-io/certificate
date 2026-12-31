@@ -261,6 +261,50 @@ TEST(RevocationCrl, NoNextUpdateUsesTheAgeLimit) {
       GCERT_REVOCATION_STALE);
 }
 
+TEST(RevocationCrl, OutOfMemoryRefusesUnderSoftFail) {
+  Fx f;
+  struct Fail {
+    size_t calls = 0;
+    size_t at = 0;
+  } state;
+  GCERT_Allocator a;
+  a.ctx = &state;
+  a.malloc_fn = [](void * ctx, size_t n) -> void * {
+    auto * c = static_cast<Fail *>(ctx);
+    return ++c->calls == c->at ? nullptr : std::malloc(n == 0 ? 1 : n);
+  };
+  a.calloc_fn = [](void * ctx, size_t m, size_t n) -> void * {
+    auto * c = static_cast<Fail *>(ctx);
+    return ++c->calls == c->at ? nullptr : std::calloc(m == 0 ? 1 : m, n == 0 ? 1 : n);
+  };
+  a.realloc_fn = [](void * ctx, void * old, size_t n) -> void * {
+    auto * c = static_cast<Fail *>(ctx);
+    return ++c->calls == c->at ? nullptr : std::realloc(old, n == 0 ? 1 : n);
+  };
+  a.free_fn = [](void *, void * q) { std::free(q); };
+  GCERT_RevocationPolicy soft;
+  gcert_revocation_policy_default(&soft);
+  soft.soft_fail = 1;
+  GCERT_CrlCandidate one = {&f.crl, nullptr};
+  GCERT_CrlOptions opt;
+  std::memset(&opt, 0, sizeof opt);
+  opt.alloc = &a;
+  GCERT_Revocation r;
+  ASSERT_EQ(gcert_crl_check(&f.good, &f.ca, &one, 1, &opt, f.crl.this_update + 1, &r),
+      GCERT_OK);
+  ASSERT_EQ(r.status, GCERT_REVOCATION_GOOD);
+  const size_t calls = state.calls;
+  ASSERT_GE(calls, 1u);
+  for (size_t at = 1; at <= calls; at++) {
+    state.calls = 0;
+    state.at = at;
+    ASSERT_EQ(gcert_crl_check(&f.good, &f.ca, &one, 1, &opt, f.crl.this_update + 1, &r),
+        GCERT_ERR_OOM) << at;
+    EXPECT_EQ(r.reason, GCERT_REVOCATION_LIMIT) << at;
+    EXPECT_EQ(gcert_revocation_verdict(&r, 1, &soft), GCERT_ERR_MISMATCH) << at;
+  }
+}
+
 TEST(RevocationCrl, Arguments) {
   Fx f;
   GCERT_Revocation r;

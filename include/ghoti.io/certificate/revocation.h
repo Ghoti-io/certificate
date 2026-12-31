@@ -268,7 +268,8 @@ typedef enum GCERT_RevocationReason {
    * (::GCERT_RevocationOutcome::reason), GCERT_RevocationCheck's
    * signature-verification budget was spent first. From ::gcert_crl_check and
    * ::gcert_ocsp_check, only beside ::GCERT_ERR_LIMIT, whichever limit it
-   * was. ::gcert_revocation_verdict refuses on it in every mode.
+   * was, or ::GCERT_ERR_OOM. ::gcert_revocation_verdict refuses on it in every
+   * mode.
    */
   GCERT_REVOCATION_LIMIT,
   /**
@@ -725,7 +726,8 @@ GCERT_API void gcert_revocation_policy_default(GCERT_RevocationPolicy * policy);
  *   GCERT_Limits::max_crl_weak_work as above (@p out says
  *   ::GCERT_REVOCATION_LIMIT unless it says revoked); ::GCERT_ERR_OOM, which ends the check:
  *   @p out says ::GCERT_REVOCATION_REVOKED, as above, when a revocation was
- *   found before it, and ::GCERT_REVOCATION_MALFORMED otherwise; or
+ *   found before it, and ::GCERT_REVOCATION_LIMIT otherwise, which the verdict
+ *   refuses; or
  *   ::GCERT_ERR_INVALID for a malformed call (a NULL argument, a count
  *   without its array, an index built from another list).
  */
@@ -836,10 +838,9 @@ GCERT_API GCERT_Result gcert_crl_check(const GCERT_X509 * cert, const GCERT_X509
  * @param opt NULL for the defaults; see ::GCERT_OcspOptions.
  * @param out Always written. Not NULL.
  * @return ::GCERT_OK; ::GCERT_ERR_LIMIT when the response has more entries
- *   or certificates than the limits allow (and @p out says
- *   ::GCERT_REVOCATION_MALFORMED); ::GCERT_ERR_OOM when step 3 runs out of
- *   memory (@p out says ::GCERT_REVOCATION_RESPONDER if the responder was
- *   found revoked first, ::GCERT_REVOCATION_MALFORMED otherwise);
+ *   or certificates than the limits allow; ::GCERT_ERR_OOM when memory runs
+ *   out. Beside either, @p out says ::GCERT_REVOCATION_LIMIT, which the
+ *   verdict refuses;
  *   ::GCERT_ERR_INVALID for a malformed call
  *   (a NULL argument, a count without its array, a nonce longer than
  *   ::GCERT_OCSP_NONCE_MAX); or ::GCERT_ERR_INTERNAL when a hash fails.

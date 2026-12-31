@@ -209,7 +209,8 @@ those naming the certificate first and then the latest, so the order the
 caller passed them in still chooses nothing. A revocation found by then is
 the answer. With none, the check returns `GCERT_ERR_LIMIT` with the reason
 `GCERT_REVOCATION_LIMIT`, which `gcert_revocation_verdict` refuses under soft
-fail too, because an unread list may revoke. So the bound never turns a revoked
+fail too, because an unread list may revoke; a single-evidence check that runs
+out of memory says the same beside `GCERT_ERR_OOM`. So the bound never turns a revoked
 answer into a good one or into one that may be passed over. An OCSP response
 that itself states the certificate revoked keeps saying so when its
 responder's lists pass the bound, no weak list being able to take that away.
