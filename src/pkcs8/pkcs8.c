@@ -55,6 +55,14 @@ static const unsigned char OID_P521[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
 static const unsigned char OID_ED25519[] = {
   0x2b, 0x65, 0x70
 };
+static const unsigned char OID_ED448[] = {0x2b, 0x65, 0x71};
+/* RFC 5639 section 4.1. */
+static const unsigned char OID_BRAINPOOLP256R1[] = {
+  0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07};
+static const unsigned char OID_BRAINPOOLP384R1[] = {
+  0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0b};
+static const unsigned char OID_BRAINPOOLP512R1[] = {
+  0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0d};
 
 static void clear_out(GCERT_Pkcs8 * out) {
   out->kind = 0;
@@ -196,6 +204,12 @@ static uint32_t ec_curve(const GCERT_Der * oid, size_t * width) {
     {OID_P256, sizeof OID_P256, 32, GCERT_PKCS8_P256},
     {OID_P384, sizeof OID_P384, 48, GCERT_PKCS8_P384},
     {OID_P521, sizeof OID_P521, 66, GCERT_PKCS8_P521},
+    {OID_BRAINPOOLP256R1, sizeof OID_BRAINPOOLP256R1, 32,
+        GCERT_PKCS8_BRAINPOOLP256R1},
+    {OID_BRAINPOOLP384R1, sizeof OID_BRAINPOOLP384R1, 48,
+        GCERT_PKCS8_BRAINPOOLP384R1},
+    {OID_BRAINPOOLP512R1, sizeof OID_BRAINPOOLP512R1, 64,
+        GCERT_PKCS8_BRAINPOOLP512R1},
   };
   size_t i;
 
@@ -226,8 +240,11 @@ GCERT_Result gcert_pkcs8_ec_tail(const unsigned char * cursor, size_t left,
     uint32_t kind, int curve_given, GCERT_Pkcs8 * out) {
   GCERT_Der field;
   GCERT_Der inner;
-  size_t width = kind == GCERT_PKCS8_P256 ? 32u
-      : (kind == GCERT_PKCS8_P384 ? 48u : (kind == GCERT_PKCS8_P521 ? 66u : 0u));
+  size_t width = kind == GCERT_PKCS8_P256 || kind == GCERT_PKCS8_BRAINPOOLP256R1
+      ? 32u
+      : kind == GCERT_PKCS8_P384 || kind == GCERT_PKCS8_BRAINPOOLP384R1 ? 48u
+      : kind == GCERT_PKCS8_P521 ? 66u
+      : kind == GCERT_PKCS8_BRAINPOOLP512R1 ? 64u : 0u;
   int next = 0; /* the first of parameters [0] and publicKey [1] still allowed */
 
   while (left != 0) {
@@ -244,6 +261,13 @@ GCERT_Result gcert_pkcs8_ec_tail(const unsigned char * cursor, size_t left,
       uint32_t named = ec_curve(&inner, &named_width);
       if (named == 0 && !curve_given) {
         return GCERT_ERR_UNSUPPORTED; /* a curve this library does not read */
+      }
+      /* A SEC1 key's curve is what its parameters name, when that curve's
+       * scalars are the length given: the length alone says a NIST curve. */
+      if (!curve_given && named != 0 && named_width == out->scalar_len) {
+        kind = named;
+        width = named_width;
+        out->kind = named;
       }
       if (named == 0 || named != kind) {
         return GCERT_ERR_CORRUPT; /* not the curve the rest of the key is on */
@@ -598,6 +622,8 @@ static GCERT_Result check_public(const unsigned char * p, size_t n, const GCERT_
     result = n == pq->pk_len ? GCERT_OK : GCERT_ERR_CORRUPT;
   } else if (out->kind == GCERT_PKCS8_ED25519) {
     result = n == 32 ? GCERT_OK : GCERT_ERR_CORRUPT; /* RFC 8410 section 4 */
+  } else if (out->kind == GCERT_PKCS8_ED448) {
+    result = n == 57 ? GCERT_OK : GCERT_ERR_CORRUPT;
   } else {
     return check_ec_public(p, n, out);
   }
@@ -729,7 +755,10 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
         return GCERT_ERR_CORRUPT;
       }
       result = parse_ec(field.value, field.value_len, want, kind, out);
-    } else if (gcert_der_oid_is(&oid, OID_ED25519, sizeof OID_ED25519)) {
+    } else if (gcert_der_oid_is(&oid, OID_ED25519, sizeof OID_ED25519) ||
+        gcert_der_oid_is(&oid, OID_ED448, sizeof OID_ED448)) {
+      int ed448 = gcert_der_oid_is(&oid, OID_ED448, sizeof OID_ED448);
+      size_t seed_len = ed448 ? 57u : 32u;
       if (alg_left != 0) {
         clear_out(out);
         return GCERT_ERR_CORRUPT;
@@ -746,14 +775,14 @@ GCERT_Result gcert_pkcs8_parse(const void * der, size_t len, GCERT_Pkcs8 * out) 
         result = gcert_der_tlv(field.value, field.value_len, &inner);
         if (result != GCERT_OK || inner.total_len != field.value_len ||
             !gcert_der_is(&inner, GCERT_DER_UNIVERSAL, 0, 4) ||
-            inner.value_len != 32) {
+            inner.value_len != seed_len) {
           clear_out(out);
           return GCERT_ERR_CORRUPT;
         }
         out->scalar = inner.value;
       }
-      out->scalar_len = 32;
-      out->kind = GCERT_PKCS8_ED25519;
+      out->scalar_len = seed_len;
+      out->kind = ed448 ? GCERT_PKCS8_ED448 : GCERT_PKCS8_ED25519;
       result = GCERT_OK;
     } else if ((pq = gcert_pqsig_by_oid(&oid)) != NULL) {
       /* RFC 9881 section 2 and RFC 9909 section 3: the parameters are

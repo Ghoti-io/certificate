@@ -219,7 +219,11 @@ GCERT_API GCERT_Result gcert_key_from_pem(const GCERT_Allocator * allocator,
  * - ::GCERT_PKCS8_RSA_PSS: the same numbers, and @c pss for what the key is
  *   limited to; leave @c pss.hash 0 for no limit.
  * - ::GCERT_PKCS8_P256, P384, P521: @c scalar, at the curve's full width.
+ * - ::GCERT_PKCS8_BRAINPOOLP256R1, P384R1, P512R1: @c scalar, likewise. Such
+ *   a key signs under no ::GCERT_SigScheme: it signs CMS messages and issues
+ *   certificates.
  * - ::GCERT_PKCS8_ED25519: @c scalar, the 32-byte seed.
+ * - ::GCERT_PKCS8_ED448: @c scalar, the 57-byte seed. No scheme, as above.
  * - ML-DSA: @c scalar, the 32-byte seed, or @c expanded, or both. A key made
  *   from the seed is written with the seed.
  * - SLH-DSA and HashSLH-DSA: @c scalar, the 4n bytes of FIPS 205.
@@ -455,7 +459,7 @@ GCERT_API GCERT_Result gcert_x509_verify_signature(const GCERT_X509 * cert,
  * - SHA-224 (0x0301, 0x0302, 0x0303) and DSA (0x0402, 0x0502, 0x0602), which
  *   no TLS profile this library serves allows (RFC 8446 section 4.2.3 does not
  *   define them);
- * - Ed448, because this library does not read the key;
+ * - Ed448, whose keys sign CMS messages and certificates and no handshake;
  * - the ML-DSA and SLH-DSA schemes, which are TLS 1.3 only.
  *
  * @return 1 if so, 0 if not.

@@ -120,7 +120,10 @@ SHA-1 revocation evidence in `tests/data/weak`.
 `tools/make-brainpool-ed448-fixtures.sh` makes the Brainpool and Ed448
 chains, lists, responses, signed messages and time-stamps in
 `tests/data/brainpool`, for `tests/unit/test_brainpool_ed448.cpp`: each is
-signed by OpenSSL and verified here. OpenSSL 3.5 signs no message without
+signed by OpenSSL and verified here. `tools/make-brainpool-key-fixtures.sh`
+makes private keys in `tests/data/brainpool-keys`, for
+`tests/unit/test_brainpool_ed448_keys.cpp`, which writes what it signs to
+`GCERT_TEST_OUT` when that is set, for OpenSSL to verify. OpenSSL 3.5 signs no message without
 signed attributes under Ed448 and no Ed448 time-stamp, so neither is
 compared.
 

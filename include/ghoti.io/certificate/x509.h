@@ -185,17 +185,16 @@ extern "C" {
 
 /**
  * Ed448 public key, 57 bytes, and as a signature, 114 bytes (RFC 8410,
- * RFC 8032). Verified in certificates, lists, responses and CMS; there is no
- * private key of this kind here, and no TLS scheme (::GCERT_SigScheme)
- * fits it.
+ * RFC 8032). It verifies certificates, lists, responses and CMS, and signs CMS
+ * and issued certificates; no TLS scheme (::GCERT_SigScheme) fits it.
  */
 #define GCERT_X509_ED448 35u
 
 /**
  * brainpoolP256r1 public key, x then y, 64 bytes (RFC 5639, RFC 5480).
- * Verified in certificates, lists, responses and CMS; there is no private key
- * of this kind here, and no TLS scheme (::GCERT_SigScheme) fits it, in
- * either reading. A path built by ::gcert_chain_build may hold certificates
+ * It verifies certificates, lists, responses and CMS, and signs CMS and
+ * issued certificates; no TLS scheme (::GCERT_SigScheme) fits it, in either
+ * reading. A path built by ::gcert_chain_build may hold certificates
  * signed with it, so a program that checks a peer's chain through this
  * library, TLS included, accepts such a chain unless it refuses the key kind
  * itself. The same holds for Ed448 and the two curves below.
@@ -1090,7 +1089,7 @@ GCERT_API GCERT_Result gcert_x509_hostname(const GCERT_X509 * cert,
  *
  * @p issuer and @p subject are Name values, the whole SEQUENCE. @p serial
  * is the unsigned magnitude, 1 to 20 bytes. @p point is x then y for a
- * curve, or the 32-byte Ed25519 public key. An RSA key is certified under
+ * curve, the 32-byte Ed25519 public key, or the 57-byte Ed448 one. An RSA key is certified under
  * rsaEncryption (::GCERT_X509_RSA), which limits it to nothing, or under
  * id-RSASSA-PSS (::GCERT_X509_RSA_PSS), which limits it to RSASSA-PSS and,
  * when @p subject_pss names a digest, to that digest, that MGF1 digest and a
@@ -1169,7 +1168,7 @@ typedef struct GCERT_X509_Signer {
   size_t n_len;        ///< Length of @p n.
   const void * e;      ///< RSA public exponent, when @p key is RSA.
   size_t e_len;        ///< Length of @p e.
-  const void * d;      ///< The private exponent, scalar, Ed25519 seed, ML-DSA seed or expanded key, or SLH-DSA private key.
+  const void * d;      ///< The private exponent, scalar, Ed25519 or Ed448 seed, ML-DSA seed or expanded key, or SLH-DSA private key.
   size_t d_len;        ///< Length of @p d.
   GCERT_PssParams key_pss; ///< What an ::GCERT_X509_RSA_PSS signing key is limited to; @c hash 0 for no limit. All zeros for every other kind.
   GCERT_PssParams sig_pss; ///< The RSASSA-PSS parameters to sign with; @c hash 0, with the rest 0, for the choice above. All zeros for a key that is not RSA.

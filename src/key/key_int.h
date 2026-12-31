@@ -46,6 +46,11 @@ GCERT_Result gcert_key_sign_hashed(const GCERT_Key * key, uint32_t hash,
     const GCERT_PssParams * pss, const void * digest, size_t digest_len,
     void * out, size_t cap, size_t * out_len);
 
+/** Pure Ed448 with the empty context over @p msg, which no scheme names.
+ * ::GCERT_ERR_UNSUPPORTED for another kind of key. */
+GCERT_Result gcert_key_sign_ed448(const GCERT_Key * key, const void * msg,
+    size_t msg_len, void * out, size_t cap, size_t * out_len);
+
 /**
  * ::gcert_key_matches without the RSASSA-PSS limits: the certificate holds the
  * public half of @p key. For a signer that chooses parameters within the

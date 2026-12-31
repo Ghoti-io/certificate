@@ -45,7 +45,7 @@ positive length is `GCERT_ERR_INVALID`, before any load.
 | `gcert_x509_path`, `gcert_x509_purpose`, `gcert_x509_hostname` | A chain the caller arranged, intermediates **anchor's side first**, then the leaf, at a Unix second, with both ends of each validity period inclusive. It refuses what RFC 5280 does not require a validator to refuse, because the caller of this function is making a trust decision: a link signed with MD5 or SHA-1 (or RSASSA-PSS with MGF1 over SHA-1), an RSA key below `GCERT_X509_RSA_MIN_BITS`, and an anchor outside its own dates - section 6.1 treats the anchor as trusted input, and an expired root is a thing that happens. `purpose`, when it is not 0, is one `GCERT_X509_EKU_*` bit the leaf's extendedKeyUsage must permit; `gcert_x509_purpose` is the same test for a caller that would rather apply it itself. A certificate with no extendedKeyUsage permits everything, one naming anyExtendedKeyUsage permits everything, and one naming only purposes this parser has no bit for permits nothing. An anchor with no basicConstraints is trusted as a CA, and one that says it is not a CA is rejected. Name constraints are applied to every form RFC 5280 section 4.2.1.10 defines a comparison for (directoryName, dNSName, rfc822Name with RFC 9598's SmtpUTF8Mailbox, uniformResourceIdentifier, iPAddress), as "Name constraints" below says; a constraint on otherName, x400Address, ediPartyName or registeredID refuses (`GCERT_ERR_UNSUPPORTED`) only a certificate that carries a name of that form. They apply to every certificate below the one that carries them; a self-issued intermediate (subject and issuer the same name) is exempt, as section 6.1.3 (b) says, and the leaf never is. A comparison that cannot be decided refuses the certificate with that result. Certificate policies are processed as section 6.1 says, with the default inputs (see "Certificate policies"), so a certificate's own requireExplicitPolicy is honored. RFC 7633 section 4.2.2 is applied at every link: when an issuer's TLS feature extension lists features, the certificate it issued "MUST contain ... the same set or a superset" of them, so it must have the extension and list each one (order, duplicates and extra features do not matter), or the path is `GCERT_ERR_MISMATCH`; an issuer whose list is empty constrains nothing. The anchor's list is applied too. That is a choice, not a requirement (RFC 5280 6.1 takes only the anchor's name and key as inputs), and it is the one this library makes for the anchor's name constraints. Only the issuer's own list is compared, so the constraint carries down the path link by link, and a self-issued certificate is not exempt (RFC 7633 makes no exception). The check marks the certificate's features in a 65,536-bit set, 8 KiB on the stack of `gcert_ext_tls_feature_covers`, and looks up the issuer's, so it is linear. The path does not check revocation; `gcert_revocation_check_path` checks a validated path's. A wildcard is only the entire leftmost label. |
 | `gcert_x509_path_policy`, `gcert_policy_set_next` | The same path check with the four policy inputs of section 6.1.1 (`GCERT_PolicyInputs`), limits and an allocator, and the user-constrained policy set as its answer (`GCERT_PolicySet`): any-policy, or up to `GCERT_X509_POLICY_SET_MAX` OIDs viewed in the caller's certificates or inputs, and whether an explicit policy was required. `set_next` walks the OIDs. See "Certificate policies". |
 | `gcert_x509_name_equal` | Whether two distinguished names are the same name, as RFC 5280 section 7.1 says, over RFC 4518's string preparation: see "How names are compared". `GCERT_OK` is equal and `GCERT_ERR_MISMATCH` is not; `GCERT_ERR_CORRUPT`, `GCERT_ERR_UNSUPPORTED` and `GCERT_ERR_LIMIT` mean it could not be decided, and none of them is equality. It is the comparison every other function here uses. |
-| `gcert_x509_issue` | A certificate built and signed with P-256, P-384, P-521, Ed25519, ML-DSA, SLH-DSA, or RSA (PKCS#1 v1.5 or RSASSA-PSS), for a subject key of any of those kinds or an id-RSASSA-PSS one, with `GCERT_X509_Tbs::extensions` (whole Extension TLVs the caller encoded) appended verbatim after the extensions it writes. The result is parsed with `gcert_x509_parse` before it is returned, and one that does not parse is `GCERT_ERR_INVALID`, so `GCERT_OK` always means it parses. A failure wipes the output. |
+| `gcert_x509_issue` | A certificate built and signed with P-256, P-384, P-521, a Brainpool curve, Ed25519, Ed448, ML-DSA, SLH-DSA, or RSA (PKCS#1 v1.5 or RSASSA-PSS), for a subject key of any of those kinds or an id-RSASSA-PSS one, with `GCERT_X509_Tbs::extensions` (whole Extension TLVs the caller encoded) appended verbatim after the extensions it writes. The result is parsed with `gcert_x509_parse` before it is returned, and one that does not parse is `GCERT_ERR_INVALID`, so `GCERT_OK` always means it parses. A failure wipes the output. |
 | `gcert_crl_parse`, `gcert_crl_signed_by`, `gcert_crl_contains`, `gcert_crl_freshest_next`, `gcert_crl_aia_next`, `gcert_crl_index_build`, `gcert_crl_index_free` | A revocation list, RFC 5280 5. The parse is a view: every CRL extension RFC 5280 defines is read whatever its criticality (authorityKeyIdentifier, cRLNumber, issuingDistributionPoint field by field, deltaCRLIndicator, freshestCRL and authorityInfoAccess, the last two walked as certificates' are), and the entries are left in the caller's buffer, so a list of millions costs nothing to parse; its size is bounded by `GCERT_Limits::max_crl_bytes` (64 MiB), not by a certificate's 64 KiB. The index walks and checks every entry once (reasonCode, invalidityDate, certificateIssuer carried forward as 5.3.3 says; more than `GCERT_CRL_ENTRY_EXTENSIONS_MAX` (32) extensions in one entry is `GCERT_ERR_LIMIT`, as too many CRL extensions is, so the per-entry repeat check stays small across millions of entries) and sorts them by issuer and serial, at most `max_crl_entries` (4,000,000). A lookup is a binary search within each certificateIssuer group, log n, but the groups are compared with the certificate's issuer one after another by RFC 5280 7.1's name comparison, since names have no canonical form to sort by: linear in the number of groups, one on a list that is not indirect. Only the list's signer can add groups, so the check looks entries up only after the signature has verified. A duplicate for the certificate asked about is `GCERT_ERR_CORRUPT` from the index as from the walk; a duplicate for another certificate does not fail the build. Without an index the check walks the list. A serial lookup is a hit `GCERT_OK` or an absent serial `GCERT_ERR_MISMATCH`. See "CRLs". Fetching the list stays with the caller. |
 | `gcert_ocsp_parse`, `gcert_ocsp_signed_by`, `gcert_ocsp_status`, `gcert_ocsp_responder_id`, `gcert_ocsp_cert_next`, `gcert_ocsp_nonce` | A basic response, RFC 6960. The caller supplies the issuer-name and issuer-key hashes; a CertID that is not in the response is `GCERT_ERR_MISMATCH`. `GCERT_Ocsp::produced_at` and `GCERT_Ocsp_Single`'s `this_update`, `next_update` and `reason_code` (the CRLReason of a revocation, strictly an ENUMERATED 0 to 10 other than 7) are what make the response's age and meaning visible. The ResponderID is read in both forms (a Name, or the 20-octet SHA-1 of a key), the `certs` field is walked one certificate at a time (at most `GCERT_OCSP_CERTS_DEFAULT`, 4), and the RFC 8954 nonce is read as the OCTET STRING its extnValue holds; one present twice, or not 1 to 32 octets, is malformed. Every SingleResponse is parsed whole and strictly, including one for another certificate. Fetching the response stays with the caller. |
 | `gcert_ocsp_request_build`, `gcert_ocsp_nonce_generate`, `gcert_ocsp_request_url` | An OCSPRequest for one certificate, RFC 6960 4.1 under the RFC 5019 profile: unsigned, one Request, the CertID hash the caller names (SHA-1 by default, as RFC 5019 says, or SHA-256, SHA-384 or SHA-512), and no requestExtensions unless the caller gives a nonce, which goes in as RFC 8954 has it (an OCTET STRING of 1 to 32 octets, 32 from the generator, which reads `security`'s random source). The certificate must name the issuer it is built against. The URL for an HTTP GET is the responder's URL, a `/` when it does not end in one, and the request's standard base64 with `+`, `/` and `=` percent-encoded (RFC 6960 A.1); RFC 5019 sends a request by GET only when that is at most 255 octets, which is the caller's choice. The base64 is the PEM encoder's. |
@@ -1514,8 +1514,8 @@ The refused code points fall in three groups:
   because no TLS profile this library serves allows them; RFC 8446 section
   4.2.3 does not define them.
 - **Ed448**, because the scheme table has no row for it: an Ed448 certificate
-  key is read and verifies certificates, lists, responses and CMS (see
-  "Brainpool and Ed448"), and no handshake.
+  key verifies and signs certificates and CMS (see "Brainpool and Ed448"), and
+  no handshake.
 
 The TLS 1.2 functions also refuse the three ML-DSA code points:
 draft-ietf-tls-mldsa defines them for TLS 1.3 alone.
@@ -1700,7 +1700,7 @@ non-negative INTEGER, is `GCERT_ERR_CORRUPT`; more than two primes is
 `GCERT_ERR_UNSUPPORTED`. A key that leaves CRT values off the end, or writes
 one as zero, is a key without them and signs with `d`.
 
-X25519, X448 and Ed448 private keys are `GCERT_ERR_UNSUPPORTED` with or without one.
+X25519 and X448 private keys are `GCERT_ERR_UNSUPPORTED` with or without one.
 
 ### Elliptic curves
 
@@ -1744,18 +1744,27 @@ PKCS#12 keys, issuing and TLS signing. The primitives are `security`'s.
 brainpoolP256r1, P384r1 and P512r1 (RFC 5639; the named-curve identifiers of
 RFC 5480) and Ed448 (RFC 8410, RFC 8032) are verified wherever a signature
 is: certificates and paths, CRLs, OCSP responses, CMS SignedData and
-time-stamp tokens. No private key of these kinds is loaded, nothing is signed
-or issued with one, and they are not CMS recipients.
+time-stamp tokens. Their private keys are read from PKCS#8 (and, for
+Brainpool, SEC1) and PKCS#12, written to PKCS#8, and sign CMS messages and
+issued certificates. `gcert_key_sign` and its siblings refuse them, since they
+name a TLS scheme and none is one of these; they are not CMS recipients.
 
 - A Brainpool key is an uncompressed point under id-ecPublicKey. Its
   signatures use the same ECDSA identifiers as the NIST curves, and any hash
   those allow. The twisted curves (brainpoolP256t1 and the rest) are not read.
 - An Ed448 key is 57 octets and a signature 114, pure Ed448 with the empty
   context, the parameters absent.
+- A SEC1 Brainpool key names its curve in `parameters`. Without them the
+  scalar's length says a NIST curve, or for 64 octets nothing.
+- An issued certificate is signed ecdsa-with-SHA256, -SHA384 or -SHA512 for
+  P256r1, P384r1 and P512r1, and CMS takes the same digest unless told
+  another.
 - In CMS, Ed448 goes with SHAKE256 and a 512-bit output (RFC 8419), named
   id-shake256 or id-shake256-len with 512. RFC 8419 gives the second for a
-  signer with signed attributes and the first for one without; OpenSSL writes
-  the first for both, and either is read in either place.
+  signer with signed attributes and the first for one without, which is what
+  is written. OpenSSL 3.5 writes the first for both and cannot verify the
+  second, so `GCERT_CMS_SIGN_SHAKE256_WITHOUT_LENGTH` writes the first; either
+  is read in either place.
 - **What changes for a TLS stack.** No signature scheme of this library fits
   these keys, under either TLS reading, so no handshake is signed with one.
   `gcert_chain_build` and `gcert_x509_path` do accept certificates signed with

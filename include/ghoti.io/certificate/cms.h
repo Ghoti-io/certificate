@@ -555,7 +555,7 @@ typedef struct GCERT_CmsSignRequest {
   int pss;                       ///< 1 to sign with RSASSA-PSS, with @p mgf_hash and @p salt_len.
   const unsigned char * digest;  ///< The digest of @p message under @p hash: what an RSA or ECDSA signer signs.
   size_t digest_len;             ///< Length of @p digest.
-  const unsigned char * message; ///< What an Ed25519, ML-DSA or SLH-DSA signer signs: the signed attributes, or the content without them.
+  const unsigned char * message; ///< What an Ed25519, Ed448, ML-DSA or SLH-DSA signer signs: the signed attributes, or the content without them.
   size_t message_len;            ///< Length of @p message.
   uint32_t mgf_hash;             ///< With @p pss, the digest MGF1 is built on (a SHAKE is its own mask function): @p hash, unless the certificate's ::GCERT_X509_RSA_PSS key names another.
   size_t salt_len;               ///< With @p pss, the salt's length: the digest's, or the longer one such a key asks for.
@@ -584,6 +584,13 @@ typedef GCERT_Result (*GCERT_CmsSignFunction)(void * context,
 #define GCERT_CMS_SIGN_NO_SIGNING_CERTIFICATE 0x08u
 /** Leave out CMSAlgorithmProtection, which RFC 8933 recommends. */
 #define GCERT_CMS_SIGN_NO_ALGORITHM_PROTECTION 0x10u
+/**
+ * For an Ed448 signer with signed attributes: name the digest id-shake256,
+ * with no parameters. RFC 8419 section 3.1 requires id-shake256-len with 512,
+ * which is what is written without this; OpenSSL 3.5 reads only id-shake256.
+ * The digest and the signature are the same. Ignored for every other signer.
+ */
+#define GCERT_CMS_SIGN_SHAKE256_WITHOUT_LENGTH 0x20u
 
 /**
  * @brief One signer of a message to be built. Zero it, then set what applies.
@@ -652,8 +659,10 @@ typedef struct GCERT_CmsNewMessage {
  * MD5 and SHA-1 are not signed with. SHA-224, SHA-256, SHA-384, SHA-512,
  * SHA3-224 to SHA3-512, SHAKE128 (32 octets) and SHAKE256 (64) are. An RSA
  * key takes a SHAKE only with ::GCERT_CMS_SIGN_PSS, as RSASSA-PSS-SHAKE, and
- * Ed25519 takes SHA-512 only. The default is SHA-256 for RSA and P-256,
- * SHA-384 for P-384, SHA-512 for P-521, Ed25519 and ML-DSA, and for SLH-DSA
+ * Ed25519 takes SHA-512 only and Ed448 SHAKE256 only. The default is SHA-256
+ * for RSA, P-256 and brainpoolP256r1, SHAKE256 for Ed448,
+ * SHA-384 for P-384 and brainpoolP384r1, SHA-512 for P-521, brainpoolP512r1,
+ * Ed25519 and ML-DSA, and for SLH-DSA
  * the hash of its set: SHA-256 or SHA-512, SHAKE128 or SHAKE256. A callback is
  * given a digest under any of these. Under ML-DSA and SLH-DSA a digest too
  * short for the key is refused, and ML-DSA without signed attributes takes
@@ -692,7 +701,7 @@ GCERT_API GCERT_Result gcert_cms_sign(const GCERT_Allocator * allocator,
  * signed.
  *
  * Sign the digest (RSA, ECDSA), or the returned octets themselves (Ed25519,
- * ML-DSA, SLH-DSA), at any later time; then call ::gcert_cms_sign with the
+ * Ed448, ML-DSA, SLH-DSA), at any later time; then call ::gcert_cms_sign with the
  * same content and signer and the signature in
  * GCERT_CmsNewSigner::signature. The attributes are made again from the same
  * inputs, octet for octet, so nothing else is kept between the two: a

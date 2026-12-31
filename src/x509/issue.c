@@ -40,6 +40,10 @@
 #include <ghoti.io/security/ecdsa_p384.h>
 #include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
+#include <ghoti.io/security/ed448.h>
+#include <ghoti.io/security/ecdsa_brainpoolp256r1.h>
+#include <ghoti.io/security/ecdsa_brainpoolp384r1.h>
+#include <ghoti.io/security/ecdsa_brainpoolp512r1.h>
 #include <ghoti.io/security/random.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/secret.h>
@@ -172,6 +176,7 @@ static const unsigned char ALG_ECDSA_SHA512[] = {
 static const unsigned char ALG_ED25519[] = {
   0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70
 };
+static const unsigned char ALG_ED448[] = {0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71};
 static const unsigned char ALG_RSA_SHA256[] = {
   0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
   0x0b, 0x05, 0x00
@@ -200,6 +205,14 @@ static const unsigned char OID_RSA[] = {
   0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01
 };
 static const unsigned char OID_ED25519[] = {0x2b, 0x65, 0x70};
+static const unsigned char OID_ED448[] = {0x2b, 0x65, 0x71};
+/* RFC 5639 section 4.1. */
+static const unsigned char OID_BRAINPOOLP256R1[] = {
+  0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07};
+static const unsigned char OID_BRAINPOOLP384R1[] = {
+  0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0b};
+static const unsigned char OID_BRAINPOOLP512R1[] = {
+  0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0d};
 static const unsigned char OID_BC[] = {0x55, 0x1d, 0x13};
 static const unsigned char OID_SAN[] = {0x55, 0x1d, 0x11};
 static const unsigned char OID_SKI[] = {0x55, 0x1d, 0x0e};
@@ -345,6 +358,22 @@ static int alg_for(const GCERT_X509_Signer * signer, const GCERT_PssParams * pss
     *alg_len = sizeof ALG_ECDSA_SHA512;
     return 1;
   }
+  if (signer->key == GCERT_X509_BRAINPOOLP256R1 ||
+      signer->key == GCERT_X509_BRAINPOOLP384R1 ||
+      signer->key == GCERT_X509_BRAINPOOLP512R1) {
+    int small = signer->key == GCERT_X509_BRAINPOOLP256R1;
+    int large = signer->key == GCERT_X509_BRAINPOOLP512R1;
+    *alg = small ? ALG_ECDSA_SHA256
+        : large ? ALG_ECDSA_SHA512 : ALG_ECDSA_SHA384;
+    *alg_len = small ? sizeof ALG_ECDSA_SHA256
+        : large ? sizeof ALG_ECDSA_SHA512 : sizeof ALG_ECDSA_SHA384;
+    return 1;
+  }
+  if (signer->key == GCERT_X509_ED448) {
+    *alg = ALG_ED448;
+    *alg_len = sizeof ALG_ED448;
+    return 1;
+  }
   if (signer->key == GCERT_X509_ED25519) {
     *alg = ALG_ED25519;
     *alg_len = sizeof ALG_ED25519;
@@ -375,8 +404,7 @@ static int alg_for(const GCERT_X509_Signer * signer, const GCERT_PssParams * pss
 }
 
 static int is_ec(uint32_t key) {
-  return key == GCERT_X509_P256 || key == GCERT_X509_P384 ||
-      key == GCERT_X509_P521;
+  return x509_is_ecdsa_key(key);
 }
 
 static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
@@ -396,6 +424,17 @@ static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
       want = 66u;
       curve = OID_P521;
       curve_len = sizeof OID_P521;
+    } else if (tbs->subject_key == GCERT_X509_BRAINPOOLP256R1) {
+      curve = OID_BRAINPOOLP256R1;
+      curve_len = sizeof OID_BRAINPOOLP256R1;
+    } else if (tbs->subject_key == GCERT_X509_BRAINPOOLP384R1) {
+      want = 48u;
+      curve = OID_BRAINPOOLP384R1;
+      curve_len = sizeof OID_BRAINPOOLP384R1;
+    } else if (tbs->subject_key == GCERT_X509_BRAINPOOLP512R1) {
+      want = 64u;
+      curve = OID_BRAINPOOLP512R1;
+      curve_len = sizeof OID_BRAINPOOLP512R1;
     }
     if (tbs->point == NULL || tbs->point_len != want * 2u) {
       o->bad = 1;
@@ -410,8 +449,10 @@ static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
     add_byte(o, 0x04);
     add(o, tbs->point, tbs->point_len);
     close_tlv(o, mark, 0x03);
-  } else if (tbs->subject_key == GCERT_X509_ED25519 || pq != NULL) {
-    size_t want = pq != NULL ? pq->pk_len : 32u;
+  } else if (tbs->subject_key == GCERT_X509_ED25519 ||
+      tbs->subject_key == GCERT_X509_ED448 || pq != NULL) {
+    size_t want = pq != NULL ? pq->pk_len
+        : tbs->subject_key == GCERT_X509_ED448 ? 57u : 32u;
     if (tbs->point == NULL || tbs->point_len != want) {
       o->bad = 1;
       return;
@@ -420,7 +461,11 @@ static void add_spki(Buf * o, const GCERT_X509_Tbs * tbs) {
       add(o, pq->alg, sizeof pq->alg);
     } else {
       mark = open_tlv(o);
-      add_oid(o, OID_ED25519, sizeof OID_ED25519);
+      if (tbs->subject_key == GCERT_X509_ED448) {
+        add_oid(o, OID_ED448, sizeof OID_ED448);
+      } else {
+        add_oid(o, OID_ED25519, sizeof OID_ED25519);
+      }
       close_tlv(o, mark, 0x30);
     }
     mark = open_tlv(o);
@@ -639,6 +684,37 @@ static GCERT_Result sign_tbs(Work * work, const GCERT_X509_Signer * signer,
     }
     *sig_len = GSEC_ECDSA_P521_SIG_LEN;
     return gcert_from_gsec(gsec_ecdsa_p521_sign(signer->d, msg, msg_len, sig));
+  }
+  if (signer->key == GCERT_X509_BRAINPOOLP256R1) {
+    if (signer->d_len != GSEC_ECDSA_BRAINPOOLP256R1_LEN) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = GSEC_ECDSA_BRAINPOOLP256R1_SIG_LEN;
+    return gcert_from_gsec(
+        gsec_ecdsa_brainpoolp256r1_sign(signer->d, msg, msg_len, sig));
+  }
+  if (signer->key == GCERT_X509_BRAINPOOLP384R1) {
+    if (signer->d_len != GSEC_ECDSA_BRAINPOOLP384R1_LEN) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = GSEC_ECDSA_BRAINPOOLP384R1_SIG_LEN;
+    return gcert_from_gsec(
+        gsec_ecdsa_brainpoolp384r1_sign(signer->d, msg, msg_len, sig));
+  }
+  if (signer->key == GCERT_X509_BRAINPOOLP512R1) {
+    if (signer->d_len != GSEC_ECDSA_BRAINPOOLP512R1_LEN) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = GSEC_ECDSA_BRAINPOOLP512R1_SIG_LEN;
+    return gcert_from_gsec(
+        gsec_ecdsa_brainpoolp512r1_sign(signer->d, msg, msg_len, sig));
+  }
+  if (signer->key == GCERT_X509_ED448) {
+    if (signer->d_len != GSEC_ED448_LEN) {
+      return GCERT_ERR_INVALID;
+    }
+    *sig_len = GSEC_ED448_SIG_LEN;
+    return gcert_from_gsec(gsec_ed448_sign(signer->d, msg, msg_len, sig));
   }
   if (signer->key == GCERT_X509_ED25519) {
     if (signer->d_len != 32u) {

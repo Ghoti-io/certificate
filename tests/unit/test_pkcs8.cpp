@@ -628,10 +628,10 @@ TEST(Pkcs8Tail, BothEllipticPointsMustBeTheScalars) {
   }
 }
 
-/* X25519, X448 and Ed448 keys are not read, whatever follows them. */
-TEST(Pkcs8Tail, OtherEdwardsAndMontgomeryKeysStayUnsupported) {
-  for (unsigned char id : {0x6e, 0x6f, 0x71}) {
-    const size_t n = id == 0x6e ? 32 : (id == 0x6f ? 56 : 57);
+/* X25519 and X448 keys are not read, whatever follows them. */
+TEST(Pkcs8Tail, MontgomeryKeysStayUnsupported) {
+  for (unsigned char id : {0x6e, 0x6f}) {
+    const size_t n = id == 0x6e ? 32 : 56;
     const Bytes der = tlv(0x30, join({tlv(0x02, {0}), tlv(0x30, tlv(0x06, {0x2b, 0x65, id})),
         tlv(0x04, tlv(0x04, Bytes(n, 7)))}));
     EXPECT_EQ(load_pkcs8(der), GCERT_ERR_UNSUPPORTED);

@@ -166,6 +166,14 @@ extern "C" {
 /** An RSA key under id-RSASSA-PSS (RFC 4055 1.2): the numbers of
  * ::GCERT_PKCS8_RSA, for RSASSA-PSS signatures only, within @c pss. */
 #define GCERT_PKCS8_RSA_PSS 33u
+/** Ed448 (RFC 8410): the 57-byte seed. */
+#define GCERT_PKCS8_ED448 34u
+/** brainpoolP256r1 (RFC 5639). */
+#define GCERT_PKCS8_BRAINPOOLP256R1 35u
+/** brainpoolP384r1. */
+#define GCERT_PKCS8_BRAINPOOLP384R1 36u
+/** brainpoolP512r1. */
+#define GCERT_PKCS8_BRAINPOOLP512R1 37u
 
 /**
  * @brief Key material viewed inside the PKCS#8 buffer.

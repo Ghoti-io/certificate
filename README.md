@@ -133,10 +133,10 @@ responses and private-key files alike. A pure SLH-DSA key also signs a TLS 1.3
 handshake, under the code points of an Internet-Draft that is not yet an RFC
 (draft-reddy-tls-slhdsa); a HashSLH-DSA key signs no handshake.
 
-Ed448 and brainpoolP256r1, P384r1 and P512r1 keys (RFC 5639) are for
-verification only: certificates and paths, CRLs, OCSP responses, CMS and
-time-stamps. No private key of these kinds is loaded, and no TLS signature
-scheme fits them. A path built here may hold certificates signed with them,
+Ed448 and brainpoolP256r1, P384r1 and P512r1 keys (RFC 5639) verify
+certificates and paths, CRLs, OCSP responses, CMS and time-stamps, and their
+private keys are loaded, written, sign CMS messages and issue certificates. No
+TLS signature scheme fits them, and they are not CMS recipients. A path built here may hold certificates signed with them,
 so a program that checks a peer's chain through this library accepts one.
 
 ## More examples

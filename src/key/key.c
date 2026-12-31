@@ -36,6 +36,10 @@
 #include <ghoti.io/security/ecdsa_p384.h>
 #include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
+#include <ghoti.io/security/ed448.h>
+#include <ghoti.io/security/ecdsa_brainpoolp256r1.h>
+#include <ghoti.io/security/ecdsa_brainpoolp384r1.h>
+#include <ghoti.io/security/ecdsa_brainpoolp512r1.h>
 #include <ghoti.io/security/hkdf.h>
 #include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/random.h>
@@ -174,6 +178,18 @@ static const Curve CURVES[] = {
       gsec_ecdsa_p384_sign_digest, gsec_ecdsa_p384_verify, gsec_ecdsa_p384_verify_digest},
   {GCERT_X509_P521, 66, gsec_ecdsa_p521_public, gsec_ecdsa_p521_sign,
       gsec_ecdsa_p521_sign_digest, gsec_ecdsa_p521_verify, gsec_ecdsa_p521_verify_digest},
+  {GCERT_X509_BRAINPOOLP256R1, 32, gsec_ecdsa_brainpoolp256r1_public,
+      gsec_ecdsa_brainpoolp256r1_sign, gsec_ecdsa_brainpoolp256r1_sign_digest,
+      gsec_ecdsa_brainpoolp256r1_verify,
+      gsec_ecdsa_brainpoolp256r1_verify_digest},
+  {GCERT_X509_BRAINPOOLP384R1, 48, gsec_ecdsa_brainpoolp384r1_public,
+      gsec_ecdsa_brainpoolp384r1_sign, gsec_ecdsa_brainpoolp384r1_sign_digest,
+      gsec_ecdsa_brainpoolp384r1_verify,
+      gsec_ecdsa_brainpoolp384r1_verify_digest},
+  {GCERT_X509_BRAINPOOLP512R1, 64, gsec_ecdsa_brainpoolp512r1_public,
+      gsec_ecdsa_brainpoolp512r1_sign, gsec_ecdsa_brainpoolp512r1_sign_digest,
+      gsec_ecdsa_brainpoolp512r1_verify,
+      gsec_ecdsa_brainpoolp512r1_verify_digest},
 };
 
 static const Curve * curve_of(uint32_t kind) {
@@ -190,6 +206,13 @@ static int is_ec(uint32_t kind) {
   return curve_of(kind) != NULL;
 }
 
+/* The curves a TLS scheme of this table, and ECDH here, are for. A Brainpool
+ * key has its own TLS code points (RFC 8734), which are not in the table. */
+static int is_nist(uint32_t kind) {
+  return kind == GCERT_X509_P256 || kind == GCERT_X509_P384 ||
+      kind == GCERT_X509_P521;
+}
+
 /* Does row @p s sign with a key of @p kind, under TLS 1.2 when @p tls12. */
 static int fits(const SchemeInfo * s, uint32_t kind, int tls12) {
   if (s == NULL || kind == 0) {
@@ -201,7 +224,7 @@ static int fits(const SchemeInfo * s, uint32_t kind, int tls12) {
     return 0;
   }
   if (tls12 && s->ec_hash != 0) {
-    return is_ec(kind);
+    return is_nist(kind);
   }
   return s->kind == kind;
 }
@@ -221,6 +244,10 @@ int gcert_key_scheme_fits_tls12(GCERT_SigScheme scheme, uint32_t kind) {
 static int fits_digest(const SchemeInfo * s, uint32_t kind) {
   if (s == NULL || (s->hash == 0 && s->ec_hash == 0)) {
     return 0;
+  }
+  /* The row ::gcert_key_sign_hashed makes, for this key and any curve. */
+  if (s->scheme == 0 && s->ec_hash != 0) {
+    return is_ec(kind) && s->kind == kind;
   }
   return fits(s, kind, 1);
 }
@@ -482,9 +509,16 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
     }
     case GCERT_PKCS8_P256:
     case GCERT_PKCS8_P384:
-    case GCERT_PKCS8_P521: {
+    case GCERT_PKCS8_P521:
+    case GCERT_PKCS8_BRAINPOOLP256R1:
+    case GCERT_PKCS8_BRAINPOOLP384R1:
+    case GCERT_PKCS8_BRAINPOOLP512R1: {
       const Curve * c = curve_of(v->kind == GCERT_PKCS8_P256 ? GCERT_X509_P256
-          : (v->kind == GCERT_PKCS8_P384 ? GCERT_X509_P384 : GCERT_X509_P521));
+          : v->kind == GCERT_PKCS8_P384 ? GCERT_X509_P384
+          : v->kind == GCERT_PKCS8_P521 ? GCERT_X509_P521
+          : v->kind == GCERT_PKCS8_BRAINPOOLP256R1 ? GCERT_X509_BRAINPOOLP256R1
+          : v->kind == GCERT_PKCS8_BRAINPOOLP384R1 ? GCERT_X509_BRAINPOOLP384R1
+          : GCERT_X509_BRAINPOOLP512R1);
       if (v->scalar_len != c->width) {
         result = GCERT_ERR_CORRUPT;
         break;
@@ -513,6 +547,21 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
       result = gcert_from_gsec(gsec_ed25519_public(k->scalar, k->pub));
       if (result == GCERT_OK && v->pub != NULL &&
           (v->pub_len != 32 || gsec_equal(v->pub, k->pub, 32) != GSEC_OK)) {
+        result = GCERT_ERR_CORRUPT;
+      }
+      break;
+    case GCERT_PKCS8_ED448:
+      if (v->scalar_len != 57) {
+        result = GCERT_ERR_CORRUPT;
+        break;
+      }
+      k->kind = GCERT_X509_ED448;
+      memcpy(k->scalar, v->scalar, 57);
+      k->scalar_len = 57;
+      k->pub_len = 57;
+      result = gcert_from_gsec(gsec_ed448_public(k->scalar, k->pub));
+      if (result == GCERT_OK && v->pub != NULL &&
+          (v->pub_len != 57 || gsec_equal(v->pub, k->pub, 57) != GSEC_OK)) {
         result = GCERT_ERR_CORRUPT;
       }
       break;
@@ -606,7 +655,11 @@ static GCERT_Result key_from_parts_body(const GCERT_Allocator * allocator,
     if (v->scalar == NULL &&
         (v->expanded == NULL || (m != NULL && m->mldsa == NULL) ||
             v->kind == GCERT_PKCS8_P256 || v->kind == GCERT_PKCS8_P384 ||
-            v->kind == GCERT_PKCS8_P521 || v->kind == GCERT_PKCS8_ED25519)) {
+            v->kind == GCERT_PKCS8_P521 || v->kind == GCERT_PKCS8_ED25519 ||
+            v->kind == GCERT_PKCS8_ED448 ||
+            v->kind == GCERT_PKCS8_BRAINPOOLP256R1 ||
+            v->kind == GCERT_PKCS8_BRAINPOOLP384R1 ||
+            v->kind == GCERT_PKCS8_BRAINPOOLP512R1)) {
       return GCERT_ERR_INVALID;
     }
   }
@@ -694,6 +747,19 @@ static const unsigned char ALG_P521[] = {
   0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23
 };
 static const unsigned char ALG_ED25519[] = {0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70};
+static const unsigned char ALG_ED448[] = {0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71};
+static const unsigned char ALG_BRAINPOOLP256R1[] = {
+  0x30, 0x14, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x09, 0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07
+};
+static const unsigned char ALG_BRAINPOOLP384R1[] = {
+  0x30, 0x14, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x09, 0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0b
+};
+static const unsigned char ALG_BRAINPOOLP512R1[] = {
+  0x30, 0x14, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x09, 0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0d
+};
 
 /* A non-negative INTEGER from a big-endian magnitude: the fewest octets, with
  * a zero in front when the first would read as a sign. */
@@ -787,10 +853,35 @@ static GCERT_Result put_private(const GCERT_Key * k, unsigned char * out, size_t
     case GCERT_X509_P256:
     case GCERT_X509_P384:
     case GCERT_X509_P521:
-      *alg = k->kind == GCERT_X509_P256 ? ALG_P256
-          : (k->kind == GCERT_X509_P384 ? ALG_P384 : ALG_P521);
-      *alg_len = k->kind == GCERT_X509_P256 ? sizeof ALG_P256 : sizeof ALG_P384;
+    case GCERT_X509_BRAINPOOLP256R1:
+    case GCERT_X509_BRAINPOOLP384R1:
+    case GCERT_X509_BRAINPOOLP512R1:
+      if (k->kind == GCERT_X509_P256) {
+        *alg = ALG_P256;
+        *alg_len = sizeof ALG_P256;
+      } else if (k->kind == GCERT_X509_P384) {
+        *alg = ALG_P384;
+        *alg_len = sizeof ALG_P384;
+      } else if (k->kind == GCERT_X509_P521) {
+        *alg = ALG_P521;
+        *alg_len = sizeof ALG_P521;
+      } else if (k->kind == GCERT_X509_BRAINPOOLP256R1) {
+        *alg = ALG_BRAINPOOLP256R1;
+        *alg_len = sizeof ALG_BRAINPOOLP256R1;
+      } else if (k->kind == GCERT_X509_BRAINPOOLP384R1) {
+        *alg = ALG_BRAINPOOLP384R1;
+        *alg_len = sizeof ALG_BRAINPOOLP384R1;
+      } else {
+        *alg = ALG_BRAINPOOLP512R1;
+        *alg_len = sizeof ALG_BRAINPOOLP512R1;
+      }
       *len = put_ec(k, *alg, *alg_len, out);
+      return GCERT_OK;
+    case GCERT_X509_ED448:
+      memcpy(out, k->scalar, 57);
+      *len = gcert_der_wrap(out, 57, 0x04);
+      *alg = ALG_ED448;
+      *alg_len = sizeof ALG_ED448;
       return GCERT_OK;
     case GCERT_X509_ED25519:
       /* CurvePrivateKey, an OCTET STRING (RFC 8410 section 7). */
@@ -1246,7 +1337,10 @@ static GCERT_Result sign_row(const GCERT_Key * k, const SchemeInfo * s, SignAs a
       break;
     case GCERT_X509_P256:
     case GCERT_X509_P384:
-    case GCERT_X509_P521: {
+    case GCERT_X509_P521:
+    case GCERT_X509_BRAINPOOLP256R1:
+    case GCERT_X509_BRAINPOOLP384R1:
+    case GCERT_X509_BRAINPOOLP512R1: {
       const Curve * c = curve_of(k->kind);
       unsigned char der[ECDSA_DER_MAX];
       if (as == SIGN_DIGEST) {
@@ -1372,6 +1466,31 @@ GCERT_Result gcert_key_sign_hashed(const GCERT_Key * k, uint32_t hash,
       out_len);
 }
 
+GCERT_Result gcert_key_sign_ed448(const GCERT_Key * k, const void * msg,
+    size_t msg_len, void * out, size_t cap, size_t * out_len) {
+  GCERT_Result result;
+
+  if (k == NULL || (msg == NULL && msg_len != 0) || out == NULL ||
+      out_len == NULL) {
+    return GCERT_ERR_INVALID;
+  }
+  *out_len = 0;
+  if (k->kind != GCERT_X509_ED448) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
+  if (cap < GSEC_ED448_SIG_LEN) {
+    (void)gsec_wipe(out, cap);
+    return GCERT_ERR_LIMIT;
+  }
+  result = gcert_from_gsec(gsec_ed448_sign(k->scalar, msg, msg_len, out));
+  if (result == GCERT_OK) {
+    *out_len = GSEC_ED448_SIG_LEN;
+  } else {
+    (void)gsec_wipe(out, cap);
+  }
+  return result;
+}
+
 size_t gcert_key_signature_max(const GCERT_Key * k) {
   const GCERT_PqSig * m;
 
@@ -1387,6 +1506,14 @@ size_t gcert_key_signature_max(const GCERT_Key * k) {
       return 104u; /* ... of at most 49 */
     case GCERT_X509_P521:
       return ECDSA_DER_MAX; /* ... of at most 66, the top byte being 0 or 1 */
+    case GCERT_X509_BRAINPOOLP256R1:
+      return 72u;
+    case GCERT_X509_BRAINPOOLP384R1:
+      return 104u;
+    case GCERT_X509_BRAINPOOLP512R1:
+      return 137u; /* ... of at most 65, past the short form of a length */
+    case GCERT_X509_ED448:
+      return GSEC_ED448_SIG_LEN;
     case GCERT_X509_RSA:
     case GCERT_X509_RSA_PSS:
       return k->n_len;
@@ -1539,7 +1666,7 @@ GCERT_Result gcert_key_ecdh(const GCERT_Key * key, const void * peer,
   const Curve * c = curve_of(key->kind);
   GSEC_Result made;
 
-  if (c == NULL || peer_len != 2u * c->width) {
+  if (c == NULL || !is_nist(key->kind) || peer_len != 2u * c->width) {
     return GCERT_ERR_MISMATCH;
   }
   made = key->kind == GCERT_X509_P256
