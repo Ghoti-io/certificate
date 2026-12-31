@@ -2179,6 +2179,11 @@ subject key identifier and public key, so it reads certificates with X25519
 and ML-KEM keys, which `gcert_x509_parse` refuses; a path to such a
 certificate cannot be checked by this library.
 
+**The originator key.** An ECDH message names the recipient's curve in the
+`originatorKey`'s algorithm. RFC 5753 section 3.1.1 permits that or no
+parameters, and some readers open only the first; a message of either form is
+opened. For X25519 there are none (RFC 8418 section 3.1).
+
 **Private keys.** RSA and elliptic-curve keys are `GCERT_Key`. X25519 and
 ML-KEM keys are given as unencrypted PKCS #8 in DER (RFC 8410, RFC 9935). An
 ML-KEM key must hold the expanded decapsulation key: the seed-only form needs

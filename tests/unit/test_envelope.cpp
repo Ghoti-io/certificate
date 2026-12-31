@@ -1032,6 +1032,56 @@ void rekey_x25519(Node & m, const Bytes & z, const Bytes * ukm, bool hkdf,
   seal_gcm(m, cek, text);
 }
 
+/* originatorKey names the recipient's curve (RFC 5753 sections 3.1.1 and
+ * 7.1.2), a message that leaves it out is still opened, and X25519's has no
+ * parameters (RFC 8418 section 3.1). */
+TEST(Envelope, TheOriginatorKeyNamesItsCurve) {
+  struct Curve {
+    const char * name;
+    Bytes oid;
+  };
+  const Curve curves[] = {
+      {"p256", {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07}},
+      {"p384", {0x2b, 0x81, 0x04, 0x00, 0x22}},
+      {"p521", {0x2b, 0x81, 0x04, 0x00, 0x23}},
+      {"x25519", {}}};
+  const Bytes content(10, 'c');
+  for (const Curve & curve : curves) {
+    SCOPED_TRACE(curve.name);
+    const Who who(curve.name);
+    const Bytes message = build(content, GCERT_CMS_AES_128_GCM, {who.to()});
+    if (const char * out = std::getenv("GCERT_TEST_OUT")) {
+      std::ofstream(std::string(out) + "/to-" + curve.name + ".der",
+          std::ios::binary)
+          .write(reinterpret_cast<const char *>(message.data()),
+              static_cast<std::streamsize>(message.size()));
+    }
+    {
+      const View view(message);
+      ASSERT_NE(view.d, nullptr);
+      const GCERT_CmsAlgorithm & a = view.d->recipients[0].originator_algorithm;
+      Bytes want;
+      if (!curve.oid.empty()) {
+        want = {0x06, static_cast<unsigned char>(curve.oid.size())};
+        want.insert(want.end(), curve.oid.begin(), curve.oid.end());
+      }
+      EXPECT_EQ(Bytes(a.parameters, a.parameters + a.parameters_len), want);
+    }
+    if (curve.oid.empty()) {
+      continue;
+    }
+    /* The same message with the parameters left out, as it was written. */
+    Node m = Node::parse(message);
+    Node & kari = first_recipient(m);
+    Node & algorithm = kari.kids[1].kids[0].kids[0];
+    ASSERT_EQ(algorithm.kids.size(), 2u);
+    algorithm.kids.pop_back();
+    const Opened o = open(m.der(), who.input());
+    ASSERT_EQ(o.result, GCERT_OK);
+    EXPECT_EQ(o.content, content);
+  }
+}
+
 TEST(Envelope, UserKeyingMaterialEntersTheDerivation) {
   Who x("x25519");
   const Bytes text(24, 'u');

@@ -319,8 +319,18 @@ static GCERT_Result agreement_recipient(const GCERT_Allocator * a, Buf * b,
   /* originator [0] EXPLICIT { originatorKey [1] IMPLICIT }. */
   mark = b->len;
   inner = b->len;
-  put_algorithm_oid(b,
-      width == 0 ? gcert_cms_oid_x25519 : gcert_cms_oid_ec_public_key);
+  if (width == 0) {
+    /* RFC 8418 section 3.1: no parameters. */
+    put_algorithm_oid(b, gcert_cms_oid_x25519);
+  } else {
+    /* RFC 5753 section 3.1.1 lets the parameters be absent or the named
+     * curve, which must then be the recipient's (7.1.2). It is written,
+     * since there are readers that do not open a message without it. */
+    size_t algorithm = b->len;
+    put_oid(b, gcert_cms_oid_ec_public_key);
+    put_value(b, TAG_OID, cert->key_parameter, cert->key_parameter_len);
+    wrap(b, algorithm, TAG_SEQUENCE);
+  }
   {
     size_t bits = b->len;
     static const unsigned char unused = 0;
