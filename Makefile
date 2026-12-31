@@ -296,7 +296,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # check-symbols is right to reject in a shipping library.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-secret check-harden \
 	check-depfiles check-analyzer check-foundation check-fixture-options check-lifetime-anchors check-fuzz-ub check-sanitizer-build \
-	check-ct examples check-example-pkcs8 check-example-cms
+	check-ct examples check-example-pkcs8 check-example-cms check-example-revoke
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1 --suppressions=tests/valgrind.supp
 
@@ -633,6 +633,32 @@ endif
 
 # What the cms example's exit status promises: success only for a signature
 # that verifies over intact content with nothing weak about it.
+# `revoke past` run as a user would run it, over the fixtures of a check of a
+# past instant (tests/data/past): each row is the instant, the line printed,
+# the exit status, and the evidence.
+EXAMPLE_REVOKE := $(APP_DIR)/examples/revoke$(EXE_EXTENSION)
+.PHONY: check-example-revoke
+check-example-revoke: $(EXAMPLE_REVOKE)
+	@d=tests/data/past; \
+	expect() { at=$$1; want=$$2; status=$$3; shift 3; \
+		got=$$(LD_LIBRARY_PATH="$(TEST_LD_PATH)" $(EXAMPLE_REVOKE) past "$$at" 1830000000 $$d/ca.der $$d/leaf.der "$$@" 2>/dev/null); \
+		rc=$$?; \
+		if [ "$$got" != "$$want" ] || [ $$rc -ne $$status ]; then \
+			printf 'check-example-revoke: at %s with %s: "%s" (%s), not "%s" (%s)\n' "$$at" "$$*" "$$got" "$$rc" "$$want" "$$status" >&2; \
+			exit 1; \
+		fi; }; \
+	expect 1700000000 'revoked 1 1699833600' 1 --ocsp $$d/revoked-1113-sha256.ocsp; \
+	expect 1699747200 'good revoked-later 1 1699833600' 0 --ocsp $$d/revoked-1113-sha256.ocsp; \
+	expect 1699747200 'revoked 1 1699574400 weak' 1 --ocsp $$d/revoked-1110-sha1.ocsp; \
+	expect 1699747200 'good revoked-later 1 1699833600' 0 --ocsp $$d/revoked-1113-sha256.ocsp --ocsp $$d/revoked-1110-sha1.ocsp; \
+	expect 1830000000 'revoked 6 1699833600' 1 --ocsp $$d/hold-sha256.ocsp; \
+	expect 1830000000 'good' 0 --ocsp $$d/hold-sha256.ocsp --ocsp $$d/good-sha256.ocsp; \
+	expect 1830000000 'good' 0 --ocsp $$d/good-sha256.ocsp; \
+	expect 1830000000 'unusable stale' 2 --after-at --ocsp $$d/good-sha256.ocsp; \
+	expect 1700000000 'unusable none' 2; \
+	expect 1500000000 'invalid-path Verification failed' 2; \
+	printf 'check-example-revoke: revoke past answers as the fixtures say\n'
+
 EXAMPLE_CMS := $(APP_DIR)/examples/cms$(EXE_EXTENSION)
 
 check-example-cms: $(EXAMPLE_CMS)

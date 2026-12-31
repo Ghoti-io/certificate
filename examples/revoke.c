@@ -53,6 +53,25 @@
  * for revoked and 2 otherwise. `--no-deltas` sets the policy's use_deltas to
  * ignore delta CRLs.
  *
+ * `revoke past <at> <now> <anchor.der> <cert.der>... [--crl <list.der>]...
+ * [--ocsp <response.der>]... [--proven <time>] [--pool <cert.der>]...
+ * [--after-at] [--no-deltas] [--allow-sha1]` asks whether the path was revoked
+ * at the past instant <at>, say the time a time-stamp puts on a signature,
+ * from the CRLs and OCSP responses supplied, those that travel with the
+ * signature or the document (GCERT_RevocationCheck::at). <at> and <now> are
+ * seconds since 1970-01-01 UTC. The path is validated at <at>.
+ * `--proven <time>` says that the evidence named after it on the line is
+ * proven to have existed by <time>, as a time-stamp over it shows, until the
+ * next `--proven`; 0 is no proof. `--after-at` calls a certificate good only
+ * from evidence issued at or after <at>. A `--pool` certificate is one the
+ * caller chose for finding a CRL issuer, never one that came with the
+ * signature. It prints `good`, `good revoked-later <reason code> <time>` (good
+ * at <at>, and revoked from <time>, after it), `revoked <reason code> <time>`
+ * (followed by `weak` when only evidence that may only revoke states it),
+ * `unusable <reason>` or `invalid-path <result>`, and exits 0, 0, 1, 2 and 2.
+ * What each piece of evidence could not settle is said on stderr, and so are
+ * the URLs to fetch more from.
+ *
  * `revoke request <issuer.der> <cert.der> <out.der> [--hash sha1|sha256|
  * sha384|sha512] [--nonce <64 hex digits>]` writes a request; `revoke url
  * <base-url> <request.der>` prints the URL for an HTTP GET.
@@ -190,6 +209,9 @@ static int usage(void) {
   fprintf(stderr, "usage: revoke crl|ocsp <evidence.der> <issuer.der> <cert.der> <now> [options]\n"
                   "       revoke path <now> <anchor.der> <cert.der>... [--crl <list.der>]...\n"
                   "                   [--pool <cert.der>]... [--no-deltas] [--allow-sha1]\n"
+                  "       revoke past <at> <now> <anchor.der> <cert.der>... [--crl <list.der>]...\n"
+                  "                   [--ocsp <response.der>]... [--proven <time>] [--pool <cert.der>]...\n"
+                  "                   [--after-at] [--no-deltas] [--allow-sha1]\n"
                   "       revoke request <issuer.der> <cert.der> <out.der> [--hash H] [--nonce HEX]\n"
                   "       revoke url <base-url> <request.der>\n");
   return 3;
@@ -334,14 +356,18 @@ static unsigned char * read_all(const char * path, size_t max, size_t * n) {
 #define PATH_MAX_CRLS 64
 #define PATH_MAX_POOL 32
 
-/* What `revoke path` holds, freed in one place. */
+/* What `revoke path` and `revoke past` hold, freed in one place. */
 typedef struct Held {
   unsigned char * certs[PATH_MAX_CERTS + 1];
   size_t cert_lens[PATH_MAX_CERTS + 1];
   unsigned char * lists[PATH_MAX_CRLS];
   size_t list_lens[PATH_MAX_CRLS];
   const char * list_names[PATH_MAX_CRLS];
+  unsigned list_kinds[PATH_MAX_CRLS];   /* `past`: a CRL or an OCSP response */
+  int64_t list_proven[PATH_MAX_CRLS];   /* `past`: proven to exist by then */
+  const char * cert_names[PATH_MAX_CERTS + 1];
   unsigned char * extra[PATH_MAX_POOL];
+  size_t extra_lens[PATH_MAX_POOL];
   size_t ncert;
   size_t nlist;
   size_t nextra;
@@ -360,8 +386,117 @@ static void release(Held * h) {
   }
 }
 
-/* `revoke path`. */
-static int path(int argc, char ** argv) {
+/* `revoke past`, once the files are read and the path has been validated at
+ * @p at: @p parsed is the path from the anchor down. */
+static int check_past(const Held * h, const GCERT_X509 * parsed, int64_t at,
+    int64_t now, const GCERT_RevocationPolicy * policy,
+    const GCERT_Limits * limits, int after_at) {
+  GCERT_X509 leaf_first[PATH_MAX_CERTS + 1];
+  GCERT_RevocationEvidence evidence[PATH_MAX_CRLS];
+  const void * pool[PATH_MAX_POOL];
+  size_t pool_lens[PATH_MAX_POOL];
+  GCERT_RevocationCheck in;
+  GCERT_RevocationResult * out = NULL;
+  const GCERT_RevocationOutcome * shown = NULL;
+  size_t k;
+  size_t u;
+  int code;
+  GCERT_Result r;
+
+  /* The check takes the leaf first and the anchor last. */
+  for (k = 0; k < h->ncert; k++) {
+    leaf_first[k] = parsed[h->ncert - 1 - k];
+  }
+  for (k = 0; k < h->nlist; k++) {
+    evidence[k].kind = h->list_kinds[k];
+    evidence[k].der = h->lists[k];
+    evidence[k].len = h->list_lens[k];
+    evidence[k].proven_at = h->list_proven[k];
+  }
+  for (k = 0; k < h->nextra; k++) {
+    pool[k] = h->extra[k];
+    pool_lens[k] = h->extra_lens[k];
+  }
+  memset(&in, 0, sizeof in);
+  in.path = leaf_first;
+  in.path_len = h->ncert;
+  in.policy = policy;
+  in.limits = limits;
+  in.at = at;
+  in.evidence = h->nlist != 0 ? evidence : NULL;
+  in.evidence_count = h->nlist;
+  in.evidence_after_at = after_at;
+  in.pool = h->nextra != 0 ? pool : NULL;
+  in.pool_lens = h->nextra != 0 ? pool_lens : NULL;
+  in.pool_count = h->nextra;
+  r = gcert_revocation_check_path(&in, now, &out);
+  if (r != GCERT_OK) {
+    /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
+    fprintf(stderr, "revoke: %s\n", gcert_result_string(r));
+    return 3;
+  }
+  /* The certificate to speak of: from the anchor's end, the first revoked,
+   * or with none revoked the first that is not good. */
+  for (k = out->outcome_count; k-- > 0;) {
+    const GCERT_RevocationOutcome * o = &out->outcomes[k];
+    if (o->status == GCERT_OUTCOME_NOT_CHECKED) {
+      continue;
+    }
+    if (out->verdict == GCERT_PATH_REVOKED ? o->status == GCERT_OUTCOME_REVOKED
+            : o->status != GCERT_OUTCOME_GOOD) {
+      shown = o;
+      break;
+    }
+  }
+  if (out->verdict == GCERT_PATH_CHECKED) {
+    for (k = out->outcome_count; k-- > 0;) {
+      /* Good then, and revoked since. */
+      if (out->outcomes[k].status == GCERT_OUTCOME_GOOD && out->outcomes[k].revoked_at != 0) {
+        shown = &out->outcomes[k];
+        break;
+      }
+    }
+    if (shown != NULL) {
+      /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
+      printf("good revoked-later %d %lld\n", shown->reason_code, (long long)shown->revoked_at);
+    } else {
+      /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
+      printf("good\n");
+    }
+    code = 0;
+  } else if (out->verdict == GCERT_PATH_REVOKED && shown != NULL) {
+    /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
+    printf("revoked %d %lld%s\n", shown->reason_code, (long long)shown->revoked_at,
+        shown->weak ? " weak" : "");
+    code = 1;
+  } else {
+    /* Unread for want of budget, or unchecked: not known to be good. */
+    /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
+    printf("unusable %s\n", out->verdict == GCERT_PATH_UNREAD_REVOCATION || shown == NULL
+        ? "limit" : why(shown->reason));
+    code = 2;
+  }
+  for (u = 0; u < out->unused_count; u++) {
+    const GCERT_RevocationUnused * x = &out->unused[u];
+    /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
+    fprintf(stderr, "revoke: %s does not settle %s: %s\n", h->list_names[x->evidence],
+        h->cert_names[h->ncert - 1 - x->position], why(x->reason));
+  }
+  for (u = 0; u < out->target_count; u++) {
+    const GCERT_RevocationTarget * t = &out->targets[u];
+    for (k = 0; k < t->url_count; k++) {
+      if (t->urls[k].fetchable) {
+        /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
+        fprintf(stderr, "revoke: more evidence at %.*s\n", (int)t->urls[k].len, t->urls[k].url);
+      }
+    }
+  }
+  gcert_revocation_result_free(out);
+  return code;
+}
+
+/* `revoke path`, and with @p past `revoke past`. */
+static int path(int argc, char ** argv, int past) {
   static Held h;
   GCERT_X509 parsed[PATH_MAX_CERTS + 1];
   GCERT_Crl crl_views[PATH_MAX_CRLS];
@@ -376,21 +511,41 @@ static int path(int argc, char ** argv) {
   int i;
   int code = 0;
   int64_t now;
+  int64_t at = 0;
+  int64_t proven = 0;
+  int after_at = 0;
   GCERT_Limits limits;
   GCERT_RevocationPolicy policy;
   GCERT_CrlOptions copt;
   GCERT_Result r;
 
-  if (argc < 5) {
+  if (argc < 5 + past) {
     return usage();
   }
   memset(&h, 0, sizeof h);
-  now = atoll(argv[2]);
+  if (past) {
+    at = atoll(argv[2]);
+    if (at == 0) {
+      /* 0 asks about the present, which is `revoke path`. */
+      return usage();
+    }
+  }
+  now = atoll(argv[2 + past]);
   gcert_limits_default(&limits);
   gcert_revocation_policy_default(&policy);
-  for (i = 3; i < argc; i++) {
+  for (i = 3 + past; i < argc; i++) {
     size_t len = 0;
     unsigned char * b;
+    /* check-secret: allow strcmp -- command-line words, never a secret */
+    if (past && strcmp(argv[i], "--after-at") == 0) {
+      after_at = 1;
+      continue;
+    }
+    /* check-secret: allow strcmp -- command-line words, never a secret */
+    if (past && strcmp(argv[i], "--proven") == 0 && i + 1 < argc) {
+      proven = atoll(argv[++i]);
+      continue;
+    }
     /* check-secret: allow strcmp -- command-line words, never a secret */
     if (strcmp(argv[i], "--no-deltas") == 0) {
       policy.use_deltas = -1;
@@ -402,9 +557,13 @@ static int path(int argc, char ** argv) {
       continue;
     }
     /* check-secret: allow strcmp -- command-line words, never a secret */
-    if ((strcmp(argv[i], "--crl") == 0 || strcmp(argv[i], "--pool") == 0) && i + 1 < argc) {
+    if ((strcmp(argv[i], "--crl") == 0 || strcmp(argv[i], "--pool") == 0 ||
+            /* check-secret: allow strcmp -- command-line words, never a secret */
+            (past && strcmp(argv[i], "--ocsp") == 0)) && i + 1 < argc) {
       /* check-secret: allow strcmp -- command-line words, never a secret */
-      int is_list = strcmp(argv[i], "--crl") == 0;
+      int is_ocsp = strcmp(argv[i], "--ocsp") == 0;
+      /* check-secret: allow strcmp -- command-line words, never a secret */
+      int is_list = is_ocsp || strcmp(argv[i], "--crl") == 0;
       i++;
       if (is_list ? h.nlist == PATH_MAX_CRLS : (h.nextra == PATH_MAX_POOL || npool == PATH_MAX_POOL)) {
         /* check-secret: allow printf -- a usage message, never a secret */
@@ -412,7 +571,8 @@ static int path(int argc, char ** argv) {
         code = 3;
         goto done;
       }
-      b = read_all(argv[i], is_list ? limits.max_crl_bytes : GCERT_X509_DER_MAX, &len);
+      b = read_all(argv[i], is_ocsp ? GCERT_OCSP_DER_MAX
+          : is_list ? limits.max_crl_bytes : GCERT_X509_DER_MAX, &len);
       if (b == NULL) {
         /* check-secret: allow printf -- a usage message, never a secret */
         fprintf(stderr, "revoke: cannot read %s, or it is too large\n", argv[i]);
@@ -423,8 +583,11 @@ static int path(int argc, char ** argv) {
         h.lists[h.nlist] = b;
         h.list_lens[h.nlist] = len;
         h.list_names[h.nlist] = argv[i];
+        h.list_kinds[h.nlist] = is_ocsp ? GCERT_EVIDENCE_OCSP : GCERT_EVIDENCE_CRL;
+        h.list_proven[h.nlist] = proven;
         h.nlist++;
       } else {
+        h.extra_lens[h.nextra] = len;
         h.extra[h.nextra++] = b;
         pool_lens[npool] = len;
         pool[npool++] = b;
@@ -446,6 +609,7 @@ static int path(int argc, char ** argv) {
     }
     h.certs[h.ncert] = b;
     h.cert_lens[h.ncert] = len;
+    h.cert_names[h.ncert] = argv[i];
     pool[npool] = b;
     pool_lens[npool++] = len;
     h.ncert++;
@@ -459,7 +623,7 @@ static int path(int argc, char ** argv) {
     mid_lens[k - 1] = h.cert_lens[k];
   }
   r = gcert_x509_path(h.certs[h.ncert - 1], h.cert_lens[h.ncert - 1], mids, mid_lens,
-      h.ncert - 2, h.certs[0], h.cert_lens[0], now, 0);
+      h.ncert - 2, h.certs[0], h.cert_lens[0], past ? at : now, 0);
   if (r != GCERT_OK) {
     /* check-secret: allow printf -- what the example found in a public input (a name, a count, a verdict), never a private key */
     printf("invalid-path %s\n", gcert_result_string(r));
@@ -473,6 +637,12 @@ static int path(int argc, char ** argv) {
       printf("invalid-path %s\n", gcert_result_string(r));
       code = 2;
     }
+  }
+  if (past) {
+    if (code == 0) {
+      code = check_past(&h, parsed, at, now, &policy, &limits, after_at);
+    }
+    goto done;
   }
   /* A list that does not parse is no candidate: it is reported and the
    * others are checked, as gcert_crl_check would treat a list it cannot
@@ -557,7 +727,11 @@ int main(int argc, char ** argv) {
   }
   /* check-secret: allow strcmp -- command-line words, never a secret */
   if (strcmp(argv[1], "path") == 0) {
-    return path(argc, argv);
+    return path(argc, argv, 0);
+  }
+  /* check-secret: allow strcmp -- command-line words, never a secret */
+  if (strcmp(argv[1], "past") == 0) {
+    return path(argc, argv, 1);
   }
   /* check-secret: allow strcmp -- command-line words, never a secret */
   if (argc < 6 || (strcmp(argv[1], "crl") != 0 && strcmp(argv[1], "ocsp") != 0)) {
