@@ -349,7 +349,7 @@ typedef struct GCERT_Revocation {
   GCERT_RevocationStatus status;  ///< Good, revoked, or unusable.
   GCERT_RevocationReason reason;  ///< Why unusable; ::GCERT_REVOCATION_NONE otherwise.
   int64_t revoked_at;             ///< For a revocation, when (OCSP's revocationTime, a CRL entry's revocationDate); 0 when unknown.
-  int64_t invalidity_date;        ///< For a revocation on a CRL, the entry's invalidityDate (RFC 5280 5.3.2): when the key is known or suspected to have been compromised; 0 when absent, and for OCSP.
+  int64_t invalidity_date;        ///< For a revocation, the invalidityDate (RFC 5280 5.3.2) of the CRL entry or the OCSP singleExtensions: when the key is known or suspected to have been compromised; 0 when absent.
   int reason_code;                ///< For a revocation, the RFC 5280 CRLReason (6 is certificateHold); ::GCERT_REVOCATION_NO_REASON when absent.
   int64_t this_update;            ///< thisUpdate of the answer; 0 when not read.
   int64_t next_update;            ///< nextUpdate of the answer; 0 when absent or not read.
@@ -1529,9 +1529,9 @@ typedef struct GCERT_RevocationOutcome {
   GCERT_OutcomeStatus status;
   GCERT_RevocationReason reason;  ///< When no evidence is usable, why; ::GCERT_REVOCATION_NONE otherwise, and when there was no evidence.
   GCERT_EvidenceSource source;    ///< Where the deciding evidence came from: for GOOD and REVOKED the usable answer, otherwise the answer whose reason is reported.
-  int64_t revoked_at;             ///< REVOKED: the revocation time; 0 otherwise or when unknown.
-  int reason_code;                ///< REVOKED: the CRLReason, or ::GCERT_REVOCATION_NO_REASON.
-  int64_t invalidity_date;        ///< REVOKED by a CRL entry with an invalidityDate: that date; 0 otherwise.
+  int64_t revoked_at;             ///< REVOKED: the revocation time; in a check of a past instant, also on GOOD with a revocation dated after it. 0 otherwise or when unknown.
+  int reason_code;                ///< The CRLReason that goes with @p revoked_at, or ::GCERT_REVOCATION_NO_REASON.
+  int64_t invalidity_date;        ///< The invalidityDate that goes with @p revoked_at; 0 when there is none.
   int64_t expires;                ///< When the deciding evidence stops being fresh; 0 when none decided. Never after the caller's clock when @p stale is 1 (GCERT_Revocation::expires).
   int stale;                      ///< REVOKED: 1 when the revocation reported rests on evidence past its freshness, which no fresh evidence repeated (GCERT_Revocation::stale); 0 otherwise.
   int delta_only;                 ///< REVOKED: 1 when the revocation reported rests on a delta CRL with no complete list in force beside it (GCERT_Revocation::delta_only); 0 otherwise.
@@ -1746,31 +1746,37 @@ typedef struct GCERT_RevocationResult {
  * offered for every certificate, and @p local_responders, @p pool, the policy
  * and the budget mean what they always do. Each certificate comes out:
  *
- * - **revoked** when evidence shows a revocation dated at or before @p at
- *   (within the skew): the earlier of the revocation date and a CRL entry's
- *   invalidityDate, so that a key compromised before @p at and revoked after
- *   it is revoked at @p at. A certificateHold is lifted by evidence issued
- *   after it that calls the certificate good; no other reason is;
- * - **good** when evidence shows it, or shows a revocation dated after @p at,
- *   in which case GCERT_RevocationOutcome::revoked_at and ::reason_code report
- *   that later revocation;
+ * - **revoked** when any piece of evidence states a revocation dated at or
+ *   before @p at (within the skew), however old that evidence is: the earlier
+ *   of the revocation date and the invalidityDate, so that a key compromised
+ *   before @p at and revoked after it is revoked at @p at. A certificateHold,
+ *   one not dated 1970-01-01 (RFC 6960 2.2), is lifted when something issued
+ *   after it and no later than @p at calls the certificate good; nothing else
+ *   is;
+ * - **good** when evidence shows it, or shows a revocation dated after @p at
+ *   and passes everything a good answer passes, in which case
+ *   GCERT_RevocationOutcome::revoked_at, ::invalidity_date and ::reason_code
+ *   report that later revocation;
  * - **unchecked** otherwise, with @p targets saying what to fetch and
  *   GCERT_RevocationResult::unused why each piece of evidence did not serve.
  *
- * Evidence is read as of the time it would count: at @p at when it was in
- * force then, and when it was issued after @p at, at its thisUpdate, its
- * signer authorized and in force then (RFC 6960 4.2.2.2; ETSI EN 319 102-1
- * 5.2.6.4, the issuance date within the signer's validity). Evidence issued
- * after @p at therefore counts, which it does not in a check of the present
- * made at @p at. Three things bound it:
+ * What evidence states revoked is read from each list and response by itself,
+ * as of its thisUpdate: stale, superseded, or a delta without its complete
+ * list makes no difference. What calls a certificate good is read at @p at
+ * when it was in force then, and when it was issued after @p at, at its
+ * thisUpdate, its signer authorized and in force then (RFC 6960 4.2.2.2; ETSI
+ * EN 319 102-1 5.2.6.4, the issuance date within the signer's validity).
+ * Evidence issued after @p at therefore counts, which it does not in a check
+ * of the present made at @p at. Three things bound it, and each list, delta
+ * and response that good relies on is held to them:
  *
  * - good from evidence issued after the certificate's notAfter needs the
  *   issuer's word that it keeps expired certificates
  *   (::GCERT_REVOCATION_EXPIRED_CERT);
- * - good from a signer whose certificate ended before the time the evidence
- *   is proven to exist by is ::GCERT_REVOCATION_UNPROVEN, so without
- *   GCERT_RevocationEvidence::proven_at the signer must be in force at
- *   @p now. The anchor and a local responder are the caller's trust and are
+ * - good is ::GCERT_REVOCATION_UNPROVEN when the certificate's issuer, the
+ *   signer, or a certificate on the signer's path ended before the time the
+ *   evidence is proven to exist by, so without
+ *   GCERT_RevocationEvidence::proven_at they must be in force at @p now. The anchor and a local responder are the caller's trust and are
  *   not held to it;
  * - with GCERT_RevocationCheck::evidence_after_at, good only from evidence
  *   issued at or after @p at.

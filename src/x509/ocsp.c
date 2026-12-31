@@ -57,9 +57,11 @@ static const unsigned char OID_NONCE[] = {
 static const unsigned char OID_ARCHIVE_CUTOFF[] = {
   0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x06
 };
+static const unsigned char OID_INVALIDITY[] = {0x55, 0x1d, 0x18};
 
 static int known_ext(const GCERT_Der * oid) {
   return gcert_der_oid_is(oid, OID_NONCE, sizeof OID_NONCE) ||
+      gcert_der_oid_is(oid, OID_INVALIDITY, sizeof OID_INVALIDITY) ||
       gcert_der_oid_is(oid, OID_ARCHIVE_CUTOFF, sizeof OID_ARCHIVE_CUTOFF);
 }
 
@@ -130,6 +132,51 @@ static GCERT_Result walk_extensions(const unsigned char * p, size_t n,
 
 GCERT_Result gcert_ocsp_extensions_check(const unsigned char * p, size_t n) {
   return walk_extensions(p, n, NULL, NULL);
+}
+
+int gcert_ocsp_invalidity_date(const unsigned char * p, size_t n, int64_t * date) {
+  GCERT_Der seq;
+  const unsigned char * cursor;
+  size_t left;
+  int found = 0;
+  if (p == NULL || gcert_der_tlv(p, n, &seq) != GCERT_OK || seq.total_len != n ||
+      !gcert_der_is(&seq, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return 0;  /* gcert_ocsp_extensions_check says what is wrong with it */
+  }
+  cursor = seq.value;
+  left = seq.value_len;
+  while (left != 0) {
+    GCERT_Der ext;
+    GCERT_Der oid;
+    GCERT_Der field;
+    GCERT_Der when;
+    const unsigned char * ep;
+    size_t eleft;
+    if (gcert_der_next(&cursor, &left, &ext) != GCERT_OK) {
+      break;
+    }
+    ep = ext.value;
+    eleft = ext.value_len;
+    if (gcert_der_next(&ep, &eleft, &oid) != GCERT_OK ||
+        !gcert_der_oid_is(&oid, OID_INVALIDITY, sizeof OID_INVALIDITY)) {
+      continue;
+    }
+    /* The extnValue is the last field, past the critical flag if any. */
+    field.value = NULL;
+    while (eleft != 0 && gcert_der_next(&ep, &eleft, &field) == GCERT_OK) {
+    }
+    if (found || field.value == NULL ||
+        !gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 4) ||
+        gcert_der_tlv(field.value, field.value_len, &when) != GCERT_OK ||
+        when.total_len != field.value_len ||
+        !gcert_der_is(&when, GCERT_DER_UNIVERSAL, 0, 24) ||
+        gcert_der_time(&when, date) != GCERT_OK) {
+      *date = 0;
+      return -1;
+    }
+    found = 1;
+  }
+  return found;
 }
 
 int gcert_ocsp_archive_cutoff(const unsigned char * p, size_t n, int64_t * cutoff) {

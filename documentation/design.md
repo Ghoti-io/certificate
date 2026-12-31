@@ -910,37 +910,66 @@ The specifications read: RFC 5280 3.3 and 6.3, RFC 6960 4.2.2.2 and 4.4.4,
 ETSI EN 319 102-1 V1.4.1 5.2.5, 5.2.6 and 5.6.2, and EN 319 142-1 V1.2.1 and
 142-2 V1.2.1.
 
+Four rules hold for any set of evidence, in any order, and the tests hold
+them over subsets and orders of fixtures.
+
+1. **Adding evidence that states a revocation in effect at or before the
+   instant never yields good**, however old that evidence is. A list or a
+   response is asked two things, separately. *What does it state revoked?*
+   Each list and response is read by itself as of its own thisUpdate: stale,
+   superseded or a delta without its complete list makes no difference. Its
+   scope, signature, signer and the signer's own status are what they are for
+   any list. *What does it call good?* That needs a list or response in force
+   at the instant or issued after it, and everything below. The one revocation
+   that ends is a certificateHold, when something issued after it, and no
+   later than the instant, calls the certificate good. A release known only
+   from after the instant does not say the hold had ended by then, so the hold
+   stands. A hold dated 1970-01-01 is how a responder answers for a serial
+   number never issued (RFC 6960 2.2), and no release is read for it.
+2. **A revocation dated after the instant leads to good only through the
+   checks a good answer passes**, because that is how it is read: it is EN
+   319 102-1's shell model (5.5.4 step 4a, 5.6.2.2), where a signature proven
+   to precede a revocation stands, whatever the reason. The chain model,
+   which looks at the reason, is not offered. There is one path through the
+   code for both, so a signer that is unchecked, has the certificate's own key
+   or a refused one, a partition that leaves reasons uncovered, an ended
+   signer without proof, or weak evidence gives no good either way.
+3. **Everything a good answer relies on meets the same rules of time**: the
+   complete list, its delta, the lists about the signer, the CA that issued
+   the certificate, and every certificate on a CRL signer's or responder's
+   path below the anchor. Whoever holds an expired key can date what they sign
+   as they please, so EN 319 102-1 wants a proof that the data existed before
+   the end. `GCERT_RevocationEvidence::proven_at` is that proof, which only
+   the caller has (a document time-stamp over the DSS). Without it those
+   certificates must be in force by the caller's clock; the anchor and a local
+   responder are the caller's trust. Revocations are believed without it.
+4. **The CRL and OCSP forms of one statement count the same.** The
+   invalidityDate of a revoked entry is read from both (a CRL entry extension,
+   which RFC 6960 4.4.5 lets a response carry as a singleExtension), and the
+   earlier of it and the revocation date is when the certificate stopped
+   standing, since a CA that records one is saying the key was gone by then.
+   EN 319 102-1's step does not look at it.
+
+And the choices the specifications leave:
+
 - **Evidence issued after the instant counts.** It has to: an entry appears on
   a list after the revocation. EN 319 102-1 5.2.6.4 takes the latest
-  revocation data there is. Each item is judged at the instant if it was in
-  force then, and otherwise at its own thisUpdate. To require that good
-  evidence postdates the instant is the constraint 5.2.5 leaves to a policy
-  (`evidence_after_at`, a freshness of zero); the default accepts evidence in
-  force at the instant.
-- **A revocation dated after the instant does not revoke.** EN 319 102-1's
-  shell model (5.5.4 step 4a, 5.6.2.2) passes a signature whose time is proven
-  to precede the revocation, whatever its reason. The chain model, which looks
-  at the reason, is not offered. **invalidityDate** (RFC 5280 5.3.2) is not
-  part of EN 319 102-1's step; here the earlier of the two dates counts, since
-  a CA that records one is saying the key was gone by then.
-- **A certificateHold is lifted** by evidence issued after it that says good;
-  any other reason is not undone by a list that omits it. A check of the
-  present lets a newer complete list take an older one's place; a past check
-  also reads each list by itself and keeps what that one revokes for good.
+  revocation data there is. To require that good evidence postdates the
+  instant is the constraint 5.2.5 leaves to a policy (`evidence_after_at`, a
+  freshness of zero); the default accepts evidence in force at the instant.
 - **After notAfter a list need not name the certificate.** RFC 5280 3.3 keeps
   an entry only until it has appeared on one regularly scheduled list beyond
   the validity, and a responder may forget likewise. Good from evidence issued
   after notAfter therefore needs expiredCertsOnCRL (X.509, id-ce 60) or the
-  OCSP archive cutoff (RFC 6960 4.4.4) reaching back to it. EN 319 102-1
-  5.6.2.2 NOTE 3 states the same requirement.
-- **A signer whose certificate has ended needs proof of time.** Whoever holds
-  an expired key can date what they sign as they please, so EN 319 102-1 wants
-  a proof of existence of the revocation data from before the end.
-  `GCERT_RevocationEvidence::proven_at` is that proof, which only the caller
-  has (a document time-stamp over the DSS). Without it the signer and the CA
-  above it must be in force by the caller's clock; the anchor and a local
-  responder are the caller's trust. Revocations are believed without it.
-- **Weak evidence** may revoke and nothing else, as in a check of the present.
+  OCSP archive cutoff (RFC 6960 4.4.4) reaching back to it, of each list
+  relied on that is that late. EN 319 102-1 5.6.2.2 NOTE 3 states the same
+  requirement.
+- **Weak evidence** may revoke and nothing else, as in a check of the present,
+  and it changes nothing that stronger evidence says of a revocation, its date
+  included: where a strong answer dates one after the instant, a weak one
+  dating it before is passed over. This is the one exception to the first rule.
+- **A budget that runs out never gives good.** What a list or response states
+  revoked is read first.
 
 What the check cannot decide it names twice: `targets` say what to fetch (the
 OCSP request without a nonce, which a stored response could not answer, and

@@ -351,6 +351,15 @@ static GCERT_Result crl_extensions(const GCERT_Der * wrapper, GCERT_Crl * out) {
               gcert_der_is(&when, GCERT_DER_UNIVERSAL, 0, 24)
           ? gcert_der_time(&when, &out->expired_certs_since) : GCERT_ERR_CORRUPT;
       out->expired_certs_set = result == GCERT_OK;
+      if (result != GCERT_OK) {
+        /* One that cannot be read says nothing: the list is as it would be
+         * with an extension not known here. */
+        out->expired_certs_since = 0;
+        if (critical) {
+          out->unusable_critical = 1;
+        }
+        result = GCERT_OK;
+      }
     } else if (gcert_der_oid_is(&oid, OID_AIA, sizeof OID_AIA)) {
       result = gcert_ext_aia_ok(value.value, value.value_len);
       out->aia = value.value;

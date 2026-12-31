@@ -631,6 +631,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
        * gives no reason, so nothing lifts it. */
       Seen c = run_past({signed_item, revoking}, at, after_at);
       trap_unless(c.oom || c.outcomes[0].status == GCERT_OUTCOME_REVOKED);
+      /* What the signed item alone states revoked, a hold aside, stays so
+       * beside an answer that calls the certificate good. */
+      Seen alone = run_past({signed_item}, at, after_at);
+      if (!alone.oom && alone.outcomes[0].status == GCERT_OUTCOME_REVOKED &&
+          alone.outcomes[0].reason_code != 6) {
+        Seen beside = run_past({other, signed_item}, at, after_at);
+        trap_unless(beside.oom || beside.outcomes[0].status == GCERT_OUTCOME_REVOKED);
+      }
     }
   }
 

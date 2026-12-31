@@ -118,18 +118,31 @@ typedef struct GCERT_RevHook {
   /* Receives what the check left unread; NULL: not told. */
   GCERT_RevUnread * unread;
   /* A check of the past instant @p at (GCERT_RevocationCheck::at): 0 none.
-   * Then an answer calls a certificate good, or revoked only later, under the
-   * rules revocation.h gives: it may not have been issued after the
-   * certificate expired without saying that such entries are kept, its signer
-   * must be proven (@p unproven), and about @p after_for, the path
-   * certificate being checked (NULL: none), it must be issued at or after
-   * @p at. */
+   * @p subject is then the path certificate being checked. A revocation of it
+   * dated after @p at is read as saying it stood then, and passes what any
+   * good answer passes: it may not have been issued after the certificate
+   * expired without saying that such entries are kept, its signer must be
+   * proven (@p unproven), and about @p after_for (@p subject, or NULL) it
+   * must be issued at or after @p at. The answer's revoked_at is then that
+   * later date's. */
   int64_t at;
+  const GCERT_X509 * subject;
   const GCERT_X509 * after_for;
-  /* Nonzero: @p signer's certificate, or the one behind it, ended before the
-   * time @p crl or @p ocsp (the other is NULL) is proven to have existed. */
+  /* Nonzero: the CA that issued @p subject, or a CRL issuer or responder
+   * whose certificates end at @p signer_until, ended before the time @p crl or
+   * @p ocsp (the other is NULL) is proven to have existed. */
   int (*unproven)(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp,
-      const GCERT_X509 * signer);
+      int64_t signer_until);
+  /* Nonzero, in a check of a past instant: what this one list states of
+   * @p subject is asked, whether or not it was still in force, superseded, or
+   * a delta without its complete list; nothing calls it good, and none of the
+   * rules of a good answer is applied. The other candidates are read for the
+   * standing of its signer. */
+  const GCERT_Crl * collect;
+  /* A good answer about @p subject: the thisUpdate of the least recent of
+   * what calls it good, a list and its delta counted as the later of the two.
+   * NULL: not told. */
+  int64_t * issued;
 } GCERT_RevHook;
 
 /* Is a revocation dated @p revoked_at, with @p invalidity_date (0 for none),

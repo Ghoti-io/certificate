@@ -66,6 +66,18 @@ GCERT_Result gcert_ocsp_entry_next(const unsigned char ** p, size_t * left,
  * library does not understand (::GCERT_ERR_UNSUPPORTED). */
 GCERT_Result gcert_ocsp_extensions_check(const unsigned char * p, size_t n);
 
+/**
+ * The invalidityDate (RFC 5280 5.3.2) among @p extensions, a SingleResponse's
+ * singleExtensions, which take the extensions of a CRL entry (RFC 6960 4.4.5).
+ *
+ * @param extensions The Extensions SEQUENCE, or NULL.
+ * @param len Its length.
+ * @param date Receives the date.
+ * @return 1 with a date, 0 with none, -1 with one that cannot be read.
+ */
+int gcert_ocsp_invalidity_date(const unsigned char * extensions, size_t len,
+    int64_t * date);
+
 /* The id-pkix-ocsp-archive-cutoff (RFC 6960 4.4.4) of the singleExtensions
  * @p p: 1 with @p *cutoff set, 0 when there is none that reads. */
 int gcert_ocsp_archive_cutoff(const unsigned char * p, size_t n, int64_t * cutoff);

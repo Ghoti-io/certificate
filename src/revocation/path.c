@@ -104,6 +104,7 @@ typedef struct Item {
   int staple;
   int limited;                    /* its evaluation needed a verification past the budget */
   GCERT_RevUnread unread;         /* what that left unread, and what was put off */
+  int64_t issued;                 /* a past check: GCERT_RevHook::issued */
 } Item;
 
 typedef struct ResultImpl {
@@ -486,11 +487,13 @@ static int ended_by(const Ctx * c, const GCERT_X509 * x, int64_t at) {
       beyond(at, x->not_after, c->skew);
 }
 
-/* A past check: could whoever holds @p signer's key, or that of the CA behind
- * it, have made this after its certificate ended and dated it back? Not when
- * the certificates were in force at a time it is proven to have existed. */
+/* A past check: could whoever holds the key of the CA that issued the
+ * certificate, or one that ends at @p signer_until, that of a CRL issuer or
+ * responder or of a certificate on its path, have made this after that
+ * certificate ended and dated it back? Not when the certificates were in force
+ * at a time it is proven to have existed. */
 static int hook_unproven(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * ocsp,
-    const GCERT_X509 * signer) {
+    int64_t signer_until) {
   const Ctx * c = (const Ctx *)ctx;
   const Rec * rec = crl != NULL ? rec_of(crl, offsetof(Rec, crl))
                                 : rec_of(ocsp, offsetof(Rec, ocsp));
@@ -499,7 +502,7 @@ static int hook_unproven(void * ctx, const GCERT_Crl * crl, const GCERT_Ocsp * o
   if (rec->proven_at != 0 && !beyond(made, rec->proven_at, c->skew)) {
     by = rec->proven_at;
   }
-  return ended_by(c, signer, by) || ended_by(c, &c->in->path[c->subject + 1], by);
+  return beyond(by, signer_until, c->skew) || ended_by(c, &c->in->path[c->subject + 1], by);
 }
 
 /* --- Evidence -------------------------------------------------------------- */
@@ -910,6 +913,7 @@ static GCERT_Result ocsp_item(Ctx * c, Items * items, Rec * rec, const GCERT_X50
   }
   c->reading = ORIGIN_TRUSTED;  /* a pool certificate's is the caller's */
   item_end(c, it, before);
+  it->issued = it->r.this_update;
   it->source = source_of(&it->r, channel);
   /* Usable for this path, so worth keeping if it was fetched: a response
    * refused for its nonce, its signer or its times is not. */
@@ -952,7 +956,10 @@ static GCERT_Result crl_item(Ctx * c, Items * items, const GCERT_X509 * cert,
   opt.pool_lens = c->pool_lens;
   opt.pool_count = c->pool_count;
   before = item_begin(c, it);
+  it->issued = INT64_MIN;
+  c->hook.issued = &it->issued;
   r = gcert_crl_check_hook(cert, issuer, cands, ncands, &opt, c->now, &c->hook, &it->r);
+  c->hook.issued = NULL;
   item_end(c, it, before);
   if (r == GCERT_OK) {
     return GCERT_OK;
@@ -1616,15 +1623,50 @@ static GCERT_Result instants_of(Ctx * c, size_t i, const CertState * st, int64_t
   return GCERT_OK;
 }
 
-/* One OCSP response about certificate @p i: at the time it counts, and again
- * at each later instant while only its responder's status is missing, which a
- * list issued after it can give. */
-static GCERT_Result past_ocsp(Ctx * c, size_t i, Items * items, Rec * rec,
-    const CertState * st, const int64_t * times, size_t count) {
+static int before_instant(const Ctx * c, const Item * it) {
+  return gcert_revocation_by(it->r.revoked_at, it->r.invalidity_date, c->in->at, c->skew);
+}
+
+/* Is @p it something to keep of one piece of evidence's own statement: a
+ * revocation that stood at the instant, or one that was not read for want of a
+ * verification? */
+static int states(const Ctx * c, const Item * it) {
+  return it->unread.revocation || it->limited ||
+      (it->r.status == GCERT_REVOCATION_REVOKED && before_instant(c, it));
+}
+
+/* One OCSP response about certificate @p i, read at @p when, and again at each
+ * later instant while only its responder's status is missing, which a list
+ * issued after it can give. */
+static GCERT_Result past_read(Ctx * c, size_t i, Items * items, Rec * rec,
+    const CertState * st, int64_t when, const int64_t * times, size_t count) {
   const GCERT_X509 * cert = &c->in->path[i];
   const GCERT_X509 * issuer = &c->in->path[i + 1];
-  int64_t issued = c->in->at;
   size_t k;
+  GCERT_Result r;
+
+  c->now = when;
+  r = ocsp_item(c, items, rec, cert, issuer, st->cands, st->nc, GCERT_SOURCE_EVIDENCE, 0, 0);
+  for (k = 0; k < count && r == GCERT_OK &&
+      items->v[items->n - 1].r.reason == GCERT_REVOCATION_RESPONDER_UNCHECKED; k++) {
+    if (times[k] <= c->now) {
+      continue;
+    }
+    c->now = times[k];
+    items->n--;
+    r = ocsp_item(c, items, rec, cert, issuer, st->cands, st->nc, GCERT_SOURCE_EVIDENCE, 0, 0);
+  }
+  return r;
+}
+
+/* The clock, for what says it was issued after that. */
+static int64_t own_time(const Ctx * c, int64_t issued) {
+  return beyond(issued, c->clock, c->skew) ? c->clock : issued;
+}
+
+static GCERT_Result past_ocsp(Ctx * c, size_t i, Items * items, Rec * rec,
+    const CertState * st, const int64_t * times, size_t count) {
+  int64_t issued = c->in->at;
   GCERT_Result r;
 
   if (!rec->parsed) {
@@ -1636,30 +1678,77 @@ static GCERT_Result past_ocsp(Ctx * c, size_t i, Items * items, Rec * rec,
     it->source = GCERT_SOURCE_EVIDENCE;
     return GCERT_OK;
   }
-  if (gcert_ocsp_answer_time(&rec->ocsp, issuer, cert, c->lim.max_ocsp_singles, &issued) < 0) {
+  if (gcert_ocsp_answer_time(&rec->ocsp, &c->in->path[i + 1], &c->in->path[i],
+          c->lim.max_ocsp_singles, &issued) < 0) {
     return GCERT_OK;  /* about other certificates */
   }
-  c->now = read_at(c, issued);
-  r = ocsp_item(c, items, rec, cert, issuer, st->cands, st->nc, GCERT_SOURCE_EVIDENCE, 0, 0);
-  for (k = 0; k < count && r == GCERT_OK &&
-      items->v[items->n - 1].r.reason == GCERT_REVOCATION_RESPONDER_UNCHECKED; k++) {
-    if (times[k] <= c->now) {
+  /* What it states by itself, however old, read as of its own time; then what
+   * it is worth as an answer at the instant, when that is another time. */
+  if (own_time(c, issued) != read_at(c, issued)) {
+    const size_t before = items->n;
+    r = past_read(c, i, items, rec, st, own_time(c, issued), times, count);
+    if (r != GCERT_OK) {
+      return r;
+    }
+    if (!states(c, &items->v[before])) {
+      items->n = before;
+    }
+  }
+  return past_read(c, i, items, rec, st, read_at(c, issued), times, count);
+}
+
+/* What list @p k of @p st states of certificate @p i by itself, whether or not
+ * it was in force at the instant, superseded, or a delta without its complete
+ * list (GCERT_RevHook::collect). */
+static GCERT_Result past_statement(Ctx * c, size_t i, Items * items, const CertState * st,
+    size_t k, const int64_t * times, size_t count) {
+  const GCERT_X509 * cert = &c->in->path[i];
+  const GCERT_Crl * l = st->cands[k].crl;
+  const size_t before = items->n;
+  GCERT_CrlLookup look;
+  size_t t;
+  GCERT_Result r;
+
+  if (gcert_crl_lookup(l, st->cands[k].index, cert->issuer, cert->issuer_len, cert->serial,
+          cert->serial_len, &look) == GCERT_OK && !look.found) {
+    return GCERT_OK;  /* it does not name the certificate */
+  }
+  c->hook.collect = l;
+  c->now = own_time(c, l->this_update);
+  r = crl_item(c, items, cert, &c->in->path[i + 1], st->cands, st->nc, GCERT_SOURCE_EVIDENCE);
+  /* A list of its signer's own status may come later. */
+  for (t = 0; t < count && r == GCERT_OK &&
+      items->v[before].r.reason == GCERT_REVOCATION_SIGNER_UNCHECKED; t++) {
+    if (times[t] <= c->now) {
       continue;
     }
-    c->now = times[k];
-    r = ocsp_item(c, items, rec, cert, issuer, st->cands, st->nc, GCERT_SOURCE_EVIDENCE, 0, 0);
+    c->now = times[t];
+    items->n = before;
+    r = crl_item(c, items, cert, &c->in->path[i + 1], st->cands, st->nc,
+        GCERT_SOURCE_EVIDENCE);
+  }
+  c->hook.collect = NULL;
+  if (r == GCERT_OK && !states(c, &items->v[before])) {
+    items->n = before;
   }
   return r;
 }
 
-/* Is @p it a hold that evidence issued since, the newest good at
- * @p newest_good, has lifted? */
-static int lifted(const Item * it, int64_t newest_good) {
-  return it->r.reason_code == 6 && newest_good > it->r.this_update;
+/* Is @p it a hold that evidence issued since, the latest good at or before the
+ * instant issued at @p released, had lifted by the instant? A release known only
+ * from after it does not say that it had. A hold dated 1970-01-01 is how a
+ * responder answers for a serial number never issued (RFC 6960 2.2), which no
+ * list's silence says anything of. */
+static int lifted(const Item * it, int64_t released) {
+  return it->r.reason_code == 6 && it->r.revoked_at != 0 && released > it->r.this_update;
 }
 
-static int before_instant(const Ctx * c, const Item * it) {
-  return gcert_revocation_by(it->r.revoked_at, it->r.invalidity_date, c->in->at, c->skew);
+/* Does the failure of @p a say more than that of @p b? Read at an instant
+ * before it was issued, a list is not yet valid, which says nothing of it. */
+static int informs(const Item * a, const Item * b) {
+  const int early_a = a->r.reason == GCERT_REVOCATION_NOT_YET_VALID;
+  const int early_b = b->r.reason == GCERT_REVOCATION_NOT_YET_VALID;
+  return early_a != early_b ? early_b : bad_cmp(a, b) < 0;
 }
 
 /* What the answers read at every instant come to (revocation.h, "A past
@@ -1667,11 +1756,10 @@ static int before_instant(const Ctx * c, const Item * it) {
 static GCERT_Result decide_past(Ctx * c, CertState * st, const Items * items,
     GCERT_RevocationOutcome * out) {
   const Item * rev = NULL;
-  const Item * later = NULL;
   const Item * good = NULL;
   const Item * bad = NULL;
   const Item * pick = NULL;
-  int64_t newest_good = INT64_MIN;
+  int64_t released = INT64_MIN;
   int strong_revocation = 0;
   int limited = 0;
   int naming = 0;
@@ -1686,39 +1774,38 @@ static GCERT_Result decide_past(Ctx * c, CertState * st, const Items * items,
     if (it->r.status == GCERT_REVOCATION_REVOKED) {
       /* The status is read again below, once every good is known. */
     } else if (it->r.status == GCERT_REVOCATION_GOOD) {
-      if (it->r.this_update > newest_good) {
-        newest_good = it->r.this_update;
+      if (it->issued > released && !beyond(it->issued, c->in->at, c->skew)) {
+        released = it->issued;
       }
-      if (good == NULL || good_cmp(it, good) < 0) {
+      /* One that states a later revocation says more than one that does not. */
+      if (good == NULL || (it->r.revoked_at != 0) > (good->r.revoked_at != 0) ||
+          ((it->r.revoked_at != 0) == (good->r.revoked_at != 0) && good_cmp(it, good) < 0)) {
         good = it;
       }
-    } else if (!it->limited && (bad == NULL || bad_cmp(it, bad) < 0)) {
+    } else if (!it->limited && (bad == NULL || informs(it, bad))) {
       bad = it;
     }
   }
   for (i = 0; i < items->n; i++) {
     const Item * it = &items->v[i];
-    strong_revocation |= it->r.status == GCERT_REVOCATION_REVOKED && !it->r.weak &&
-        !lifted(it, newest_good);
+    /* Stronger evidence of a revocation: one in effect, or a later date for
+     * it, which an answer called good states. */
+    strong_revocation |= (it->r.status == GCERT_REVOCATION_REVOKED && !it->r.weak &&
+                             before_instant(c, it) && !lifted(it, released)) ||
+        (it->r.status == GCERT_REVOCATION_GOOD && it->r.revoked_at != 0);
   }
   for (i = 0; i < items->n; i++) {
     const Item * it = &items->v[i];
-    if (it->r.status != GCERT_REVOCATION_REVOKED) {
+    /* One dated after the instant is here only from what may only revoke, or
+     * stale: it changes nothing. */
+    if (it->r.status != GCERT_REVOCATION_REVOKED || !before_instant(c, it)) {
       continue;
     }
-    if (it->limited && !it->r.permanent) {
-      naming = 1;  /* what was not read may lift it */
-    } else if (!before_instant(c, it)) {
-      /* Good at the instant: only a statement that could say good now. */
-      if (!it->r.weak && !it->r.stale && !it->r.delta_only &&
-          (later == NULL || rev_cmp(it, later) < 0)) {
-        later = it;
-      }
-    } else if (it->r.weak && strong_revocation) {
+    if (it->r.weak && strong_revocation) {
       /* What may only revoke changes nothing that stronger evidence says of a
        * revocation, its date included. */
-    } else if (lifted(it, newest_good)) {
-      /* A hold that evidence issued since has lifted. */
+    } else if (lifted(it, released)) {
+      /* A hold lifted by the instant. */
     } else if (rev == NULL || rev_cmp(it, rev) < 0) {
       rev = it;
     }
@@ -1731,12 +1818,12 @@ static GCERT_Result decide_past(Ctx * c, CertState * st, const Items * items,
     out->status = GCERT_OUTCOME_REVOKED;
     pick = rev;
     out->weak = rev->r.weak;
-  } else if (naming || (good == NULL && later == NULL && limited)) {
+  } else if (naming || (good == NULL && limited)) {
     out->status = GCERT_OUTCOME_UNCHECKED;
     out->reason = GCERT_REVOCATION_LIMIT;
-  } else if (good != NULL || later != NULL) {
+  } else if (good != NULL) {
     out->status = GCERT_OUTCOME_GOOD;
-    pick = later != NULL ? later : good;
+    pick = good;
   } else {
     out->status = GCERT_OUTCOME_UNCHECKED;
     pick = bad;
@@ -1745,7 +1832,7 @@ static GCERT_Result decide_past(Ctx * c, CertState * st, const Items * items,
     }
   }
   if (pick != NULL) {
-    if (pick == rev || pick == later) {
+    if (pick == rev || pick->r.revoked_at != 0) {
       out->revoked_at = pick->r.revoked_at;
       out->reason_code = pick->r.reason_code;
       out->invalidity_date = pick->r.invalidity_date;
@@ -1777,29 +1864,23 @@ static GCERT_Result evaluate_past(Ctx * c, size_t i, CertState * st,
 
   memset(&items, 0, sizeof items);
   c->subject = i;
+  c->hook.subject = &c->in->path[i];
   c->hook.after_for = c->in->evidence_after_at ? &c->in->path[i] : NULL;
   c->vouch = c->pool_count - i - 1;
   if (c->pool_count != 0) {
     memset(c->standings, 0, c->pool_count);
   }
   r = instants_of(c, i, st, &times, &count);
+  /* Read together, a newer list takes an older one's place, and one past its
+   * freshness is left out. What a list states revoked does not end that way,
+   * so each is first asked by itself: the budget goes on what can refuse. */
+  for (k = 0; k < st->nc && r == GCERT_OK; k++) {
+    r = past_statement(c, i, &items, st, k, times, count);
+  }
   for (k = 0; k < count && r == GCERT_OK && st->nc != 0; k++) {
     c->now = times[k];
     r = crl_item(c, &items, &c->in->path[i], &c->in->path[i + 1], st->cands, st->nc,
         GCERT_SOURCE_EVIDENCE);
-  }
-  /* Read together, a newer list takes an older one's place. A revocation
-   * for good is not undone that way, so each list is also read by itself, and
-   * only that is kept of it. */
-  for (k = 0; k < st->nc && r == GCERT_OK; k++) {
-    const size_t before = items.n;
-    c->now = read_at(c, st->cands[k].crl->this_update);
-    r = crl_item(c, &items, &c->in->path[i], &c->in->path[i + 1], &st->cands[k], 1,
-        GCERT_SOURCE_EVIDENCE);
-    if (r == GCERT_OK && !(items.v[before].r.status == GCERT_REVOCATION_REVOKED &&
-            items.v[before].r.permanent)) {
-      items.n = before;
-    }
   }
   for (k = 0; k < c->in->fetched_count && r == GCERT_OK; k++) {
     Rec * f = c->fetched_sorted[k];
@@ -1819,6 +1900,7 @@ static GCERT_Result evaluate_past(Ctx * c, size_t i, CertState * st,
     r = decide_past(c, st, &items, out);
   }
   c->now = c->clock;
+  c->hook.subject = NULL;
   zfree(c, times);
   zfree(c, items.v);
   return r;
@@ -1838,6 +1920,7 @@ static GCERT_Result why_unused(Ctx * c, size_t i, const CertState * st, Rec * re
   }
   items->n = 0;
   c->subject = i;
+  c->hook.subject = cert;
   c->hook.after_for = c->in->evidence_after_at ? cert : NULL;
   c->vouch = c->pool_count - i - 1;
   if (c->pool_count != 0) {
@@ -1855,6 +1938,7 @@ static GCERT_Result why_unused(Ctx * c, size_t i, const CertState * st, Rec * re
     r = crl_item(c, items, cert, issuer, &one, 1, GCERT_SOURCE_EVIDENCE);
   }
   c->now = c->clock;
+  c->hook.subject = NULL;
   if (r == GCERT_OK) {
     const Item * it = &items->v[0];
     *why = it->limited ? GCERT_REVOCATION_LIMIT
