@@ -34,8 +34,7 @@
  * **Reading decrypts nothing.** ::gcert_cms_envelope_parse takes the message
  * apart, BER or DER, within the bounds of ::GCERT_Limits, as
  * ::gcert_cms_parse does a signed one. ::gcert_cms_decrypt does at most one
- * private-key operation, for the one recipient that public information picks
- * (two with the same key for RSA PKCS #1 v1.5).
+ * private-key operation, for the one recipient that public information picks.
  *
  * **A decryption that fails says one thing.** Every failure that depends on a
  * secret, whether the key was wrong, the recipient's encrypted key was altered,

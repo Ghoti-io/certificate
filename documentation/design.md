@@ -2112,13 +2112,13 @@ output: a wrong key, an altered encrypted key, a key that does not unwrap, a
 tag that does not match and a bad content padding cannot be told apart. RSA
 PKCS #1 v1.5 has no padding failure to report at all. security's decryption of
 a known length keeps the caller's octets on a bad padding, so this library
-first fills them with a substitute derived, by HKDF, from what security's
-general decryption of the same ciphertext gives: the message, or for a bad
-padding one derived from the private key and the ciphertext. The substitute is
-secret and the same every time (implicit rejection). That is two private-key
-operations for v1.5, both made whatever the padding is. The CBC padding check
+first fills them with a substitute (implicit rejection): HKDF, salted with the
+ciphertext, of a secret the key holds. The secret is HMAC-SHA-256 under
+SHA-256 of d, made when the key is loaded, so the substitute is the same every
+time and only the key's holder can compute it. It owes nothing to what the
+decryption produced. The CBC padding check
 is the constant-time one the PKCS #8 reader uses. The recipient is chosen from
-public values only, and no other private-key operation is done for a call.
+public values only, and at most one private-key operation is done for a call.
 `tests/unit/test_envelope.cpp` alters each of these and requires the same
 result.
 
