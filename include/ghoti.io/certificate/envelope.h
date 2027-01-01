@@ -22,8 +22,9 @@
  * @file envelope.h
  *
  * CMS encrypted messages: EnvelopedData (RFC 5652 section 6) and
- * AuthEnvelopedData (RFC 5083) with AES-GCM (RFC 5084), read, decrypted and
- * built.
+ * AuthEnvelopedData (RFC 5083) with AES-GCM (RFC 5084) and with
+ * ChaCha20-Poly1305 (RFC 8103), read, decrypted and built. AES-CCM, which
+ * RFC 5084 also defines, is not done: it is ::GCERT_ERR_UNSUPPORTED.
  *
  * **What the recipient types are.** Key transport with RSA, PKCS #1 v1.5 and
  * OAEP (RFC 3370, RFC 3560); key agreement with ECDH on P-256, P-384, P-521
@@ -244,7 +245,8 @@ typedef struct GCERT_CmsDecryptInput {
  *   secret (see the file comment); ::GCERT_ERR_FORMAT when no recipient fits;
  *   ::GCERT_ERR_INVALID for arguments that do not go together, including
  *   several recipients that fit and nothing to choose among them;
- *   ::GCERT_ERR_UNSUPPORTED for an algorithm not done here;
+ *   ::GCERT_ERR_UNSUPPORTED for an algorithm not done here, AES-CCM among
+ *   them;
  *   ::GCERT_ERR_CORRUPT for parameters or lengths that are wrong as anyone
  *   can see; ::GCERT_ERR_LIMIT, including an iteration count above the limit,
  *   before anything is derived; ::GCERT_ERR_IO or ::GCERT_ERR_OOM.
@@ -262,7 +264,8 @@ typedef enum GCERT_CmsCipher {
   GCERT_CMS_AES_256_CBC,     ///< EnvelopedData.
   GCERT_CMS_AES_128_GCM,     ///< AuthEnvelopedData.
   GCERT_CMS_AES_192_GCM,     ///< AuthEnvelopedData.
-  GCERT_CMS_AES_256_GCM      ///< AuthEnvelopedData.
+  GCERT_CMS_AES_256_GCM,     ///< AuthEnvelopedData.
+  GCERT_CMS_CHACHA20_POLY1305 ///< AuthEnvelopedData (RFC 8103).
 } GCERT_CmsCipher;
 
 /** RSA: PKCS #1 v1.5 rather than OAEP, for old readers. */

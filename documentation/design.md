@@ -2131,9 +2131,9 @@ certificates that were not asked for gets a note.
 
 `gcert_cms_envelope_parse`, `gcert_cms_decrypt` and `gcert_cms_encrypt`
 (`envelope.h`) read, decrypt and build EnvelopedData and AuthEnvelopedData with
-AES-GCM. It is what mail encryption uses and what the public-key security
-handler of a PDF file stores. The reader and its bounds are the signed
-message's.
+AES-GCM or ChaCha20-Poly1305. It is what mail encryption uses and what the
+public-key security handler of a PDF file stores. The reader and its bounds are
+the signed message's.
 
 | Part | Decrypted | Encrypted |
 | --- | --- | --- |
@@ -2142,7 +2142,7 @@ message's.
 | Shared key | AES key wrap; Triple DES key wrap | AES key wrap |
 | Password (RFC 3211) | PBKDF2 with HMAC-SHA-1, SHA-2 or SHA-3; id-alg-PWRI-KEK with AES-CBC or Triple DES | PBKDF2 with HMAC-SHA-256 (or another SHA-2), id-alg-PWRI-KEK with AES-256-CBC |
 | KEM (RFC 9629) | ML-KEM-512, -768, -1024 with HKDF-SHA256, -384, -512 and AES wrap (RFC 9936) | HKDF-SHA256 and AES-256 wrap |
-| Content | AES-CBC, AES-GCM, Triple DES, DES, RC2, RC4 | AES-CBC, AES-GCM |
+| Content | AES-CBC, AES-GCM, ChaCha20-Poly1305 (RFC 8103), Triple DES, DES, RC2, RC4 | AES-CBC, AES-GCM, ChaCha20-Poly1305 |
 
 **One answer for every failure that depends on a secret.** From the first use
 of a private or shared key on, a failure is `GCERT_ERR_MISMATCH` with no
@@ -2211,8 +2211,11 @@ expanded one; only the half of the seed that the expanded key repeats is
 compared.
 
 **Not done.** An originator
-named by certificate (static-static ECDH) is not opened. AES-CCM and
-ChaCha20-Poly1305 content are not done, nor is writing a detached message.
+named by certificate (static-static ECDH) is not opened. AES-CCM content
+(RFC 5084) is `GCERT_ERR_UNSUPPORTED`, security having no CCM, and writing a
+detached message is not done. No outside judge reads ChaCha20-Poly1305:
+OpenSSL 3.5's `cms` does not do it and RFC 8103 gives no example, so a test
+takes what is written apart with security's own primitives.
 OpenSSL 3.5's `cms` neither encrypts nor decrypts for X25519, X448 or ML-KEM
 recipients. X25519 and X448 are compared with messages composed and taken apart
 with OpenSSL's `pkeyutl`, `kdf` and `enc` commands

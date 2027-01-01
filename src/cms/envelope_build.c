@@ -36,6 +36,7 @@
 #include <ghoti.io/certificate/pkcs8.h>
 #include <ghoti.io/security/aes_cbc.h>
 #include <ghoti.io/security/aes_gcm.h>
+#include <ghoti.io/security/chacha20_poly1305.h>
 #include <ghoti.io/security/hkdf.h>
 #include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/random.h>
@@ -71,25 +72,44 @@ static const unsigned char kPbkdf2[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c};
 static const unsigned char kPwriKek[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x03, 0x09};
+
+/* id-alg-AEADChaCha20Poly1305 (RFC 8103). */
+static const unsigned char kChaCha20Poly1305[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x03, 0x12};
+/* The content ciphers of AES: CBC and GCM at each key size. */
+static const unsigned char kAes128Cbc[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02};
+static const unsigned char kAes192Cbc[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x16};
 static const unsigned char kAes256Cbc[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a};
-
-#define OID_OF(array) ((GCERT_CmsOid){array, sizeof array})
+static const unsigned char kAes128Gcm[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x06};
+static const unsigned char kAes192Gcm[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x1a};
+static const unsigned char kAes256Gcm[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2e};
 
 /* The content cipher of a GCERT_CmsCipher. */
 typedef struct {
-  unsigned char arc; /* the last arc under 2.16.840.1.101.3.4.1 */
+  const unsigned char * oid;
+  size_t oid_len;
   size_t key_len;
-  int gcm;
+  GCERT_CmsMode mode;
 } Cipher;
 
+#define CIPHER(name, key, mode) {name, sizeof name, key, mode}
+#define OID_OF(array) ((GCERT_CmsOid){array, sizeof array})
+
 static const Cipher kCiphers[] = {
-    [GCERT_CMS_AES_128_CBC] = {0x02, 16, 0},
-    [GCERT_CMS_AES_192_CBC] = {0x16, 24, 0},
-    [GCERT_CMS_AES_256_CBC] = {0x2a, 32, 0},
-    [GCERT_CMS_AES_128_GCM] = {0x06, 16, 1},
-    [GCERT_CMS_AES_192_GCM] = {0x1a, 24, 1},
-    [GCERT_CMS_AES_256_GCM] = {0x2e, 32, 1},
+    [GCERT_CMS_AES_128_CBC] = CIPHER(kAes128Cbc, 16, GCERT_CMS_MODE_AES_CBC),
+    [GCERT_CMS_AES_192_CBC] = CIPHER(kAes192Cbc, 24, GCERT_CMS_MODE_AES_CBC),
+    [GCERT_CMS_AES_256_CBC] = CIPHER(kAes256Cbc, 32, GCERT_CMS_MODE_AES_CBC),
+    [GCERT_CMS_AES_128_GCM] = CIPHER(kAes128Gcm, 16, GCERT_CMS_MODE_AES_GCM),
+    [GCERT_CMS_AES_192_GCM] = CIPHER(kAes192Gcm, 24, GCERT_CMS_MODE_AES_GCM),
+    [GCERT_CMS_AES_256_GCM] = CIPHER(kAes256Gcm, 32, GCERT_CMS_MODE_AES_GCM),
+    [GCERT_CMS_CHACHA20_POLY1305] = CIPHER(kChaCha20Poly1305,
+        GSEC_CHACHA20_KEY_LEN, GCERT_CMS_MODE_CHACHA20_POLY1305),
 };
 
 static GCERT_CmsOid wrap_oid(size_t key_len) {
@@ -598,8 +618,8 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
     const GCERT_CmsNewEnvelope * envelope, unsigned char ** out,
     size_t * out_len) {
   const Cipher * cipher;
-  unsigned char cipher_oid[9] = {
-      0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0};
+  int aead;
+  int chacha;
   unsigned char cek[32];
   unsigned char iv[16];
   unsigned char tag[16];
@@ -627,7 +647,7 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
       (envelope->content == NULL && envelope->content_len != 0) ||
       (envelope->content_type != NULL && envelope->content_type_len == 0) ||
       (unsigned)envelope->cipher < GCERT_CMS_AES_128_CBC ||
-      (unsigned)envelope->cipher > GCERT_CMS_AES_256_GCM) {
+      (unsigned)envelope->cipher > GCERT_CMS_CHACHA20_POLY1305) {
     return GCERT_ERR_INVALID;
   }
   if (envelope->content_len > CONTENT_MAX ||
@@ -638,7 +658,8 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
     allocator = gcert_allocator_default();
   }
   cipher = &kCiphers[envelope->cipher];
-  cipher_oid[8] = cipher->arc;
+  chacha = cipher->mode == GCERT_CMS_MODE_CHACHA20_POLY1305;
+  aead = chacha || cipher->mode == GCERT_CMS_MODE_AES_GCM;
   type = gcert_cms_oid_data;
   if (envelope->content_type != NULL) {
     GCERT_Der v;
@@ -652,9 +673,9 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
     type.p = v.value;
     type.len = v.value_len;
   }
-  iv_len = cipher->gcm ? 12 : 16;
+  iv_len = aead ? 12 : 16;
   len = envelope->content_len;
-  sealed_len = cipher->gcm ? len : (len / 16u + 1u) * 16u;
+  sealed_len = aead ? len : (len / 16u + 1u) * 16u;
 
   buf_init(&recipients, allocator);
   buf_init(&attributes, allocator);
@@ -673,7 +694,7 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
   }
   /* RFC 5083 2.1: content that is not id-data names itself in an
    * authenticated attribute. The SET OF tag is what is authenticated. */
-  if (result == GCERT_OK && cipher->gcm && envelope->content_type != NULL &&
+  if (result == GCERT_OK && aead && envelope->content_type != NULL &&
       !gcert_der_eq(type.p, type.len, gcert_cms_oid_data.p,
           gcert_cms_oid_data.len)) {
     size_t set;
@@ -698,7 +719,10 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
     if (len != 0) {
       memcpy(padded, envelope->content, len);
     }
-    if (cipher->gcm) {
+    if (chacha) {
+      result = gcert_from_gsec(gsec_chacha20_poly1305_encrypt(cek, iv,
+          attributes.p, attributes.len, padded, len, sealed, tag));
+    } else if (aead) {
       result = gcert_from_gsec(gsec_aes_gcm_encrypt(cek, cipher->key_len, iv,
           iv_len, attributes.p, attributes.len, padded, len, sealed, tag,
           sizeof tag));
@@ -713,18 +737,17 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
     size_t set;
     size_t content;
     size_t algorithm;
-    put_oid(&b, cipher->gcm ? OID_OF(kAuthEnvelopedData)
-                            : OID_OF(kEnvelopedData));
+    put_oid(&b, aead ? OID_OF(kAuthEnvelopedData) : OID_OF(kEnvelopedData));
     body = b.len;
-    put_version(&b, cipher->gcm ? 0 : (unsigned char)version);
+    put_version(&b, aead ? 0 : (unsigned char)version);
     set = b.len;
     put_buf(&b, &recipients);
     wrap(&b, set, TAG_SET);
     content = b.len;
     put_oid(&b, type);
     algorithm = b.len;
-    put_oid(&b, (GCERT_CmsOid){cipher_oid, sizeof cipher_oid});
-    if (cipher->gcm) {
+    put_oid(&b, (GCERT_CmsOid){cipher->oid, cipher->oid_len});
+    if (cipher->mode == GCERT_CMS_MODE_AES_GCM) {
       size_t parameters = b.len;
       unsigned char icv = sizeof tag;
       put_value(&b, TAG_OCTET_STRING, iv, iv_len);
@@ -736,7 +759,7 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
     wrap(&b, algorithm, TAG_SEQUENCE);
     put_value(&b, 0x80, sealed, sealed_len);
     wrap(&b, content, TAG_SEQUENCE);
-    if (cipher->gcm) {
+    if (aead) {
       if (attributes.len != 0) {
         size_t at = b.len;
         put(&b, attributes.p, attributes.len);

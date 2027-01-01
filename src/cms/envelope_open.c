@@ -39,6 +39,7 @@
 
 #include <ghoti.io/security/aes_cbc.h>
 #include <ghoti.io/security/aes_gcm.h>
+#include <ghoti.io/security/chacha20_poly1305.h>
 #include <ghoti.io/security/des.h>
 #include <ghoti.io/security/hkdf.h>
 #include <ghoti.io/security/rc2.h>
@@ -55,7 +56,7 @@ typedef struct {
   const unsigned char * iv;
   size_t iv_len;
   uint32_t effective_bits; /* RC2 */
-  size_t tag_len;          /* GCM */
+  size_t tag_len;          /* GCM and ChaCha20-Poly1305 */
   size_t key_len;          /* what the algorithm implies */
 } Content;
 
@@ -150,6 +151,12 @@ static long rc2_bits(long version) {
   }
 }
 
+/* Whether a content cipher carries a tag, as AuthEnvelopedData needs. */
+static int authenticating(GCERT_CmsMode mode) {
+  return mode == GCERT_CMS_MODE_AES_GCM ||
+      mode == GCERT_CMS_MODE_CHACHA20_POLY1305;
+}
+
 static GCERT_Result content_parameters(const GCERT_CmsEnvelopedData * data,
     Content * c) {
   const GCERT_CmsAlgorithm * a = &data->content_algorithm;
@@ -165,7 +172,7 @@ static GCERT_Result content_parameters(const GCERT_CmsEnvelopedData * data,
     return GCERT_ERR_UNSUPPORTED;
   }
   c->key_len = c->info->key_len;
-  if ((c->info->mode == GCERT_CMS_MODE_AES_GCM) != (data->authenticated != 0)) {
+  if (authenticating(c->info->mode) != (data->authenticated != 0)) {
     return GCERT_ERR_CORRUPT;
   }
   switch (c->info->mode) {
@@ -231,6 +238,16 @@ static GCERT_Result content_parameters(const GCERT_CmsEnvelopedData * data,
       c->key_len = (c->effective_bits + 7u) / 8u;
       return GCERT_OK;
     case GCERT_CMS_MODE_RC4:
+      return GCERT_OK;
+    case GCERT_CMS_MODE_CHACHA20_POLY1305:
+      /* AEADChaCha20Poly1305Nonce (RFC 8103 section 3). */
+      if (!parameter(a, OCTET_STRING, 0, &v) ||
+          v.value_len != GSEC_CHACHA20_NONCE_LEN) {
+        return GCERT_ERR_CORRUPT;
+      }
+      c->iv = v.value;
+      c->iv_len = v.value_len;
+      c->tag_len = GSEC_POLY1305_TAG_LEN;
       return GCERT_OK;
   }
   return GCERT_ERR_INTERNAL;
@@ -770,6 +787,11 @@ static GCERT_Result content_open(const Content * c,
           data->mac, c->tag_len);
       *out_len = len;
       return gcert_from_gsec(made);
+    case GCERT_CMS_MODE_CHACHA20_POLY1305:
+      made = gsec_chacha20_poly1305_decrypt(key, c->iv, data->auth_attributes,
+          data->auth_attributes_len, in, len, out, data->mac);
+      *out_len = len;
+      return gcert_from_gsec(made);
     case GCERT_CMS_MODE_RC4:
       made = len != 0 ? gsec_rc4(key, key_len, in, len, out) : GSEC_OK;
       *out_len = len;
@@ -848,7 +870,7 @@ GCERT_Result gcert_cms_decrypt(const GCERT_Allocator * allocator,
     in = nothing;
   }
   block = c.info->mode == GCERT_CMS_MODE_AES_CBC ? 16
-      : (c.info->mode == GCERT_CMS_MODE_AES_GCM ||
+      : (authenticating(c.info->mode) ||
             c.info->mode == GCERT_CMS_MODE_RC4) ? 0 : 8;
   if (block != 0 && (len == 0 || len % (size_t)block != 0)) {
     return GCERT_ERR_CORRUPT;

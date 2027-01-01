@@ -39,6 +39,8 @@
 #include <ghoti.io/certificate/envelope.h>
 #include <ghoti.io/security/aes.h>
 #include <ghoti.io/security/aes_cbc.h>
+#include <ghoti.io/security/aes_kw.h>
+#include <ghoti.io/security/chacha20_poly1305.h>
 #include <ghoti.io/security/aes_gcm.h>
 #include <ghoti.io/security/hkdf.h>
 #include <ghoti.io/security/hmac.h>
@@ -206,9 +208,11 @@ size_t offset_of(const Bytes & message, const unsigned char * part, size_t n) {
 
 const GCERT_CmsCipher kCiphers[] = {GCERT_CMS_AES_128_CBC,
     GCERT_CMS_AES_192_CBC, GCERT_CMS_AES_256_CBC, GCERT_CMS_AES_128_GCM,
-    GCERT_CMS_AES_192_GCM, GCERT_CMS_AES_256_GCM};
+    GCERT_CMS_AES_192_GCM, GCERT_CMS_AES_256_GCM,
+    GCERT_CMS_CHACHA20_POLY1305};
 
-bool gcm(GCERT_CmsCipher c) { return c >= GCERT_CMS_AES_128_GCM; }
+/* Whether a cipher makes AuthEnvelopedData. */
+bool aead(GCERT_CmsCipher c) { return c >= GCERT_CMS_AES_128_GCM; }
 
 const char * const kNames[] = {"rsa", "p256", "p384", "p521", "x25519",
     "mlkem512", "mlkem768", "mlkem1024", "bp256", "bp384", "bp512", "x448"};
@@ -305,7 +309,8 @@ TEST(Envelope, RoundTripsEveryRecipientAndCipher) {
       for (unsigned flags : {0u, GCERT_CMS_ENCRYPT_BY_KEY_ID}) {
         for (size_t len : {0u, 1u, 16u, 1000u}) {
           if (len != 1000u && cipher != GCERT_CMS_AES_128_CBC &&
-              cipher != GCERT_CMS_AES_256_GCM) {
+              cipher != GCERT_CMS_AES_256_GCM &&
+              cipher != GCERT_CMS_CHACHA20_POLY1305) {
             continue;
           }
           const Bytes content(len, 0x5a);
@@ -315,7 +320,7 @@ TEST(Envelope, RoundTripsEveryRecipientAndCipher) {
               << name << " " << cipher << " " << flags << " " << len;
           EXPECT_EQ(o.content, content);
           View v(m);
-          EXPECT_EQ(v.d->authenticated, gcm(cipher) ? 1 : 0);
+          EXPECT_EQ(v.d->authenticated, aead(cipher) ? 1 : 0);
         }
       }
     }
@@ -626,7 +631,7 @@ TEST(Envelope, ContentTypeOtherThanDataIsAuthenticated) {
                   v.d->content_type + v.d->content_type_len),
         Bytes(type, type + sizeof type));
     EXPECT_EQ(open(m, rsa.input()).content, content);
-    if (gcm(cipher)) {
+    if (aead(cipher)) {
       ASSERT_NE(v.d->auth_attributes, nullptr);
       /* Another content type in the clear than the one authenticated. */
       Bytes bad = m;
@@ -681,7 +686,7 @@ TEST(Envelope, WhatEncryptingRefuses) {
   auto run = [&] { return gcert_cms_encrypt(nullptr, &n, &out, &len); };
   n.cipher = static_cast<GCERT_CmsCipher>(0);
   EXPECT_EQ(run(), GCERT_ERR_INVALID);
-  n.cipher = static_cast<GCERT_CmsCipher>(7);
+  n.cipher = static_cast<GCERT_CmsCipher>(8);
   EXPECT_EQ(run(), GCERT_ERR_INVALID);
   n.cipher = GCERT_CMS_AES_128_CBC;
   n.recipient_count = 0;
@@ -1555,14 +1560,15 @@ TEST(Envelope, RoundTripsPasswordRecipients) {
     const Bytes m = build(content, cipher, {password_to(password)});
     View v(m);
     ASSERT_NE(v.d, nullptr);
-    EXPECT_EQ(v.d->version, gcm(cipher) ? 0u : 3u);
+    EXPECT_EQ(v.d->version, aead(cipher) ? 0u : 3u);
     const GCERT_CmsRecipient & r = v.d->recipients[0];
     EXPECT_EQ(r.kind, GCERT_CMS_RECIPIENT_PASSWORD);
     EXPECT_EQ(r.id_kind, GCERT_CMS_SIGNER_ID_NONE);
     EXPECT_EQ(r.weaknesses, 0u);
     /* The key and its four octets to a whole block, two at least. */
     const bool wide = cipher == GCERT_CMS_AES_256_CBC ||
-        cipher == GCERT_CMS_AES_256_GCM;
+        cipher == GCERT_CMS_AES_256_GCM ||
+        cipher == GCERT_CMS_CHACHA20_POLY1305;
     EXPECT_EQ(r.encrypted_key_len, wide ? 48u : 32u) << cipher;
     Opened o = open(m, password_input(password));
     ASSERT_EQ(o.result, GCERT_OK) << cipher;
@@ -1763,6 +1769,83 @@ TEST(Envelope, OpensOpensslsPasswordMessages) {
     EXPECT_EQ(o.content, message) << file;
     EXPECT_EQ(open(m, password_input("a test passwore")).result,
         GCERT_ERR_MISMATCH) << file;
+  }
+}
+
+/* RFC 8103 has no example message and OpenSSL's cms no ChaCha20-Poly1305, so
+ * what is built is taken apart here with security's AES key wrap and AEAD:
+ * the content key unwraps to 32 octets, the nonce is the parameter, the tag
+ * the mac, and the authenticated attributes, as a SET OF, the other data. */
+TEST(Envelope, ChaCha20Poly1305IsWhatRfc8103Says) {
+  const Bytes kek(32, 0x6b), content(100, 0x2e);
+  const Bytes type = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10,
+      0x01, 0x04}; /* id-ct-TSTInfo: any type that is not id-data */
+  const GCERT_CmsNewRecipient to = kek_to(kek);
+  GCERT_CmsNewEnvelope n;
+  std::memset(&n, 0, sizeof n);
+  n.content = content.data();
+  n.content_len = content.size();
+  n.content_type = type.data();
+  n.content_type_len = type.size();
+  n.cipher = GCERT_CMS_CHACHA20_POLY1305;
+  n.recipients = &to;
+  n.recipient_count = 1;
+  unsigned char * out = nullptr;
+  size_t len = 0;
+  ASSERT_EQ(gcert_cms_encrypt(nullptr, &n, &out, &len), GCERT_OK);
+  const Bytes m(out, out + len);
+  gcert_cms_encoding_free(nullptr, out);
+  View v(m);
+  ASSERT_NE(v.d, nullptr);
+  EXPECT_EQ(v.d->authenticated, 1);
+  EXPECT_EQ(v.d->weaknesses, 0u);
+  const Bytes oid = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10,
+      0x03, 0x12};
+  EXPECT_EQ(Bytes(v.d->content_algorithm.oid,
+      v.d->content_algorithm.oid + v.d->content_algorithm.oid_len), oid);
+  ASSERT_EQ(v.d->content_algorithm.parameters_len, 14u);
+  ASSERT_EQ(v.d->content_algorithm.parameters[1], 12u);
+  ASSERT_EQ(v.d->mac_len, 16u);
+  ASSERT_NE(v.d->auth_attributes, nullptr);
+  const GCERT_CmsRecipient & r = v.d->recipients[0];
+  Bytes cek(32);
+  ASSERT_EQ(r.encrypted_key_len, 40u);
+  ASSERT_EQ(gsec_aes_kw_unwrap(kek.data(), kek.size(), r.encrypted_key,
+      r.encrypted_key_len, cek.data(), cek.size()), GSEC_OK);
+  Bytes plain(v.d->encrypted_content_len);
+  ASSERT_EQ(gsec_chacha20_poly1305_decrypt(cek.data(),
+      v.d->content_algorithm.parameters + 2, v.d->auth_attributes,
+      v.d->auth_attributes_len, v.d->encrypted_content,
+      v.d->encrypted_content_len, plain.data(), v.d->mac), GSEC_OK);
+  EXPECT_EQ(plain, content);
+  EXPECT_EQ(open(m, kek_input(kek)).content, content);
+  /* A tag, a nonce, the content or an attribute changed. */
+  const size_t spots[] = {
+      offset_of(m, v.d->mac, v.d->mac_len),
+      offset_of(m, v.d->content_algorithm.parameters, 14) + 2u,
+      offset_of(m, v.d->encrypted_content, v.d->encrypted_content_len)};
+  for (size_t at : spots) {
+    Bytes bad = m;
+    bad[at] ^= 1u;
+    EXPECT_EQ(open(bad, kek_input(kek)).result, GCERT_ERR_MISMATCH) << at;
+  }
+  /* A nonce of another length is not one. */
+  Bytes bad = m;
+  bad[offset_of(m, v.d->content_algorithm.parameters, 14)] = 0x05;
+  EXPECT_EQ(open(bad, kek_input(kek)).result, GCERT_ERR_CORRUPT);
+}
+
+/* AES-CCM (RFC 5084) is refused: security has no CCM. The identifiers differ
+ * from GCM's in the last arc only. */
+TEST(Envelope, AesCcmIsUnsupported) {
+  const Bytes kek(32, 0x6b), content(10, 1);
+  Bytes m = build(content, GCERT_CMS_AES_128_GCM, {kek_to(kek)});
+  View v(m);
+  const size_t at = offset_of(m, v.d->content_algorithm.oid,
+      v.d->content_algorithm.oid_len) + v.d->content_algorithm.oid_len - 1u;
+  for (unsigned char arc : {0x07, 0x1b, 0x2f}) {
+    m[at] = arc;
+    EXPECT_EQ(open(m, kek_input(kek)).result, GCERT_ERR_UNSUPPORTED) << +arc;
   }
 }
 

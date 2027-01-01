@@ -625,7 +625,8 @@ static GCERT_Result content_read(Parse * p, GCERT_CmsEnvelope * e,
   cipher = gcert_cms_env_cipher(data->content_algorithm.oid,
       data->content_algorithm.oid_len);
   if (cipher != NULL && cipher->mode != GCERT_CMS_MODE_AES_CBC &&
-      cipher->mode != GCERT_CMS_MODE_AES_GCM) {
+      cipher->mode != GCERT_CMS_MODE_AES_GCM &&
+      cipher->mode != GCERT_CMS_MODE_CHACHA20_POLY1305) {
     data->weaknesses |= GCERT_CMS_ENVELOPE_WEAK_CIPHER;
   }
   return GCERT_OK;

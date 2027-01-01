@@ -33,7 +33,8 @@
  *            --kek <file> [--kek-id <name>]   a shared key-encryption key
  *            --password <file>     a password, the file's octets
  *   envelope encrypt <content> <out> <cipher> <recipient>...
- *       where <cipher> is aes128, aes192 or aes256, each with -cbc or -gcm,
+ *       where <cipher> is chacha20-poly1305, or aes128, aes192 or aes256,
+ *       each with -cbc or -gcm,
  *       and <recipient> is one of
  *            [--v15] [--key-id] [--weak-rsa] --to <certificate.der>
  *            --kek <file> <name>
@@ -227,7 +228,8 @@ done:
 
 static int encrypt(int argc, char ** argv) {
   static const char * const CIPHERS[] = {"aes128-cbc", "aes192-cbc",
-      "aes256-cbc", "aes128-gcm", "aes192-gcm", "aes256-gcm"};
+      "aes256-cbc", "aes128-gcm", "aes192-gcm", "aes256-gcm",
+      "chacha20-poly1305"};
   GCERT_CmsNewRecipient recipients[RECIPIENTS_MAX];
   unsigned char * held[RECIPIENTS_MAX];
   GCERT_CmsNewEnvelope envelope;

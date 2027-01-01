@@ -36,6 +36,7 @@
 
 #include <ghoti.io/security/aes.h>
 #include <ghoti.io/security/aes_cbc.h>
+#include <ghoti.io/security/chacha20_poly1305.h>
 #include <ghoti.io/security/des.h>
 #include <ghoti.io/security/ecdh_brainpoolp256r1.h>
 #include <ghoti.io/security/ecdh_brainpoolp384r1.h>
@@ -66,6 +67,9 @@ static const unsigned char kAes192Gcm[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x1a};
 static const unsigned char kAes256Gcm[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2e};
+/* id-alg-AEADChaCha20Poly1305 (RFC 8103). */
+static const unsigned char kChaCha20Poly1305[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x03, 0x12};
 /* des-EDE3-CBC, rc2CBC and rc4 (RFC 3370), desCBC (OIW). */
 static const unsigned char kDes3Cbc[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07};
@@ -99,6 +103,8 @@ static const GCERT_CmsCipherInfo kCiphers[] = {
     {ENTRY(kDesCbc), GCERT_CMS_MODE_DES, 8},
     {ENTRY(kRc2Cbc), GCERT_CMS_MODE_RC2, 16},
     {ENTRY(kRc4), GCERT_CMS_MODE_RC4, 16},
+    {ENTRY(kChaCha20Poly1305), GCERT_CMS_MODE_CHACHA20_POLY1305,
+        GSEC_CHACHA20_KEY_LEN},
 };
 
 static const GCERT_CmsWrapInfo kWraps[] = {
