@@ -1344,6 +1344,10 @@ static GCERT_Result sign_row(const GCERT_Key * k, const SchemeInfo * s, SignAs a
     case GCERT_X509_BRAINPOOLP512R1: {
       const Curve * c = curve_of(k->kind);
       unsigned char der[ECDSA_DER_MAX];
+      if (c == NULL) {
+        result = GCERT_ERR_UNSUPPORTED;
+        break;
+      }
       if (as == SIGN_DIGEST) {
         result = gcert_from_gsec(c->sign_digest(k->scalar, s->ec_hash, msg, msg_len, raw));
       } else if (as == SIGN_TLS12) {
@@ -1565,6 +1569,9 @@ static GCERT_Result verify_by(const GCERT_X509 * cert, GCERT_SigScheme scheme, i
       const unsigned char * raw;
       size_t raw_len;
       unsigned char buf[132];
+      if (c == NULL) {
+        return GCERT_ERR_UNSUPPORTED;
+      }
       GCERT_Result result = x509_sig_bits(cert->key, sig, sig_len, &raw, &raw_len, buf);
       if (result != GCERT_OK) {
         /* A signature that is not a well-formed ECDSA-Sig-Value is a signature
