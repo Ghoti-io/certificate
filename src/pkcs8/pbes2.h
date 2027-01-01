@@ -50,6 +50,30 @@ GCERT_Result gcert_pbe_decrypt(uint32_t iter_max, const GCERT_Der * alg,
     size_t ct_len, const void * password, size_t password_len, void * out,
     size_t out_cap, size_t * out_len);
 
+/** PBKDF2-params (RFC 8018 appendix A.2), pointing into what was read. */
+typedef struct GCERT_Pbkdf2Params {
+  const unsigned char * salt;
+  size_t salt_len;
+  uint32_t iterations;
+  uint32_t key_len;   /**< 0 unless @c key_len_set. */
+  int key_len_set;
+  uint32_t hash;      /**< The prf, a GSEC_PBKDF2_* id. */
+} GCERT_Pbkdf2Params;
+
+/** Read PBKDF2-params. ::GCERT_ERR_LIMIT above @p iter_max and
+ * ::GCERT_ERR_INVALID for a count of 0, before anything is derived. */
+GCERT_Result gcert_pbkdf2_params_read(uint32_t iter_max,
+    const GCERT_Der * params, GCERT_Pbkdf2Params * out);
+
+/** The object identifier of a prf that is written; NULL for one that is not
+ * (HMAC-SHA-1 among them). */
+const unsigned char * gcert_pbkdf2_prf_oid(uint32_t hash, size_t * len);
+
+/** PBKDF2 with an iteration count the caller has already bounded. */
+GCERT_Result gcert_pbkdf2(uint32_t hash, const void * password,
+    size_t password_len, const unsigned char * salt, size_t salt_len,
+    uint32_t iterations, unsigned char * out, size_t out_len);
+
 GCERT_Result gcert_pkcs7_unpad(unsigned char * buf, size_t n, size_t block,
     size_t * out_len);
 

@@ -38,20 +38,25 @@
 
 #include <ghoti.io/certificate/envelope.h>
 #include <ghoti.io/security/aes.h>
+#include <ghoti.io/security/aes_cbc.h>
 #include <ghoti.io/security/aes_gcm.h>
 #include <ghoti.io/security/hkdf.h>
 #include <ghoti.io/security/hmac.h>
+#include <ghoti.io/security/pbkdf2.h>
 #include <ghoti.io/security/rc2.h>
 #include <ghoti.io/security/rc4.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/sha256.h>
 #include <ghoti.io/security/x25519.h>
 
+#include "../ber_build.h"
 #include "../test_helpers.h"
 
 namespace {
 
 typedef std::vector<unsigned char> Bytes;
+using berbuild::cat;
+using berbuild::tlv;
 
 Bytes load(const std::string & name) {
   std::ifstream in(gsectest::data_dir() + "/envelope/" + name,
@@ -1423,6 +1428,342 @@ TEST(Envelope, AnMlKemSeedOfAnotherKeyIsRefused) {
   ASSERT_LT(seed + 2 + 64, pk8.size());
   pk8[seed + 2 + 40] ^= 1u;
   EXPECT_EQ(open(message, in).result, GCERT_ERR_CORRUPT);
+}
+
+/* ---- password recipients ------------------------------------------------- */
+
+/* A PasswordRecipientInfo's parts, which are by default those of the second
+ * test vector of RFC 3211 section 3: PBKDF2 with HMAC-SHA-1 and a Triple DES
+ * key-encryption key around a 32-octet content key. */
+struct Pwri {
+  Bytes version = {0x02, 0x01, 0x00};
+  Bytes salt = {0x12, 0x34, 0x56, 0x78, 0x78, 0x56, 0x34, 0x12};
+  Bytes iterations = {0x01, 0xf4};
+  Bytes more;  /* keyLength and prf, as they are written */
+  Bytes kdf_oid = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c};
+  Bytes wrap_oid = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07};
+  Bytes iv = {0xba, 0xf1, 0xca, 0x79, 0x31, 0x21, 0x3c, 0x4e};
+  Bytes wrapped = {0xc0, 0x3c, 0x51, 0x4a, 0xbd, 0xb9, 0xe2, 0xc5, 0xaa, 0xc0,
+      0x38, 0x57, 0x2b, 0x5e, 0x24, 0x55, 0x38, 0x76, 0xb3, 0x77, 0xaa, 0xfb,
+      0x82, 0xec, 0xa5, 0xa9, 0xd7, 0x3f, 0x8a, 0xb1, 0x43, 0xd9, 0xec, 0x74,
+      0xe6, 0xca, 0xd7, 0xdb, 0x26, 0x0c};
+  bool has_kdf = true;
+
+  /* An EnvelopedData of @p content under @p cek with AES-256-CBC. */
+  Bytes message(const Bytes & cek, const Bytes & content) const {
+    const Bytes kPwriKek = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09,
+        0x10, 0x03, 0x09};
+    Bytes info = version;
+    if (has_kdf) {
+      info = cat({info, tlv(0xa0, cat({tlv(0x06, kdf_oid),
+          tlv(0x30, cat({tlv(0x04, salt), tlv(0x02, iterations), more}))}))});
+    }
+    info = cat({info, tlv(0x30, cat({tlv(0x06, kPwriKek),
+        tlv(0x30, cat({tlv(0x06, wrap_oid), tlv(0x04, iv)}))})),
+        tlv(0x04, wrapped)});
+    const Bytes content_iv(16, 0x24);
+    Bytes padded = content;
+    const size_t pad = 16u - content.size() % 16u;
+    padded.insert(padded.end(), pad, static_cast<unsigned char>(pad));
+    Bytes sealed(padded.size());
+    EXPECT_EQ(gsec_aes_cbc_encrypt(cek.data(), cek.size(), content_iv.data(),
+        padded.data(), padded.size(), sealed.data()), GSEC_OK);
+    const Bytes data_oid = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
+        0x01};
+    const Bytes enveloped = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
+        0x03};
+    const Bytes aes256 = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01,
+        0x2a};
+    const Bytes body = tlv(0x30, cat({{0x02, 0x01, 0x03},
+        tlv(0x31, tlv(0xa3, info)),
+        tlv(0x30, cat({tlv(0x06, data_oid),
+            tlv(0x30, cat({tlv(0x06, aes256), tlv(0x04, content_iv)})),
+            tlv(0x80, sealed)}))}));
+    return tlv(0x30, cat({tlv(0x06, enveloped), tlv(0xa0, body)}));
+  }
+};
+
+const char kRfc3211Password[] =
+    "All n-entities must communicate with other n-entities via n-1 "
+    "entiteeheehees";
+
+const Bytes kRfc3211Cek = {0x8c, 0x63, 0x7d, 0x88, 0x72, 0x23, 0xa2, 0xf9,
+    0x65, 0xb5, 0x66, 0xeb, 0x01, 0x4b, 0x0f, 0xa5, 0xd5, 0x23, 0x00, 0xa3,
+    0xf7, 0xea, 0x40, 0xff, 0xfc, 0x57, 0x72, 0x03, 0xc7, 0x1b, 0xaf, 0x3b};
+
+GCERT_CmsDecryptInput password_input(const std::string & password) {
+  GCERT_CmsDecryptInput in;
+  std::memset(&in, 0, sizeof in);
+  in.password = password.data();
+  in.password_len = password.size();
+  return in;
+}
+
+GCERT_CmsNewRecipient password_to(const std::string & password,
+    uint32_t iterations = 1000) {
+  GCERT_CmsNewRecipient r;
+  std::memset(&r, 0, sizeof r);
+  r.password = password.data();
+  r.password_len = password.size();
+  r.iterations = iterations;
+  return r;
+}
+
+/* Decrypt with a ceiling on iterations given at the parse. */
+Opened open_limited(const Bytes & message, const GCERT_CmsDecryptInput & in,
+    uint32_t most) {
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.max_pbe_iterations = most;
+  GCERT_CmsEnvelope * e = nullptr;
+  Opened o;
+  o.result = gcert_cms_envelope_parse(nullptr, message.data(), message.size(),
+      0, &limits, &e);
+  unsigned char * out = nullptr;
+  size_t len = 0;
+  if (o.result == GCERT_OK) {
+    o.result = gcert_cms_decrypt(nullptr, e, GCERT_CMS_ANY_RECIPIENT, &in,
+        &out, &len);
+  }
+  if (o.result == GCERT_OK) {
+    o.content.assign(out, out + len);
+    gcert_cms_encoding_free(nullptr, out);
+  }
+  gcert_cms_envelope_free(e);
+  return o;
+}
+
+TEST(Envelope, OpensThePasswordVectorOfRfc3211) {
+  const Bytes content(21, 0x77);
+  const Bytes m = Pwri().message(kRfc3211Cek, content);
+  View v(m);
+  ASSERT_NE(v.d, nullptr);
+  ASSERT_EQ(v.d->recipients[0].kind, GCERT_CMS_RECIPIENT_PASSWORD);
+  EXPECT_EQ(v.d->recipients[0].weaknesses,
+      GCERT_CMS_ENVELOPE_WEAK_KEY_MANAGEMENT);
+  EXPECT_EQ(v.d->recipients[0].encrypted_key_len, 40u);
+  Opened o = open(m, password_input(kRfc3211Password));
+  ASSERT_EQ(o.result, GCERT_OK);
+  EXPECT_EQ(o.content, content);
+  EXPECT_EQ(open(m, password_input("wrong")).result, GCERT_ERR_MISMATCH);
+}
+
+TEST(Envelope, RoundTripsPasswordRecipients) {
+  const std::string password = "correct horse";
+  for (GCERT_CmsCipher cipher : kCiphers) {
+    const Bytes content(50, 0x18);
+    const Bytes m = build(content, cipher, {password_to(password)});
+    View v(m);
+    ASSERT_NE(v.d, nullptr);
+    EXPECT_EQ(v.d->version, gcm(cipher) ? 0u : 3u);
+    const GCERT_CmsRecipient & r = v.d->recipients[0];
+    EXPECT_EQ(r.kind, GCERT_CMS_RECIPIENT_PASSWORD);
+    EXPECT_EQ(r.id_kind, GCERT_CMS_SIGNER_ID_NONE);
+    EXPECT_EQ(r.weaknesses, 0u);
+    /* The key and its four octets to a whole block, two at least. */
+    const bool wide = cipher == GCERT_CMS_AES_256_CBC ||
+        cipher == GCERT_CMS_AES_256_GCM;
+    EXPECT_EQ(r.encrypted_key_len, wide ? 48u : 32u) << cipher;
+    Opened o = open(m, password_input(password));
+    ASSERT_EQ(o.result, GCERT_OK) << cipher;
+    EXPECT_EQ(o.content, content);
+    EXPECT_EQ(open(m, password_input("correct horsf")).result,
+        GCERT_ERR_MISMATCH);
+  }
+  const Bytes content(8, 1);
+  for (uint32_t hash : {GSEC_RSA_SHA224, GSEC_RSA_SHA384, GSEC_RSA_SHA512}) {
+    GCERT_CmsNewRecipient r = password_to(password);
+    r.hash = hash;
+    EXPECT_EQ(open(build(content, GCERT_CMS_AES_128_CBC, {r}),
+        password_input(password)).content, content) << hash;
+  }
+  /* An empty password is a password, and the default count is the default. */
+  EXPECT_EQ(open(build(content, GCERT_CMS_AES_128_CBC, {password_to("")}),
+      password_input("")).content, content);
+  const Bytes slow = build(content, GCERT_CMS_AES_128_CBC,
+      {password_to(password, 0)});
+  EXPECT_EQ(open_limited(slow, password_input(password),
+      GCERT_PKCS8_ITERATIONS_DEFAULT - 1u).result, GCERT_ERR_LIMIT);
+  EXPECT_EQ(open_limited(slow, password_input(password),
+      GCERT_PKCS8_ITERATIONS_DEFAULT).content, content);
+  /* Beside a certificate's recipient, each opens as itself; two passwords need
+   * the index. */
+  Who rsa("rsa");
+  const std::string other = "another";
+  const Bytes both = build(content, GCERT_CMS_AES_256_GCM,
+      {rsa.to(), password_to(password), password_to(other)});
+  EXPECT_EQ(open(both, rsa.input()).content, content);
+  EXPECT_EQ(open(both, password_input(password)).result, GCERT_ERR_INVALID);
+  GCERT_CmsDecryptInput in = password_input(other);
+  in.certificate = rsa.cert.data();
+  in.certificate_len = rsa.cert.size();
+  EXPECT_EQ(open(both, in).result, GCERT_ERR_INVALID);
+  View v(both);
+  size_t opened = 0;
+  for (size_t i = 0; i < v.d->recipient_count; i++) {
+    const Opened o = open(both, password_input(other), i);
+    if (v.d->recipients[i].kind != GCERT_CMS_RECIPIENT_PASSWORD) {
+      EXPECT_EQ(o.result, GCERT_ERR_FORMAT);
+    } else if (o.result == GCERT_OK) {
+      opened++;
+    } else {
+      EXPECT_EQ(o.result, GCERT_ERR_MISMATCH);
+    }
+  }
+  EXPECT_EQ(opened, 1u);
+  /* A password and a key are two things to open with. */
+  in = password_input(password);
+  in.kek = content.data();
+  in.kek_len = content.size();
+  EXPECT_EQ(open(both, in).result, GCERT_ERR_INVALID);
+}
+
+TEST(Envelope, BoundsAndRefusesPasswordRecipients) {
+  const Bytes content(21, 0x77);
+  const std::string password = kRfc3211Password;
+  const GCERT_CmsDecryptInput in = password_input(password);
+  const auto result = [&](const Pwri & p) {
+    return open(p.message(kRfc3211Cek, content), in).result;
+  };
+  /* Counts above the limit are refused before anything is derived, however
+   * they are written; none at all is no derivation. */
+  Pwri p;
+  EXPECT_EQ(open_limited(p.message(kRfc3211Cek, content), in, 499).result,
+      GCERT_ERR_LIMIT);
+  EXPECT_EQ(open_limited(p.message(kRfc3211Cek, content), in, 500).result,
+      GCERT_OK);
+  EXPECT_EQ(open_limited(p.message(kRfc3211Cek, content), in, 0).result,
+      GCERT_ERR_LIMIT);
+  p.iterations = {0x00, 0x98, 0x96, 0x81}; /* one past the default */
+  EXPECT_EQ(result(p), GCERT_ERR_LIMIT);
+  p.iterations = {0x00, 0xff, 0xff, 0xff, 0xff};
+  EXPECT_EQ(result(p), GCERT_ERR_LIMIT);
+  p.iterations = {0x01, 0x00, 0x00, 0x00, 0x00};
+  EXPECT_EQ(result(p), GCERT_ERR_LIMIT);
+  p.iterations = {0x00};
+  EXPECT_EQ(result(p), GCERT_ERR_CORRUPT);
+  p = Pwri();
+  p.more = {0x02, 0x01, 0x18}; /* keyLength 24, Triple DES's */
+  EXPECT_EQ(result(p), GCERT_OK);
+  p.more = {0x02, 0x01, 0x10};
+  EXPECT_EQ(result(p), GCERT_ERR_CORRUPT);
+  p = Pwri();
+  p.version = {0x02, 0x01, 0x01};
+  EXPECT_EQ(result(p), GCERT_ERR_UNSUPPORTED);
+  p = Pwri();
+  p.has_kdf = false;
+  EXPECT_EQ(result(p), GCERT_ERR_UNSUPPORTED);
+  p = Pwri();
+  p.kdf_oid.back() = 0x0d;
+  EXPECT_EQ(result(p), GCERT_ERR_UNSUPPORTED);
+  p = Pwri();
+  p.wrap_oid = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x02}; /* RC2 */
+  EXPECT_EQ(result(p), GCERT_ERR_UNSUPPORTED);
+  p = Pwri();
+  p.iv.push_back(0);
+  EXPECT_EQ(result(p), GCERT_ERR_CORRUPT);
+  /* Lengths that no wrapped key has. */
+  for (size_t len : {0u, 8u, 12u, 280u}) {
+    p = Pwri();
+    p.wrapped.resize(len, 0x5c);
+    EXPECT_EQ(result(p), GCERT_ERR_CORRUPT) << len;
+  }
+  /* Any octet of the wrapped key changed is a wrong password. */
+  for (size_t at = 0; at < Pwri().wrapped.size(); at++) {
+    p = Pwri();
+    p.wrapped[at] ^= 1u;
+    EXPECT_EQ(result(p), GCERT_ERR_MISMATCH) << at;
+  }
+}
+
+/* The count and the check octets, each wrong by itself, wrapped here as
+ * RFC 3211 2.3.1 says with an AES key from PBKDF2. */
+TEST(Envelope, APasswordWrapThatIsWrongInsideIsAMismatch) {
+  const std::string password = "pw";
+  const Bytes cek(32, 0x42), content(5, 9), iv(16, 0x13), salt(8, 0x31);
+  Bytes kek(32);
+  ASSERT_EQ(gsec_pbkdf2(GSEC_PBKDF2_SHA1, password.data(), password.size(),
+      salt.data(), salt.size(), 10, kek.data(), kek.size(), nullptr), GSEC_OK);
+  const auto message = [&](const Bytes & formatted) {
+    Bytes first(formatted.size()), second(formatted.size());
+    EXPECT_EQ(gsec_aes_cbc_encrypt(kek.data(), kek.size(), iv.data(),
+        formatted.data(), formatted.size(), first.data()), GSEC_OK);
+    EXPECT_EQ(gsec_aes_cbc_encrypt(kek.data(), kek.size(),
+        first.data() + first.size() - 16u, first.data(), first.size(),
+        second.data()), GSEC_OK);
+    Pwri p;
+    p.salt = salt;
+    p.iterations = {0x0a};
+    p.wrap_oid = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a};
+    p.iv = iv;
+    p.wrapped = second;
+    return p.message(cek, content);
+  };
+  Bytes good = cat({{32, 0xbd, 0xbd, 0xbd}, cek, Bytes(12, 0)});
+  EXPECT_EQ(open(message(good), password_input(password)).content, content);
+  /* A count of 0, 2, more than there is, another than the cipher's, and the
+   * most an octet holds. */
+  for (unsigned count : {0u, 2u, 45u, 16u, 255u}) {
+    Bytes bad = good;
+    bad[0] = static_cast<unsigned char>(count);
+    EXPECT_EQ(open(message(bad), password_input(password)).result,
+        GCERT_ERR_MISMATCH) << count;
+  }
+  for (size_t at = 1; at < 4; at++) {
+    Bytes bad = good;
+    bad[at] ^= 0x80u;
+    EXPECT_EQ(open(message(bad), password_input(password)).result,
+        GCERT_ERR_MISMATCH) << at;
+  }
+}
+
+TEST(Envelope, RefusesToBuildAPasswordRecipientThatIsWrong) {
+  const std::string password = "pw";
+  const Bytes content(4, 2);
+  const auto result = [&](const GCERT_CmsNewRecipient & r) {
+    GCERT_CmsNewEnvelope n;
+    std::memset(&n, 0, sizeof n);
+    n.content = content.data();
+    n.content_len = content.size();
+    n.cipher = GCERT_CMS_AES_128_CBC;
+    n.recipients = &r;
+    n.recipient_count = 1;
+    unsigned char * out = nullptr;
+    size_t len = 0;
+    const GCERT_Result made = gcert_cms_encrypt(nullptr, &n, &out, &len);
+    gcert_cms_encoding_free(nullptr, out);
+    return made;
+  };
+  GCERT_CmsNewRecipient r = password_to(password, 10000001u);
+  EXPECT_EQ(result(r), GCERT_ERR_LIMIT);
+  r = password_to(password);
+  r.hash = GSEC_RSA_SHA1;
+  EXPECT_EQ(result(r), GCERT_ERR_UNSUPPORTED);
+  r = password_to(password);
+  r.flags = GCERT_CMS_ENCRYPT_BY_KEY_ID;
+  EXPECT_EQ(result(r), GCERT_ERR_INVALID);
+  r = password_to(password);
+  r.kek = content.data();
+  r.kek_len = 16;
+  EXPECT_EQ(result(r), GCERT_ERR_INVALID);
+  const Bytes kek(16, 1);
+  r = kek_to(kek);
+  r.iterations = 5;
+  EXPECT_EQ(result(r), GCERT_ERR_INVALID);
+}
+
+TEST(Envelope, OpensOpensslsPasswordMessages) {
+  const Bytes message = load("message");
+  const std::string password = "a test password";
+  for (const char * file : {"to-pwri-aes128", "to-pwri-aes256",
+           "to-pwri-des3"}) {
+    const Bytes m = load(std::string(file) + ".der");
+    Opened o = open(m, password_input(password));
+    EXPECT_EQ(o.result, GCERT_OK) << file;
+    EXPECT_EQ(o.content, message) << file;
+    EXPECT_EQ(open(m, password_input("a test passwore")).result,
+        GCERT_ERR_MISMATCH) << file;
+  }
 }
 
 }  // namespace

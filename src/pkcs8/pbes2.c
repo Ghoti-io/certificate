@@ -177,6 +177,95 @@ static GCERT_Result prf_of(const GCERT_Der * alg, uint32_t * hash) {
   return GCERT_OK;
 }
 
+GCERT_Result gcert_pbkdf2_params_read(uint32_t iter_max,
+    const GCERT_Der * params, GCERT_Pbkdf2Params * out) {
+  const unsigned char * p;
+  size_t left;
+  GCERT_Der field;
+  GCERT_Result result;
+
+  memset(out, 0, sizeof *out);
+  out->hash = GSEC_PBKDF2_SHA1;
+  if (!gcert_der_is(params, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  p = params->value;
+  left = params->value_len;
+  result = gcert_der_next(&p, &left, &field);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (!gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 4)) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
+  out->salt = field.value;
+  out->salt_len = field.value_len;
+  result = gcert_der_next(&p, &left, &field);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  result = u32_of(&field, &out->iterations);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (out->iterations == 0 || out->iterations > iter_max) {
+    return out->iterations == 0 ? GCERT_ERR_INVALID : GCERT_ERR_LIMIT;
+  }
+  if (left == 0) {
+    return GCERT_OK;
+  }
+  result = gcert_der_next(&p, &left, &field);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  if (!gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 2)) {
+    return prf_of(&field, &out->hash);
+  }
+  result = u32_of(&field, &out->key_len);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  out->key_len_set = 1;
+  if (left != 0) {
+    result = gcert_der_next(&p, &left, &field);
+    if (result != GCERT_OK || left != 0) {
+      return GCERT_ERR_CORRUPT;
+    }
+    result = prf_of(&field, &out->hash);
+  }
+  return result;
+}
+
+const unsigned char * gcert_pbkdf2_prf_oid(uint32_t hash, size_t * len) {
+  *len = sizeof OID_HMAC_SHA256;
+  switch (hash) {
+    case GSEC_PBKDF2_SHA224:
+      return OID_HMAC_SHA224;
+    case GSEC_PBKDF2_SHA256:
+      return OID_HMAC_SHA256;
+    case GSEC_PBKDF2_SHA384:
+      return OID_HMAC_SHA384;
+    case GSEC_PBKDF2_SHA512:
+      return OID_HMAC_SHA512;
+    default:
+      *len = 0;
+      return NULL;
+  }
+}
+
+GCERT_Result gcert_pbkdf2(uint32_t hash, const void * password,
+    size_t password_len, const unsigned char * salt, size_t salt_len,
+    uint32_t iterations, unsigned char * out, size_t out_len) {
+  GSEC_Limits limits;
+
+  /* The count was checked against this library's own limit, which is the one
+   * the caller set, so it is not checked against another. */
+  gsec_limits_default(&limits);
+  limits.max_pbkdf2_iterations = UINT32_MAX;
+  return gcert_from_gsec(gsec_pbkdf2(hash, password, password_len, salt,
+      salt_len, iterations, out, out_len, &limits));
+}
+
 GCERT_Result gcert_pkcs7_unpad(unsigned char * buf, size_t n, size_t block,
     size_t * out_len) {
   const volatile unsigned char * secret;
@@ -224,13 +313,9 @@ GCERT_Result gcert_pbes2_decrypt(uint32_t iter_max, const GCERT_Der * alg,
   GCERT_Der enc;
   GCERT_Der field;
   GCERT_Result result;
-  const unsigned char * salt = NULL;
-  size_t salt_len = 0;
+  GCERT_Pbkdf2Params derivation;
   const unsigned char * iv = NULL;
   size_t iv_len = 0;
-  GSEC_Limits limits;
-  uint32_t iterations = 0;
-  uint32_t hash = GSEC_PBKDF2_SHA1;
   uint32_t key_len = 0;
   int key_len_set = 0;
   size_t block = 0;
@@ -280,53 +365,12 @@ GCERT_Result gcert_pbes2_decrypt(uint32_t iter_max, const GCERT_Der * alg,
       !gcert_der_is(&params, GCERT_DER_UNIVERSAL, 1, 16)) {
     return GCERT_ERR_CORRUPT;
   }
-  p = params.value;
-  left = params.value_len;
-  result = gcert_der_next(&p, &left, &field);
+  result = gcert_pbkdf2_params_read(iter_max, &params, &derivation);
   if (result != GCERT_OK) {
     return result;
   }
-  if (!gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 4)) {
-    return GCERT_ERR_UNSUPPORTED;
-  }
-  salt = field.value;
-  salt_len = field.value_len;
-  result = gcert_der_next(&p, &left, &field);
-  if (result != GCERT_OK) {
-    return result;
-  }
-  result = u32_of(&field, &iterations);
-  if (result != GCERT_OK) {
-    return result;
-  }
-  if (iterations == 0 || iterations > iter_max) {
-    return iterations == 0 ? GCERT_ERR_INVALID : GCERT_ERR_LIMIT;
-  }
-  if (left != 0) {
-    result = gcert_der_next(&p, &left, &field);
-    if (result != GCERT_OK) {
-      return result;
-    }
-    if (gcert_der_is(&field, GCERT_DER_UNIVERSAL, 0, 2)) {
-      result = u32_of(&field, &key_len);
-      if (result != GCERT_OK) {
-        return result;
-      }
-      key_len_set = 1;
-      if (left != 0) {
-        result = gcert_der_next(&p, &left, &field);
-        if (result != GCERT_OK || left != 0) {
-          return GCERT_ERR_CORRUPT;
-        }
-        result = prf_of(&field, &hash);
-      }
-    } else {
-      result = prf_of(&field, &hash);
-    }
-    if (result != GCERT_OK) {
-      return result;
-    }
-  }
+  key_len = derivation.key_len;
+  key_len_set = derivation.key_len_set;
   p = enc.value;
   left = enc.value_len;
   result = gcert_der_next(&p, &left, &oid);
@@ -366,12 +410,9 @@ GCERT_Result gcert_pbes2_decrypt(uint32_t iter_max, const GCERT_Der * alg,
     return ct_len > out_cap || ct_len > GCERT_PKCS12_DER_MAX ? GCERT_ERR_LIMIT
         : GCERT_ERR_CORRUPT;
   }
-  /* The count was checked against this library's own limit, which is the one
-   * the caller set, so it is not checked against another. */
-  gsec_limits_default(&limits);
-  limits.max_pbkdf2_iterations = UINT32_MAX;
-  result = gcert_from_gsec(gsec_pbkdf2(hash, password, password_len, salt, salt_len, iterations,
-      key, key_len, &limits));
+  result = gcert_pbkdf2(derivation.hash, password, password_len,
+      derivation.salt, derivation.salt_len, derivation.iterations, key,
+      key_len);
   if (result != GCERT_OK) {
     gsec_wipe(key, sizeof key);
     return result;
@@ -505,7 +546,6 @@ static GCERT_Result pkcs8_encrypt_body(const void * der, size_t len,
   unsigned char alg[ENCRYPT_ALG_MAX];
   unsigned char key[32];
   unsigned char * p = out;
-  GSEC_Limits limits;
   GCERT_Pkcs8 parsed;
   GCERT_Result result;
   size_t alg_len;
@@ -591,10 +631,8 @@ static GCERT_Result pkcs8_encrypt_body(const void * der, size_t len,
   memcpy(p + n, der, len);
   memset(p + n + len, (int)(ct_len - len), ct_len - len);
 
-  gsec_limits_default(&limits);
-  limits.max_pbkdf2_iterations = UINT32_MAX;
-  result = gcert_from_gsec(gsec_pbkdf2(hash, password, password_len, random,
-      ENCRYPT_SALT_LEN, iterations, key, key_len, &limits));
+  result = gcert_pbkdf2(hash, password, password_len, random,
+      ENCRYPT_SALT_LEN, iterations, key, key_len);
   if (result == GCERT_OK) {
     result = gcert_from_gsec(gsec_aes_cbc_encrypt(key, key_len,
         random + ENCRYPT_SALT_LEN, p + n, ct_len, p + n));

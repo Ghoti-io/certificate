@@ -334,6 +334,54 @@ static GCERT_Result key_agreement_read(Parse * p, const GCERT_Ber * v,
   return GCERT_OK;
 }
 
+/* PasswordRecipientInfo (RFC 5652 6.2.4, RFC 3211). */
+static GCERT_Result password_read(Parse * p, const GCERT_Ber * v,
+    GCERT_CmsRecipient * r) {
+  GCERT_BerCursor c;
+  GCERT_Ber item;
+  uint32_t version = 0;
+  GCERT_Result result;
+
+  if (!v->constructed) {
+    return GCERT_ERR_CORRUPT;
+  }
+  r->kind = GCERT_CMS_RECIPIENT_PASSWORD;
+  gcert_ber_enter(v, &c);
+  result = gcert_cms_version_read(p, &c, &version);
+  if (result == GCERT_OK && version != 0) {
+    result = GCERT_ERR_UNSUPPORTED;
+  }
+  if (result == GCERT_OK) {
+    result = gcert_cms_next(p, &c, &item);
+  }
+  /* keyDerivationAlgorithm [0] IMPLICIT, OPTIONAL: without it the key comes
+   * from somewhere the message does not say. */
+  if (result == GCERT_OK && is_context(&item, 0)) {
+    result = gcert_cms_algorithm_members(p, &item, &r->kdf);
+    if (result == GCERT_OK) {
+      result = gcert_cms_next(p, &c, &item);
+    }
+  }
+  if (result == GCERT_OK) {
+    result = gcert_cms_algorithm_read(p, &item, &r->algorithm);
+  }
+  if (result == GCERT_OK) {
+    result = nested_algorithm(&r->algorithm, &r->wrap);
+  }
+  if (result == GCERT_OK) {
+    const GCERT_CmsCipherInfo * cipher = r->wrap.oid != NULL
+        ? gcert_cms_env_cipher(r->wrap.oid, r->wrap.oid_len) : NULL;
+    if (cipher != NULL && cipher->mode == GCERT_CMS_MODE_DES3) {
+      r->weaknesses = GCERT_CMS_ENVELOPE_WEAK_KEY_MANAGEMENT;
+    }
+    result = next_octets(p, &c, &r->encrypted_key, &r->encrypted_key_len);
+  }
+  if (result == GCERT_OK) {
+    result = gcert_cms_end(&c);
+  }
+  return result;
+}
+
 static GCERT_Result kek_read(Parse * p, const GCERT_Ber * v,
     GCERT_CmsRecipient * r) {
   GCERT_BerCursor c;
@@ -456,8 +504,7 @@ static GCERT_Result recipient_read(Parse * p, const GCERT_Ber * v, size_t index,
     return kek_read(p, v, out);
   }
   if (is_context(v, 3)) {
-    out->kind = GCERT_CMS_RECIPIENT_PASSWORD;
-    return GCERT_OK;
+    return password_read(p, v, out);
   }
   if (is_context(v, 4)) {
     const unsigned char * oid = NULL;
@@ -743,6 +790,8 @@ GCERT_Result gcert_cms_envelope_parse(const GCERT_Allocator * allocator,
   }
   e->arena.alloc = *allocator;
   e->data.encoded_len = root.total_len;
+  e->max_iterations = limits != NULL ? limits->max_pbe_iterations
+      : GCERT_PBE_ITERATIONS_DEFAULT;
   result = gcert_cms_message_keep(&p, &e->arena, &root);
   if (result == GCERT_OK) {
     result = content_info_read(&p, e, &root);

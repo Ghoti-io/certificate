@@ -98,6 +98,9 @@ GCERT_Result gcert_cms_version_read(Parse * p, GCERT_BerCursor * c,
     uint32_t * out);
 GCERT_Result gcert_cms_octets(Parse * p, const GCERT_Ber * v,
     const unsigned char ** out, size_t * out_len);
+/* The same of a value tagged IMPLICIT, whatever its tag. */
+GCERT_Result gcert_cms_algorithm_members(Parse * p, const GCERT_Ber * v,
+    GCERT_CmsAlgorithm * out);
 GCERT_Result gcert_cms_algorithm_read(Parse * p, const GCERT_Ber * v,
     GCERT_CmsAlgorithm * out);
 GCERT_Result gcert_cms_serial_read(Parse * p, const GCERT_Ber * v,

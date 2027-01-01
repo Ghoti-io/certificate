@@ -532,6 +532,28 @@ def diff_envelope():
                  "cms -encrypt " + cipher)
             ours_opens(sealed, keyed("rsa"), "openssl's " + cipher)
             checked += 1
+        # A password: openssl cms takes the wrap's cipher from the content's,
+        # so what it writes is CBC; it reads what this library writes under
+        # every content cipher.
+        with open(path("password"), "wb") as handle:
+            handle.write(b"a password for both sides")
+        word = ["-pwri_password", "a password for both sides"]
+        for cipher, theirs in ENVELOPE_CIPHERS.items():
+            sealed = path("pwri.der")
+            subprocess.run([binary, "encrypt", path("message"), sealed, cipher,
+                            "--password", path("password"), "1000"],
+                           check=True)
+            theirs_opens(sealed, word, "openssl decrypts a password " + cipher)
+            checked += 1
+        for theirs in ("-aes-128-cbc", "-aes-192-cbc", "-aes-256-cbc",
+                       "-des-ede3-cbc"):
+            sealed = path("pwri.der")
+            must(ossl(["cms", "-encrypt", "-binary", "-outform", "DER",
+                       "-in", path("message"), "-out", sealed, theirs]
+                      + word, scratch), "cms -encrypt password " + theirs)
+            ours_opens(sealed, ["--password", path("password")],
+                       "openssl's password " + theirs)
+            checked += 1
         # Every recipient of one message, from either side.
         sealed = path("many.der")
         to = []

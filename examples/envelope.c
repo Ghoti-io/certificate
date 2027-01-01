@@ -31,11 +31,13 @@
  *            --key <pem>           an RSA or elliptic-curve private key
  *            --private-key <der>   an X25519, X448 or ML-KEM key, PKCS #8 in DER
  *            --kek <file> [--kek-id <name>]   a shared key-encryption key
+ *            --password <file>     a password, the file's octets
  *   envelope encrypt <content> <out> <cipher> <recipient>...
  *       where <cipher> is aes128, aes192 or aes256, each with -cbc or -gcm,
  *       and <recipient> is one of
  *            [--v15] [--key-id] [--weak-rsa] --to <certificate.der>
  *            --kek <file> <name>
+ *            --password <file> <iterations>   0 for the default count
  *
  * decrypt exits 0 with the content written, and 1 with a result name and
  * nothing written. **Over unauthenticated content, do not tell whoever sent
@@ -182,6 +184,9 @@ static int decrypt(int argc, char ** argv) {
     } else if (word(argv[i], "--kek")) {
       key_bytes = slurp(argv[++i], &input.kek_len);
       input.kek = key_bytes;
+    } else if (word(argv[i], "--password")) {
+      key_bytes = slurp(argv[++i], &input.password_len);
+      input.password = key_bytes;
     } else if (word(argv[i], "--kek-id")) {
       input.kek_id = argv[++i];
       input.kek_id_len = strlen(argv[i]);
@@ -264,6 +269,13 @@ static int encrypt(int argc, char ** argv) {
       recipients[count].kek = held[count];
       recipients[count].kek_id = argv[++i];
       recipients[count].kek_id_len = strlen(argv[i]);
+      count++;
+    } else if (word(argv[i], "--password") && i + 2 < argc &&
+        count < RECIPIENTS_MAX) {
+      held[count] = slurp(argv[++i], &recipients[count].password_len);
+      recipients[count].password = held[count];
+      recipients[count].iterations =
+          (uint32_t)strtoul(argv[++i], NULL, 10);
       count++;
     } else {
       goto done;

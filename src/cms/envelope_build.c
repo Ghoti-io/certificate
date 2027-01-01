@@ -29,9 +29,11 @@
 #include "../core/allocator_int.h"
 #include "../core/sec_result.h"
 #include "../der/der_int.h"
+#include "../pkcs8/pbes2.h"
 #include "buf.h"
 #include "envelope_int.h"
 
+#include <ghoti.io/certificate/pkcs8.h>
 #include <ghoti.io/security/aes_cbc.h>
 #include <ghoti.io/security/aes_gcm.h>
 #include <ghoti.io/security/hkdf.h>
@@ -63,6 +65,14 @@ static const unsigned char kWrap192[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x19};
 static const unsigned char kWrap256[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2d};
+
+/* id-PBKDF2 (RFC 8018), id-alg-PWRI-KEK (RFC 3211) and aes256-CBC. */
+static const unsigned char kPbkdf2[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c};
+static const unsigned char kPwriKek[] = {
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x03, 0x09};
+static const unsigned char kAes256Cbc[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a};
 
 #define OID_OF(array) ((GCERT_CmsOid){array, sizeof array})
 
@@ -427,6 +437,93 @@ static GCERT_Result kek_recipient(Buf * b, const GCERT_CmsNewRecipient * r,
   return b->result;
 }
 
+static void put_be32(unsigned char * out, uint32_t value) {
+  out[0] = (unsigned char)(value >> 24);
+  out[1] = (unsigned char)(value >> 16);
+  out[2] = (unsigned char)(value >> 8);
+  out[3] = (unsigned char)value;
+}
+
+/* PasswordRecipientInfo: PBKDF2 and id-alg-PWRI-KEK with AES-256-CBC. */
+static GCERT_Result password_recipient(Buf * b,
+    const GCERT_CmsNewRecipient * r, const unsigned char * cek,
+    size_t cek_len) {
+  unsigned char salt[16];
+  unsigned char iv[16];
+  unsigned char kek[32];
+  unsigned char wrapped[GCERT_CMS_PWRI_MAX];
+  unsigned char count[5];
+  const unsigned char * prf;
+  uint32_t hash = r->hash != 0 ? r->hash : GSEC_RSA_SHA256;
+  uint32_t iterations = r->iterations != 0 ? r->iterations
+      : GCERT_PKCS8_ITERATIONS_DEFAULT;
+  size_t prf_len = 0;
+  size_t wrapped_len = 0;
+  size_t from = b->len;
+  size_t first = 0;
+  size_t mark;
+  size_t inner;
+  GCERT_Result result;
+
+  if (r->kek_id != NULL || r->flags != 0) {
+    return GCERT_ERR_INVALID;
+  }
+  prf = gcert_pbkdf2_prf_oid(gcert_cms_env_hmac(hash), &prf_len);
+  if (prf == NULL) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
+  if (iterations > GCERT_PBE_ITERATIONS_DEFAULT) {
+    return GCERT_ERR_LIMIT; /* what the default limits would not open */
+  }
+  result = gcert_from_gsec(gsec_random_bytes(salt, sizeof salt, NULL));
+  if (result == GCERT_OK) {
+    result = gcert_from_gsec(gsec_random_bytes(iv, sizeof iv, NULL));
+  }
+  if (result == GCERT_OK) {
+    result = gcert_pbkdf2(gcert_cms_env_hmac(hash), r->password,
+        r->password_len, salt, sizeof salt, iterations, kek, sizeof kek);
+  }
+  if (result == GCERT_OK) {
+    result = gcert_cms_pwri_wrap(kek, sizeof kek, iv, cek, cek_len, wrapped,
+        &wrapped_len);
+  }
+  (void)gsec_wipe(kek, sizeof kek);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  put_version(b, 0);
+  /* keyDerivationAlgorithm [0] IMPLICIT. */
+  mark = b->len;
+  put_oid(b, OID_OF(kPbkdf2));
+  inner = b->len;
+  put_value(b, TAG_OCTET_STRING, salt, sizeof salt);
+  count[0] = 0;
+  put_be32(count + 1, iterations);
+  while (first < 4u && count[first] == 0 && (count[first + 1u] & 0x80u) == 0) {
+    first++;
+  }
+  put_value(b, TAG_INTEGER, count + first, sizeof count - first);
+  {
+    size_t algorithm = b->len;
+    GCERT_CmsOid oid = {prf, prf_len};
+    put_oid(b, oid);
+    put_null(b); /* RFC 8018 appendix B.1.2 */
+    wrap(b, algorithm, TAG_SEQUENCE);
+  }
+  wrap(b, inner, TAG_SEQUENCE);
+  wrap(b, mark, 0xa0);
+  mark = b->len;
+  put_oid(b, OID_OF(kPwriKek));
+  inner = b->len;
+  put_oid(b, OID_OF(kAes256Cbc));
+  put_value(b, TAG_OCTET_STRING, iv, sizeof iv);
+  wrap(b, inner, TAG_SEQUENCE);
+  wrap(b, mark, TAG_SEQUENCE);
+  put_value(b, TAG_OCTET_STRING, wrapped, wrapped_len);
+  wrap(b, from, 0xa3);
+  return b->result;
+}
+
 /* One RecipientInfo; @p version is raised to what EnvelopedData needs for it
  * (RFC 5652 6.1). */
 static GCERT_Result recipient(const GCERT_Allocator * a, Buf * b,
@@ -438,10 +535,15 @@ static GCERT_Result recipient(const GCERT_Allocator * a, Buf * b,
   unsigned need = 2;
   GCERT_Result result;
 
-  if ((r->certificate != NULL) == (r->kek != NULL)) {
+  if ((r->certificate != NULL) + (r->kek != NULL) + (r->password != NULL) !=
+          1 ||
+      (r->password == NULL && (r->password_len != 0 || r->iterations != 0))) {
     return GCERT_ERR_INVALID;
   }
-  if (r->kek != NULL) {
+  if (r->password != NULL) {
+    need = 3;
+    result = password_recipient(b, r, cek, cek_len);
+  } else if (r->kek != NULL) {
     result = kek_recipient(b, r, cek, cek_len);
   } else {
     if ((r->flags & ~(GCERT_CMS_ENCRYPT_PKCS1_V15 |

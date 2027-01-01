@@ -2140,6 +2140,7 @@ message's.
 | RSA key transport | PKCS #1 v1.5; OAEP with any SHA-1 or SHA-2 digest, mask digest and label | OAEP (SHA-256 by default) or v1.5 |
 | Key agreement | ECDH P-256, P-384, P-521 and brainpoolP256r1, P384r1, P512r1 with the X9.63 derivations, standard and cofactor (RFC 5753); X25519 and X448 with those or HKDF (RFC 8418) | ECDH, X25519 and X448, ephemeral-static, X9.63 with SHA-256 (256-bit curves and X25519), SHA-384 (384-bit) or SHA-512 (P-521, brainpoolP512r1, X448) |
 | Shared key | AES key wrap; Triple DES key wrap | AES key wrap |
+| Password (RFC 3211) | PBKDF2 with HMAC-SHA-1, SHA-2 or SHA-3; id-alg-PWRI-KEK with AES-CBC or Triple DES | PBKDF2 with HMAC-SHA-256 (or another SHA-2), id-alg-PWRI-KEK with AES-256-CBC |
 | KEM (RFC 9629) | ML-KEM-512, -768, -1024 with HKDF-SHA256, -384, -512 and AES wrap (RFC 9936) | HKDF-SHA256 and AES-256 wrap |
 | Content | AES-CBC, AES-GCM, Triple DES, DES, RC2, RC4 | AES-CBC, AES-GCM |
 
@@ -2173,6 +2174,20 @@ Nothing in the format binds a content key to its cipher (RFC 9709 is not
 done), so without that flag an AuthEnvelopedData can be rewritten as a CBC
 EnvelopedData around the same wrapped key.
 
+**Passwords.** The iteration count is the sender's, so it is held to
+`GCERT_Limits::max_pbe_iterations` as given to the parse, before anything is
+derived; one call derives once, for one recipient, because a message whose
+password recipients cannot be told apart needs the caller to say which. The
+default ceiling is the one PKCS #8 and PKCS #12 use and is seconds of CPU. A
+PasswordRecipientInfo's own check is three octets of the content key's
+complement and its length: not authentication, so a changed wrapped key or a
+wrong password is caught there or, rarely, at the content, and either is
+`GCERT_ERR_MISMATCH`. A KEK cipher other than AES-CBC and Triple DES, a key
+derivation other than PBKDF2, a salt taken from elsewhere and a recipient that
+names no derivation are `GCERT_ERR_UNSUPPORTED`. Writing takes 16 random
+octets of salt, 600,000 iterations unless told otherwise and no more than the
+default ceiling. A password is the caller's octets, with no conversion.
+
 **Old algorithms** are decrypted because old files hold them, reported in the
 `weaknesses` bits, and never written.
 
@@ -2195,7 +2210,7 @@ ML-KEM key generation from a seed, which security does not offer, and is
 expanded one; only the half of the seed that the expanded key repeats is
 compared.
 
-**Not done.** Password recipients are listed and not opened. An originator
+**Not done.** An originator
 named by certificate (static-static ECDH) is not opened. AES-CCM and
 ChaCha20-Poly1305 content are not done, nor is writing a detached message.
 OpenSSL 3.5's `cms` neither encrypts nor decrypts for X25519, X448 or ML-KEM

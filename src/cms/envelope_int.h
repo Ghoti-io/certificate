@@ -43,6 +43,7 @@
 struct GCERT_CmsEnvelope {
   GCERT_CmsArena arena; /* the first member, as a message's must be */
   GCERT_CmsEnvelopedData data;
+  uint32_t max_iterations; /* GCERT_Limits::max_pbe_iterations at the parse */
 };
 
 /** The longest content key taken: RC4's here, longer than any AES key. */
@@ -86,6 +87,21 @@ GCERT_Result gcert_cms_wrap_aes(const unsigned char * kek, size_t kek_len,
  * check value is not right, with @p out wiped. */
 GCERT_Result gcert_cms_unwrap_aes(const unsigned char * kek, size_t kek_len,
     const unsigned char * in, size_t len, unsigned char * out);
+/** The longest wrapped key of a password recipient: a count of 255, three
+ * check octets and the key, to a whole block of sixteen. */
+#define GCERT_CMS_PWRI_MAX 272u
+
+/** A CBC cipher, by key: AES when @p des3 is 0, and three-key Triple DES. */
+GCERT_Result gcert_cms_pwri_wrap(const unsigned char * kek, size_t kek_len,
+    const unsigned char * iv, const unsigned char * cek, size_t cek_len,
+    unsigned char * out, size_t * out_len);
+/** RFC 3211 2.3.2. @p len is a whole number of blocks, at least two and at
+ * most ::GCERT_CMS_PWRI_MAX; @p out has room for ::GCERT_CMS_CEK_MAX.
+ * ::GCERT_ERR_MISMATCH when the count or the check octets are not right. */
+GCERT_Result gcert_cms_pwri_unwrap(const unsigned char * kek, size_t kek_len,
+    int des3, const unsigned char * iv, const unsigned char * in, size_t len,
+    unsigned char * out, size_t * out_len);
+
 /** RFC 3217 3.2, of a three-key Triple DES key: 40 octets to 24. */
 GCERT_Result gcert_cms_unwrap_des3(const unsigned char * kek,
     const unsigned char * in, size_t len, unsigned char * out);

@@ -30,7 +30,7 @@
  * and brainpoolP256r1, P384r1 and P512r1 (RFC 5753) and with X25519 and X448
  * (RFC 8418); a symmetric key-encryption key
  * the two sides already share (KEKRecipientInfo); and ML-KEM (RFC 9629,
- * RFC 9936). A password recipient is listed and not opened.
+ * RFC 9936); and a password (PasswordRecipientInfo, RFC 3211, with PBKDF2).
  *
  * **Reading decrypts nothing.** ::gcert_cms_envelope_parse takes the message
  * apart, BER or DER, within the bounds of ::GCERT_Limits, as
@@ -78,6 +78,7 @@
 #include <ghoti.io/certificate/core.h>
 #include <ghoti.io/certificate/key.h>
 #include <ghoti.io/certificate/macros.h>
+#include <ghoti.io/certificate/pkcs8.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -95,7 +96,7 @@ typedef enum GCERT_CmsRecipientKind {
   GCERT_CMS_RECIPIENT_KEY_TRANSPORT, ///< KeyTransRecipientInfo.
   GCERT_CMS_RECIPIENT_KEY_AGREEMENT, ///< KeyAgreeRecipientInfo, one for each encrypted key in it.
   GCERT_CMS_RECIPIENT_KEK,           ///< KEKRecipientInfo.
-  GCERT_CMS_RECIPIENT_PASSWORD,      ///< PasswordRecipientInfo, not opened.
+  GCERT_CMS_RECIPIENT_PASSWORD,      ///< PasswordRecipientInfo.
   GCERT_CMS_RECIPIENT_KEM            ///< KEMRecipientInfo (RFC 9629).
 } GCERT_CmsRecipientKind;
 
@@ -120,8 +121,8 @@ typedef struct GCERT_CmsRecipient {
   const unsigned char * key_id;   ///< Subject key identifier, or the KEK's identifier.
   size_t key_id_len;              ///< Length of `key_id`.
   GCERT_CmsAlgorithm algorithm;   ///< keyEncryptionAlgorithm, or for a KEM recipient the KEM.
-  GCERT_CmsAlgorithm kdf;         ///< KEM recipient: the key derivation.
-  GCERT_CmsAlgorithm wrap;        ///< Key agreement and KEM: the key-wrap algorithm.
+  GCERT_CmsAlgorithm kdf;         ///< KEM and password recipients: the key derivation; a password recipient may name none.
+  GCERT_CmsAlgorithm wrap;        ///< Key agreement, KEK and KEM: the key-wrap algorithm. Password: the cipher id-alg-PWRI-KEK uses.
   const unsigned char * encrypted_key; ///< The content key, encrypted or wrapped.
   size_t encrypted_key_len;       ///< Length of `encrypted_key`.
   GCERT_CmsAlgorithm originator_algorithm; ///< Key agreement: the ephemeral key's algorithm.
@@ -160,6 +161,8 @@ typedef struct GCERT_CmsEnvelopedData {
  *
  * The bounds, the flags and the handling of BER are ::gcert_cms_parse's; each
  * recipient counts against GCERT_Limits::max_cms_entries.
+ * GCERT_Limits::max_pbe_iterations is kept with the message, for
+ * ::gcert_cms_decrypt to hold a password recipient's count to.
  *
  * @param allocator NULL for the default.
  * @param data The message.
@@ -194,7 +197,7 @@ GCERT_API void gcert_cms_envelope_free(GCERT_CmsEnvelope * envelope);
 
 /**
  * @brief What the recipient holds. Zero it, then set exactly one of `key`,
- * `private_key` and `kek`, and what else applies.
+ * `private_key`, `kek` and `password`, and what else applies.
  */
 typedef struct GCERT_CmsDecryptInput {
   const GCERT_Key * key;       ///< An RSA key (not id-RSASSA-PSS), or a P-256, P-384, P-521 or brainpool r1 key.
@@ -210,6 +213,8 @@ typedef struct GCERT_CmsDecryptInput {
   size_t content_len;          ///< Length of `content`.
   size_t content_key_len;      ///< 0 for the length the content algorithm implies (RC4: 16); otherwise the content key's length, for a sender that used another with RC2 or RC4.
   unsigned flags;              ///< 0 or ::GCERT_CMS_DECRYPT_AUTHENTICATED_ONLY.
+  const void * password;       ///< A password, as the octets the sender used (RFC 3211 recommends UTF-8). Not NULL even when empty.
+  size_t password_len;         ///< Length of `password`.
 } GCERT_CmsDecryptInput;
 
 /**
@@ -217,7 +222,15 @@ typedef struct GCERT_CmsDecryptInput {
  *
  * With ::GCERT_CMS_ANY_RECIPIENT the recipient is the one whose kind fits what
  * was given and, where given, whose identifier matches `certificate` or
- * `kek_id`. Only public values are compared.
+ * `kek_id`. Only public values are compared. Password recipients have no
+ * identifier, so a message with several needs the index.
+ *
+ * A password recipient costs one PBKDF2 derivation, of as many iterations as
+ * the message asks, up to the GCERT_Limits::max_pbe_iterations it was parsed
+ * with (::GCERT_PBE_ITERATIONS_DEFAULT, which is seconds of CPU; a program
+ * that opens what others send wants it lower). Its check is a few octets, so
+ * a wrong password may, about once in 2^32, unwrap to a wrong key and fail at
+ * the content, with the same result.
  *
  * @param allocator NULL for the default. The content comes from it.
  * @param envelope The message.
@@ -233,7 +246,8 @@ typedef struct GCERT_CmsDecryptInput {
  *   several recipients that fit and nothing to choose among them;
  *   ::GCERT_ERR_UNSUPPORTED for an algorithm not done here;
  *   ::GCERT_ERR_CORRUPT for parameters or lengths that are wrong as anyone
- *   can see; ::GCERT_ERR_LIMIT, ::GCERT_ERR_IO or ::GCERT_ERR_OOM.
+ *   can see; ::GCERT_ERR_LIMIT, including an iteration count above the limit,
+ *   before anything is derived; ::GCERT_ERR_IO or ::GCERT_ERR_OOM.
  */
 GCERT_API GCERT_Result gcert_cms_decrypt(const GCERT_Allocator * allocator,
     const GCERT_CmsEnvelope * envelope, size_t recipient,
@@ -259,13 +273,15 @@ typedef enum GCERT_CmsCipher {
 #define GCERT_CMS_ENCRYPT_WEAK_RSA 0x04u
 
 /**
- * @brief One recipient of a message to be built. Zero it, then give either
- * `certificate` or `kek` with `kek_id`.
+ * @brief One recipient of a message to be built. Zero it, then give one of
+ * `certificate`, `kek` with `kek_id`, and `password`.
  *
  * The certificate's key says what is done: RSA key transport (OAEP with
  * SHA-256 unless said otherwise), ECDH, X25519 or X448 key agreement with a
  * fresh ephemeral key, the X9.63 derivation and AES key wrap, or ML-KEM with
- * HKDF-SHA256 and AES key wrap. **The certificate is not validated**: whether
+ * HKDF-SHA256 and AES key wrap. A password gets PBKDF2 with a fresh salt and
+ * HMAC-SHA-256 unless said otherwise, and id-alg-PWRI-KEK with AES-256-CBC.
+ * **The certificate is not validated**: whether
  * it is to be trusted, is in its validity period and permits this use is the
  * caller's to check.
  */
@@ -276,8 +292,11 @@ typedef struct GCERT_CmsNewRecipient {
   size_t kek_len;            ///< 16, 24 or 32.
   const void * kek_id;       ///< Its identifier, not empty.
   size_t kek_id_len;         ///< Length of `kek_id`.
-  uint32_t hash;             ///< RSA-OAEP's digest and mask digest, a ::GSEC_RSA_SHA256 or other SHA-1 or SHA-2 id; 0 for SHA-256.
+  uint32_t hash;             ///< RSA-OAEP's digest and mask digest, a ::GSEC_RSA_SHA256 or other SHA-1 or SHA-2 id; or the digest of PBKDF2's HMAC, SHA-2 only; 0 for SHA-256.
   unsigned flags;            ///< `GCERT_CMS_ENCRYPT_*` bits.
+  const void * password;     ///< A password, taken as it is; RFC 3211 recommends UTF-8. Not NULL even when empty.
+  size_t password_len;       ///< Length of `password`.
+  uint32_t iterations;       ///< PBKDF2's, at most ::GCERT_PBE_ITERATIONS_DEFAULT; 0 for ::GCERT_PKCS8_ITERATIONS_DEFAULT. A small count makes a password cheap to guess.
 } GCERT_CmsNewRecipient;
 
 /** A message to be built. Zero it, then set what applies. */

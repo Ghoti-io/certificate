@@ -35,6 +35,7 @@
 #include "envelope_int.h"
 
 #include <ghoti.io/security/aes.h>
+#include <ghoti.io/security/aes_cbc.h>
 #include <ghoti.io/security/des.h>
 #include <ghoti.io/security/ecdh_brainpoolp256r1.h>
 #include <ghoti.io/security/ecdh_brainpoolp384r1.h>
@@ -46,6 +47,7 @@
 #include <ghoti.io/security/mlkem1024.h>
 #include <ghoti.io/security/mlkem512.h>
 #include <ghoti.io/security/mlkem768.h>
+#include <ghoti.io/security/random.h>
 #include <ghoti.io/security/secret.h>
 #include <ghoti.io/security/x25519.h>
 #include <ghoti.io/security/x448.h>
@@ -372,6 +374,109 @@ GCERT_Result gcert_cms_unwrap_des3(const unsigned char * kek,
   (void)gsec_wipe(temp, sizeof temp);
   (void)gsec_wipe(body, sizeof body);
   (void)gsec_wipe(digest, sizeof digest);
+  return result;
+}
+
+/* ---- password key wrap --------------------------------------------------- */
+
+/* One CBC pass; @p out may be @p in. */
+static GCERT_Result cbc(const unsigned char * kek, size_t kek_len, int des3,
+    int decrypt, const unsigned char * iv, const unsigned char * in,
+    size_t len, unsigned char * out) {
+  if (des3) {
+    return gcert_from_gsec(decrypt
+        ? gsec_des_ede3_cbc_decrypt(kek, iv, in, len, out)
+        : gsec_des_ede3_cbc_encrypt(kek, iv, in, len, out));
+  }
+  return gcert_from_gsec(decrypt
+      ? gsec_aes_cbc_decrypt(kek, kek_len, iv, in, len, out)
+      : gsec_aes_cbc_encrypt(kek, kek_len, iv, in, len, out));
+}
+
+/* RFC 3211 2.3.1, with AES, which is what is written. */
+GCERT_Result gcert_cms_pwri_wrap(const unsigned char * kek, size_t kek_len,
+    const unsigned char * iv, const unsigned char * cek, size_t cek_len,
+    unsigned char * out, size_t * out_len) {
+  unsigned char formatted[GCERT_CMS_PWRI_MAX];
+  unsigned char first[GCERT_CMS_PWRI_MAX];
+  size_t n = (4u + cek_len + 15u) / 16u * 16u;
+  GCERT_Result result;
+  size_t i;
+
+  if (cek_len < 3u || cek_len > GCERT_CMS_CEK_MAX) {
+    return GCERT_ERR_INVALID;
+  }
+  if (n < 32u) {
+    n = 32u; /* two blocks at the least */
+  }
+  formatted[0] = (unsigned char)cek_len;
+  for (i = 0; i < 3u; i++) {
+    formatted[1u + i] = (unsigned char)(cek[i] ^ 0xffu);
+  }
+  memcpy(formatted + 4, cek, cek_len);
+  result = n == 4u + cek_len ? GCERT_OK
+      : gcert_from_gsec(gsec_random_bytes(formatted + 4u + cek_len,
+            n - 4u - cek_len, NULL));
+  if (result == GCERT_OK) {
+    result = cbc(kek, kek_len, 0, 0, iv, formatted, n, first);
+  }
+  /* Again, going on from the last block of the first pass. */
+  if (result == GCERT_OK) {
+    result = cbc(kek, kek_len, 0, 0, first + n - 16u, first, n, out);
+  }
+  if (result == GCERT_OK) {
+    *out_len = n;
+  }
+  (void)gsec_wipe(formatted, sizeof formatted);
+  (void)gsec_wipe(first, sizeof first);
+  return result;
+}
+
+GCERT_Result gcert_cms_pwri_unwrap(const unsigned char * kek, size_t kek_len,
+    int des3, const unsigned char * iv, const unsigned char * in, size_t len,
+    unsigned char * out, size_t * out_len) {
+  unsigned char first[GCERT_CMS_PWRI_MAX];
+  unsigned char formatted[GCERT_CMS_PWRI_MAX];
+  size_t block = des3 ? 8u : 16u;
+  uint32_t count;
+  uint32_t bad;
+  GCERT_Result result;
+  size_t i;
+
+  if (len < 2u * block || len % block != 0 || len > sizeof first) {
+    return GCERT_ERR_MISMATCH;
+  }
+  /* The last block of the first pass, which the block before it chains. */
+  result = cbc(kek, kek_len, des3, 1, in + len - 2u * block, in + len - block,
+      block, first + len - block);
+  /* With it as the IV, the rest of the first pass. */
+  if (result == GCERT_OK) {
+    result = cbc(kek, kek_len, des3, 1, first + len - block, in, len - block,
+        first);
+  }
+  if (result == GCERT_OK) {
+    result = cbc(kek, kek_len, des3, 1, iv, first, len, formatted);
+  }
+  if (result == GCERT_OK) {
+    /* The check octets and the count, without a branch on any of them until
+     * all are looked at. */
+    count = formatted[0];
+    bad = 0;
+    for (i = 0; i < 3u; i++) {
+      bad |= (uint32_t)(formatted[1u + i] ^ formatted[4u + i] ^ 0xffu);
+    }
+    bad |= (count - 3u) >> 31;                             /* under 3 */
+    bad |= ((uint32_t)GCERT_CMS_CEK_MAX - count) >> 31;    /* over the most */
+    bad |= ((uint32_t)len - 4u - count) >> 31;             /* past the end */
+    if (bad != 0) {
+      result = GCERT_ERR_MISMATCH;
+    } else {
+      memcpy(out, formatted + 4, count);
+      *out_len = count;
+    }
+  }
+  (void)gsec_wipe(first, sizeof first);
+  (void)gsec_wipe(formatted, sizeof formatted);
   return result;
 }
 

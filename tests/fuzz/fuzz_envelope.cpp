@@ -101,8 +101,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   static const Keys keys;
   GCERT_CmsEnvelope * e = nullptr;
 
+  /* A low ceiling: a count the input chooses is otherwise seconds a run. */
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.max_pbe_iterations = 4096;
   if (gcert_cms_envelope_parse(nullptr, data, size, GCERT_CMS_ZERO_PADDED,
-          nullptr, &e) != GCERT_OK) {
+          &limits, &e) != GCERT_OK) {
     REQUIRE(e == nullptr);
     return 0;
   }
@@ -133,6 +137,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
       case GCERT_CMS_RECIPIENT_KEM:
         in.private_key = keys.mlkem.data();
         in.private_key_len = keys.mlkem.size();
+        attempt(e, i, in);
+        break;
+      case GCERT_CMS_RECIPIENT_PASSWORD:
+        in.password = "a test password";
+        in.password_len = 15;
         attempt(e, i, in);
         break;
       default:

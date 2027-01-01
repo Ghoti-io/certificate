@@ -350,6 +350,9 @@ static int fits(const GCERT_CmsRecipient * r,
   if (input->kek != NULL) {
     return r->kind == GCERT_CMS_RECIPIENT_KEK;
   }
+  if (input->password != NULL) {
+    return r->kind == GCERT_CMS_RECIPIENT_PASSWORD;
+  }
   if (input->private_key != NULL) {
     return private_key->kem != NULL
         ? r->kind == GCERT_CMS_RECIPIENT_KEM
@@ -370,8 +373,8 @@ static int identified(const GCERT_CmsRecipient * r,
         gcert_der_eq(r->key_id, r->key_id_len, input->kek_id,
             input->kek_id_len);
   }
-  if (input->certificate == NULL) {
-    return 1;
+  if (input->password != NULL || input->certificate == NULL) {
+    return 1; /* a password recipient is not named */
   }
   if (r->id_kind == GCERT_CMS_SIGNER_SUBJECT_KEY_ID) {
     return cert->key_id != NULL &&
@@ -419,8 +422,9 @@ static GCERT_Result pick(const GCERT_CmsEnvelopedData * data, size_t wanted,
   }
   /* Named twice by the same identifier is one recipient sent twice; with
    * nothing to tell several apart, none is guessed. */
-  if (found > 1 && input->certificate == NULL &&
-      (input->kek == NULL || input->kek_id == NULL)) {
+  if (found > 1 && (input->password != NULL ||
+          (input->certificate == NULL &&
+              (input->kek == NULL || input->kek_id == NULL)))) {
     return GCERT_ERR_INVALID;
   }
   return GCERT_OK;
@@ -692,6 +696,63 @@ static GCERT_Result shared_key(const GCERT_CmsDecryptInput * input,
   return unwrap(w, (const unsigned char *)input->kek, r, cek, cek_len);
 }
 
+/* Everything public is looked at before the derivation, which is the one
+ * costly step and happens once a call. */
+static GCERT_Result password_key(uint32_t max_iterations,
+    const GCERT_CmsDecryptInput * input, const GCERT_CmsRecipient * r,
+    unsigned char * cek, size_t * cek_len) {
+  static const unsigned char kPbkdf2[] = {
+      0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c};
+  static const unsigned char kPwriKek[] = {
+      0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x03, 0x09};
+  const GCERT_CmsCipherInfo * cipher = r->wrap.oid != NULL
+      ? gcert_cms_env_cipher(r->wrap.oid, r->wrap.oid_len) : NULL;
+  GCERT_Pbkdf2Params derivation;
+  GCERT_Der params;
+  GCERT_Der iv;
+  unsigned char kek[32];
+  size_t block;
+  int des3;
+  GCERT_Result result;
+
+  if (r->kdf.oid == NULL || !gcert_der_eq(r->kdf.oid, r->kdf.oid_len,
+          kPbkdf2, sizeof kPbkdf2) ||
+      !gcert_der_eq(r->algorithm.oid, r->algorithm.oid_len, kPwriKek,
+          sizeof kPwriKek) ||
+      cipher == NULL || (cipher->mode != GCERT_CMS_MODE_AES_CBC &&
+          cipher->mode != GCERT_CMS_MODE_DES3)) {
+    return GCERT_ERR_UNSUPPORTED;
+  }
+  des3 = cipher->mode == GCERT_CMS_MODE_DES3;
+  block = des3 ? 8u : 16u;
+  if (!parameter(&r->wrap, OCTET_STRING, 0, &iv) || iv.value_len != block ||
+      r->encrypted_key_len < 2u * block ||
+      r->encrypted_key_len % block != 0 ||
+      r->encrypted_key_len > GCERT_CMS_PWRI_MAX || r->kdf.parameters == NULL ||
+      gcert_der_tlv(r->kdf.parameters, r->kdf.parameters_len, &params) !=
+          GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
+  }
+  result = gcert_pbkdf2_params_read(max_iterations, &params, &derivation);
+  if (result == GCERT_ERR_INVALID ||
+      (result == GCERT_OK && derivation.key_len_set &&
+          derivation.key_len != cipher->key_len)) {
+    return GCERT_ERR_CORRUPT; /* no iterations, or another cipher's length */
+  }
+  if (result != GCERT_OK) {
+    return result;
+  }
+  result = gcert_pbkdf2(derivation.hash, input->password, input->password_len,
+      derivation.salt, derivation.salt_len, derivation.iterations, kek,
+      cipher->key_len);
+  if (result == GCERT_OK) {
+    result = gcert_cms_pwri_unwrap(kek, cipher->key_len, des3, iv.value,
+        r->encrypted_key, r->encrypted_key_len, cek, cek_len);
+  }
+  (void)gsec_wipe(kek, sizeof kek);
+  return result;
+}
+
 /* ---- the content --------------------------------------------------------- */
 
 /* @p out has room for @p len octets. */
@@ -761,7 +822,7 @@ GCERT_Result gcert_cms_decrypt(const GCERT_Allocator * allocator,
   }
   if (envelope == NULL || input == NULL || out == NULL || out_len == NULL ||
       (input->key != NULL) + (input->private_key != NULL) +
-              (input->kek != NULL) != 1 ||
+              (input->kek != NULL) + (input->password != NULL) != 1 ||
       (input->flags & ~GCERT_CMS_DECRYPT_AUTHENTICATED_ONLY) != 0) {
     return GCERT_ERR_INVALID;
   }
@@ -839,6 +900,8 @@ GCERT_Result gcert_cms_decrypt(const GCERT_Allocator * allocator,
       result = encapsulated(allocator, &private_key, r, cek, &cek_len);
       break;
     case GCERT_CMS_RECIPIENT_PASSWORD:
+      result = password_key(envelope->max_iterations, input, r, cek, &cek_len);
+      break;
     case GCERT_CMS_RECIPIENT_OTHER:
       result = GCERT_ERR_UNSUPPORTED;
       break;

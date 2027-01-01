@@ -203,11 +203,19 @@ GCERT_Result gcert_cms_octets(Parse * p, const GCERT_Ber * v,
 
 GCERT_Result gcert_cms_algorithm_read(Parse * p, const GCERT_Ber * v,
     GCERT_CmsAlgorithm * out) {
+  if (!is(v, GCERT_DER_UNIVERSAL, 1, SEQUENCE)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  return gcert_cms_algorithm_members(p, v, out);
+}
+
+GCERT_Result gcert_cms_algorithm_members(Parse * p, const GCERT_Ber * v,
+    GCERT_CmsAlgorithm * out) {
   GCERT_BerCursor c;
   GCERT_Ber item;
   GCERT_Result result;
 
-  if (!is(v, GCERT_DER_UNIVERSAL, 1, SEQUENCE)) {
+  if (!v->constructed) {
     return GCERT_ERR_CORRUPT;
   }
   gcert_ber_enter(v, &c);
