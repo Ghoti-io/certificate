@@ -136,7 +136,8 @@ handshake, under the code points of an Internet-Draft that is not yet an RFC
 Ed448 and brainpoolP256r1, P384r1 and P512r1 keys (RFC 5639) verify
 certificates and paths, CRLs, OCSP responses, CMS and time-stamps, and their
 private keys are loaded, written, sign CMS messages and issue certificates. No
-TLS signature scheme fits them, and they are not CMS recipients. A path built here may hold certificates signed with them,
+TLS signature scheme fits them. The Brainpool keys are also CMS recipients, as
+X448 keys are. A path built here may hold certificates signed with them,
 so a program that checks a peer's chain through this library accepts one.
 
 ## More examples

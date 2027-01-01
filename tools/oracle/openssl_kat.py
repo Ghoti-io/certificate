@@ -37,6 +37,7 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compare
+import montgomery_cms
 import oracle_env
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -399,7 +400,8 @@ def diff_tsp():
 
 # Recipients of the CMS EnvelopedData comparison: genpkey's arguments and the
 # options that openssl cms -encrypt takes for the recipient, one set a run.
-# OpenSSL 3.5 does not encrypt or decrypt for X25519 or ML-KEM recipients.
+# OpenSSL 3.5's cms does not encrypt or decrypt for X25519, X448 or ML-KEM
+# recipients; the first two are compared through montgomery_cms.py.
 ENVELOPE_RECIPIENTS = {
     "rsa": (["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], (
         [], ["-keyopt", "rsa_padding_mode:oaep"],
@@ -410,6 +412,15 @@ ENVELOPE_RECIPIENTS = {
     "p384": (["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"], (
         ["-keyopt", "ecdh_kdf_md:sha384"],)),
     "p521": (["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521"], (
+        ["-keyopt", "ecdh_kdf_md:sha512"],)),
+    "bp256": (["-algorithm", "EC", "-pkeyopt",
+               "ec_paramgen_curve:brainpoolP256r1"], (
+        [], ["-keyopt", "ecdh_kdf_md:sha256"])),
+    "bp384": (["-algorithm", "EC", "-pkeyopt",
+               "ec_paramgen_curve:brainpoolP384r1"], (
+        ["-keyopt", "ecdh_kdf_md:sha384"],)),
+    "bp512": (["-algorithm", "EC", "-pkeyopt",
+               "ec_paramgen_curve:brainpoolP512r1"], (
         ["-keyopt", "ecdh_kdf_md:sha512"],)),
 }
 ENVELOPE_CIPHERS = {
@@ -531,6 +542,49 @@ def diff_envelope():
         for name in ENVELOPE_RECIPIENTS:
             theirs_opens(sealed, theirs_keyed(name), "one of many " + name)
             checked += 1
+        # X25519 and X448: OpenSSL's primitives in place of its cms.
+        def run(args, data):
+            return ossl(args, scratch, data)
+
+        for name, algorithm in (("x25519", "X25519"), ("x448", "X448")):
+            must(ossl(["genpkey", "-algorithm", algorithm, "-out",
+                       path(name + ".key")], scratch), "genpkey")
+            must(ossl(["pkey", "-in", path(name + ".key"), "-pubout", "-out",
+                       path(name + ".pub")], scratch), "pkey")
+            must(ossl(["pkey", "-in", path(name + ".key"), "-outform", "DER",
+                       "-out", path(name + ".pk8")], scratch), "pkey")
+            # Signed by another key: these cannot sign their own.
+            must(ossl(["req", "-new", "-key", path("p256.key"), "-subj",
+                       "/CN=envelope " + name, "-out", path(name + ".csr")],
+                      scratch), "req")
+            must(ossl(["x509", "-req", "-in", path(name + ".csr"), "-CA",
+                       path("p256.pem"), "-CAkey", path("p256.key"),
+                       "-force_pubkey", path(name + ".pub"), "-days", "30",
+                       "-out", path(name + ".pem")], scratch), "x509")
+            to_der(scratch, path(name + ".pem"), path(name + ".der"))
+            certificate = read_bytes(path(name + ".der"))
+            for cipher in ("aes128-cbc", "aes192-cbc", "aes256-cbc"):
+                sealed = path("ours.der")
+                subprocess.run([binary, "encrypt", path("message"), sealed,
+                                cipher, "--to", path(name + ".der")],
+                               check=True)
+                content, _ = montgomery_cms.decompose(
+                    read_bytes(sealed), path(name + ".key"), "PEM", run,
+                    scratch)
+                if content != message:
+                    raise SystemExit("envelope: %s %s differs" % (name, cipher))
+                checked += 1
+            for scheme in sorted(montgomery_cms.SCHEMES):
+                for ukm in (None, bytes(range(16))):
+                    sealed = path("theirs.der")
+                    with open(sealed, "wb") as handle:
+                        handle.write(montgomery_cms.compose(
+                            certificate, message, scheme, ukm, run=run,
+                            scratch=scratch))
+                    ours_opens(sealed, ["--private-key", path(name + ".pk8"),
+                                        "--certificate", path(name + ".der")],
+                               "composed %s %s" % (name, scheme))
+                    checked += 1
     print("cms envelopes: %d agree" % checked)
     return 0
 

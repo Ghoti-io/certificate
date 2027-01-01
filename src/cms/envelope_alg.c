@@ -36,11 +36,19 @@
 
 #include <ghoti.io/security/aes.h>
 #include <ghoti.io/security/des.h>
+#include <ghoti.io/security/ecdh_brainpoolp256r1.h>
+#include <ghoti.io/security/ecdh_brainpoolp384r1.h>
+#include <ghoti.io/security/ecdh_brainpoolp512r1.h>
+#include <ghoti.io/security/ecdh_p256.h>
+#include <ghoti.io/security/ecdh_p384.h>
+#include <ghoti.io/security/ecdh_p521.h>
 #include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/mlkem1024.h>
 #include <ghoti.io/security/mlkem512.h>
 #include <ghoti.io/security/mlkem768.h>
 #include <ghoti.io/security/secret.h>
+#include <ghoti.io/security/x25519.h>
+#include <ghoti.io/security/x448.h>
 
 #include <string.h>
 
@@ -130,7 +138,9 @@ static const unsigned char kMgf1[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08};
 static const unsigned char kEcPublicKey[] = {
     0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
+/* id-X25519 and id-X448 (RFC 8410). */
 static const unsigned char kX25519[] = {0x2b, 0x65, 0x6e};
+static const unsigned char kX448[] = {0x2b, 0x65, 0x6f};
 static const unsigned char kHkdfSha256[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x03, 0x1c};
 /* id-alg-ml-kem-512, -768 and -1024 (RFC 9935). */
@@ -144,12 +154,18 @@ static const unsigned char kP256[] = {
     0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
 static const unsigned char kP384[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
 static const unsigned char kP521[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
+/* brainpoolP256r1, P384r1 and P512r1 (RFC 5639). */
+static const unsigned char kBrainpool256[] = {
+    0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07};
+static const unsigned char kBrainpool384[] = {
+    0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0b};
+static const unsigned char kBrainpool512[] = {
+    0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0d};
 
 const GCERT_CmsOid gcert_cms_oid_rsa = {ENTRY(kRsa)};
 const GCERT_CmsOid gcert_cms_oid_rsa_oaep = {ENTRY(kRsaOaep)};
 const GCERT_CmsOid gcert_cms_oid_mgf1 = {ENTRY(kMgf1)};
 const GCERT_CmsOid gcert_cms_oid_ec_public_key = {ENTRY(kEcPublicKey)};
-const GCERT_CmsOid gcert_cms_oid_x25519 = {ENTRY(kX25519)};
 const GCERT_CmsOid gcert_cms_oid_hkdf_sha256 = {ENTRY(kHkdfSha256)};
 
 const GCERT_CmsKem * gcert_cms_env_mlkem(const unsigned char * oid, size_t len) {
@@ -172,21 +188,47 @@ const GCERT_CmsKem * gcert_cms_env_mlkem(const unsigned char * oid, size_t len) 
   return NULL;
 }
 
-size_t gcert_cms_env_curve(const unsigned char * oid, size_t len,
-    uint32_t * kind) {
-  if (gcert_der_eq(oid, len, ENTRY(kP256))) {
-    *kind = GCERT_X509_P256;
-    return 32;
+static const GCERT_CmsCurve kCurves[] = {
+    {{ENTRY(kP256)}, GCERT_X509_P256, 32, gsec_ecdh_p256_keygen,
+        gsec_ecdh_p256},
+    {{ENTRY(kP384)}, GCERT_X509_P384, 48, gsec_ecdh_p384_keygen,
+        gsec_ecdh_p384},
+    {{ENTRY(kP521)}, GCERT_X509_P521, 66, gsec_ecdh_p521_keygen,
+        gsec_ecdh_p521},
+    {{ENTRY(kBrainpool256)}, GCERT_X509_BRAINPOOLP256R1, 32,
+        gsec_ecdh_brainpoolp256r1_keygen, gsec_ecdh_brainpoolp256r1},
+    {{ENTRY(kBrainpool384)}, GCERT_X509_BRAINPOOLP384R1, 48,
+        gsec_ecdh_brainpoolp384r1_keygen, gsec_ecdh_brainpoolp384r1},
+    {{ENTRY(kBrainpool512)}, GCERT_X509_BRAINPOOLP512R1, 64,
+        gsec_ecdh_brainpoolp512r1_keygen, gsec_ecdh_brainpoolp512r1},
+};
+
+static const GCERT_CmsCurve kMontgomery[] = {
+    {{ENTRY(kX25519)}, 0, GSEC_X25519_LEN, gsec_x25519_keygen, gsec_x25519},
+    {{ENTRY(kX448)}, 0, GSEC_X448_LEN, gsec_x448_keygen, gsec_x448},
+};
+
+static const GCERT_CmsCurve * curve_named(const GCERT_CmsCurve * table,
+    size_t count, const unsigned char * oid, size_t len) {
+  size_t i;
+
+  for (i = 0; i < count; i++) {
+    if (gcert_der_eq(oid, len, table[i].oid.p, table[i].oid.len)) {
+      return &table[i];
+    }
   }
-  if (gcert_der_eq(oid, len, ENTRY(kP384))) {
-    *kind = GCERT_X509_P384;
-    return 48;
-  }
-  if (gcert_der_eq(oid, len, ENTRY(kP521))) {
-    *kind = GCERT_X509_P521;
-    return 66;
-  }
-  return 0;
+  return NULL;
+}
+
+const GCERT_CmsCurve * gcert_cms_env_curve(const unsigned char * oid,
+    size_t len) {
+  return curve_named(kCurves, sizeof kCurves / sizeof kCurves[0], oid, len);
+}
+
+const GCERT_CmsCurve * gcert_cms_env_montgomery(const unsigned char * oid,
+    size_t len) {
+  return curve_named(kMontgomery,
+      sizeof kMontgomery / sizeof kMontgomery[0], oid, len);
 }
 
 uint32_t gcert_cms_env_hmac(uint32_t hash) {

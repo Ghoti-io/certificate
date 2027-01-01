@@ -29,7 +29,7 @@
  *            [--content <file>] [--authenticated-only]
  *       where <key> is one of
  *            --key <pem>           an RSA or elliptic-curve private key
- *            --private-key <der>   an X25519 or ML-KEM key, PKCS #8 in DER
+ *            --private-key <der>   an X25519, X448 or ML-KEM key, PKCS #8 in DER
  *            --kek <file> [--kek-id <name>]   a shared key-encryption key
  *   envelope encrypt <content> <out> <cipher> <recipient>...
  *       where <cipher> is aes128, aes192 or aes256, each with -cbc or -gcm,

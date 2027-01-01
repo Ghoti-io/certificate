@@ -34,15 +34,11 @@
 
 #include <ghoti.io/security/aes_cbc.h>
 #include <ghoti.io/security/aes_gcm.h>
-#include <ghoti.io/security/ecdh_p256.h>
-#include <ghoti.io/security/ecdh_p384.h>
-#include <ghoti.io/security/ecdh_p521.h>
 #include <ghoti.io/security/hkdf.h>
 #include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/random.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/secret.h>
-#include <ghoti.io/security/x25519.h>
 
 #include <string.h>
 
@@ -225,48 +221,33 @@ static GCERT_Result rsa_recipient(Buf * b, const GCERT_CmsNewRecipient * r,
   return b->result;
 }
 
-/* A fresh key pair and the shared secret with the recipient's public key. */
-static GCERT_Result agree(const GCERT_CmsCert * cert, size_t width,
-    unsigned char * public_out, size_t * public_len, unsigned char * z) {
-  unsigned char scalar[66];
-  unsigned char point[2u * 66u] = {0};
+/* A fresh key pair and the shared secret with the recipient's public key.
+ * @p public_out is what goes in the message: a point in the uncompressed form,
+ * or a u-coordinate. */
+static GCERT_Result agree(const GCERT_CmsCert * cert,
+    const GCERT_CmsCurve * curve, unsigned char * public_out,
+    size_t * public_len, unsigned char * z) {
+  unsigned char scalar[GCERT_CMS_CURVE_MAX];
+  int point = curve->kind != 0;
   GSEC_Result made;
 
-  if (width == 0) { /* X25519 */
-    if (cert->key_len != GSEC_X25519_LEN) {
+  if (!point) {
+    if (cert->key_len != curve->width) {
       return GCERT_ERR_CORRUPT;
     }
-    made = gsec_x25519_keygen(scalar, public_out);
-    if (made == GSEC_OK) {
-      made = gsec_x25519(scalar, cert->key, z);
-    }
-    *public_len = GSEC_X25519_LEN;
-  } else {
-    if (cert->key_len != 2u * width + 1u || cert->key[0] != 0x04) {
-      return cert->key_len != 0 &&
-          (cert->key[0] == 0x02 || cert->key[0] == 0x03)
-          ? GCERT_ERR_UNSUPPORTED : GCERT_ERR_CORRUPT;
-    }
-    if (width == 32) {
-      made = gsec_ecdh_p256_keygen(scalar, point);
-      if (made == GSEC_OK) {
-        made = gsec_ecdh_p256(scalar, cert->key + 1, z);
-      }
-    } else if (width == 48) {
-      made = gsec_ecdh_p384_keygen(scalar, point);
-      if (made == GSEC_OK) {
-        made = gsec_ecdh_p384(scalar, cert->key + 1, z);
-      }
-    } else {
-      made = gsec_ecdh_p521_keygen(scalar, point);
-      if (made == GSEC_OK) {
-        made = gsec_ecdh_p521(scalar, cert->key + 1, z);
-      }
-    }
-    public_out[0] = 0x04;
-    memcpy(public_out + 1, point, 2u * width);
-    *public_len = 2u * width + 1u;
+  } else if (cert->key_len != 2u * curve->width + 1u || cert->key[0] != 0x04) {
+    return cert->key_len != 0 &&
+        (cert->key[0] == 0x02 || cert->key[0] == 0x03)
+        ? GCERT_ERR_UNSUPPORTED : GCERT_ERR_CORRUPT;
   }
+  made = curve->keygen(scalar, public_out + point);
+  if (made == GSEC_OK) {
+    made = curve->derive(scalar, cert->key + point, z);
+  }
+  if (point) {
+    public_out[0] = 0x04;
+  }
+  *public_len = point ? 2u * curve->width + 1u : curve->width;
   (void)gsec_wipe(scalar, sizeof scalar);
   /* A public key that is no point, or of small order, is a bad certificate. */
   return made == GSEC_ERR_INVALID || made == GSEC_ERR_CORRUPT ||
@@ -275,20 +256,23 @@ static GCERT_Result agree(const GCERT_CmsCert * cert, size_t width,
 }
 
 static GCERT_Result agreement_recipient(const GCERT_Allocator * a, Buf * b,
-    const GCERT_CmsNewRecipient * r, const GCERT_CmsCert * cert, size_t width,
-    const unsigned char * cek, size_t cek_len) {
+    const GCERT_CmsNewRecipient * r, const GCERT_CmsCert * cert,
+    const GCERT_CmsCurve * curve, const unsigned char * cek, size_t cek_len) {
   int by_key_id = (r->flags & GCERT_CMS_ENCRYPT_BY_KEY_ID) != 0;
-  unsigned char public_key[1u + 2u * 66u];
-  unsigned char z[66];
+  unsigned char public_key[1u + 2u * GCERT_CMS_CURVE_MAX];
+  unsigned char z[GCERT_CMS_CURVE_MAX];
   unsigned char kek[32];
   unsigned char wrapped[GCERT_CMS_CEK_MAX + 8u];
   unsigned char * info = NULL;
   size_t info_len = 0;
   size_t public_len = 0;
+  /* The digest and the wrap are matched to the curve's strength (RFC 5753
+   * section 7.1, RFC 8418 section 2): SHA-512 for X448, SHA-256 for X25519. */
+  size_t width = curve->width;
   size_t kek_len = width > 32 ? 32 : cek_len;
-  uint32_t hash = width == 66 ? GSEC_RSA_SHA512
+  uint32_t hash = width > 48 ? GSEC_RSA_SHA512
       : width == 48 ? GSEC_RSA_SHA384 : GSEC_RSA_SHA256;
-  GCERT_CmsOid scheme = width == 66 ? OID_OF(kEcdhSha512)
+  GCERT_CmsOid scheme = width > 48 ? OID_OF(kEcdhSha512)
       : width == 48 ? OID_OF(kEcdhSha384) : OID_OF(kEcdhSha256);
   GCERT_CmsOid w = wrap_oid(kek_len);
   GCERT_CmsAlgorithm wrap_algorithm = {w.p, w.len, NULL, 0};
@@ -297,14 +281,14 @@ static GCERT_Result agreement_recipient(const GCERT_Allocator * a, Buf * b,
   size_t inner;
   GCERT_Result result;
 
-  result = agree(cert, width, public_key, &public_len, z);
+  result = agree(cert, curve, public_key, &public_len, z);
   if (result == GCERT_OK) {
     result = gcert_cms_env_shared_info(a, &wrap_algorithm, NULL, 0, 0,
         kek_len, &info, &info_len);
   }
   if (result == GCERT_OK) {
-    result = gcert_cms_env_kdf_x963(hash, z, width != 0 ? width
-        : GSEC_X25519_LEN, info, info_len, kek, kek_len);
+    result = gcert_cms_env_kdf_x963(hash, z, width, info, info_len, kek,
+        kek_len);
   }
   if (result == GCERT_OK) {
     result = gcert_cms_wrap_aes(kek, kek_len, cek, cek_len, wrapped);
@@ -319,9 +303,9 @@ static GCERT_Result agreement_recipient(const GCERT_Allocator * a, Buf * b,
   /* originator [0] EXPLICIT { originatorKey [1] IMPLICIT }. */
   mark = b->len;
   inner = b->len;
-  if (width == 0) {
-    /* RFC 8418 section 3.1: no parameters. */
-    put_algorithm_oid(b, gcert_cms_oid_x25519);
+  if (curve->kind == 0) {
+    /* RFC 8418 section 3.2: no parameters. */
+    put_algorithm_oid(b, curve->oid);
   } else {
     /* RFC 5753 section 3.1.1 lets the parameters be absent or the named
      * curve, which must then be the recipient's (7.1.2). It is written,
@@ -450,8 +434,7 @@ static GCERT_Result recipient(const GCERT_Allocator * a, Buf * b,
     unsigned * version) {
   GCERT_CmsCert cert;
   const GCERT_CmsKem * kem;
-  uint32_t kind = 0;
-  size_t width = 0;
+  const GCERT_CmsCurve * curve;
   unsigned need = 2;
   GCERT_Result result;
 
@@ -490,17 +473,16 @@ static GCERT_Result recipient(const GCERT_Allocator * a, Buf * b,
         if (gcert_der_eq(cert.key_oid, cert.key_oid_len,
                 gcert_cms_oid_ec_public_key.p,
                 gcert_cms_oid_ec_public_key.len)) {
-          width = cert.key_parameter == NULL ? 0
+          curve = cert.key_parameter == NULL ? NULL
               : gcert_cms_env_curve(cert.key_parameter,
-                    cert.key_parameter_len, &kind);
-          if (width == 0) {
-            return GCERT_ERR_UNSUPPORTED;
-          }
-        } else if (!gcert_der_eq(cert.key_oid, cert.key_oid_len,
-                       gcert_cms_oid_x25519.p, gcert_cms_oid_x25519.len)) {
+                    cert.key_parameter_len);
+        } else {
+          curve = gcert_cms_env_montgomery(cert.key_oid, cert.key_oid_len);
+        }
+        if (curve == NULL) {
           return GCERT_ERR_UNSUPPORTED;
         }
-        result = agreement_recipient(a, b, r, &cert, width, cek, cek_len);
+        result = agreement_recipient(a, b, r, &cert, curve, cek, cek_len);
       }
     }
   }

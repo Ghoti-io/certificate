@@ -37,6 +37,9 @@
 #include <ghoti.io/security/ecdsa_p521.h>
 #include <ghoti.io/security/ed25519.h>
 #include <ghoti.io/security/ed448.h>
+#include <ghoti.io/security/ecdh_brainpoolp256r1.h>
+#include <ghoti.io/security/ecdh_brainpoolp384r1.h>
+#include <ghoti.io/security/ecdh_brainpoolp512r1.h>
 #include <ghoti.io/security/ecdsa_brainpoolp256r1.h>
 #include <ghoti.io/security/ecdsa_brainpoolp384r1.h>
 #include <ghoti.io/security/ecdsa_brainpoolp512r1.h>
@@ -166,27 +169,34 @@ typedef struct Curve {
   GSEC_Result (*sign_digest)(const void *, uint32_t, const void *, size_t, void *);
   GSEC_Result (*verify)(const void *, const void *, size_t, const void *);
   GSEC_Result (*verify_digest)(const void *, const void *, size_t, const void *);
+  GSEC_Result (*derive)(const void *, const void *, void *); /* ECDH */
 } Curve;
 
 static const Curve CURVES[] = {
   {GCERT_X509_P256, 32, gsec_ecdsa_p256_public, gsec_ecdsa_p256_sign,
-      gsec_ecdsa_p256_sign_digest, gsec_ecdsa_p256_verify, gsec_ecdsa_p256_verify_digest},
+      gsec_ecdsa_p256_sign_digest, gsec_ecdsa_p256_verify, gsec_ecdsa_p256_verify_digest,
+      gsec_ecdh_p256},
   {GCERT_X509_P384, 48, gsec_ecdsa_p384_public, gsec_ecdsa_p384_sign,
-      gsec_ecdsa_p384_sign_digest, gsec_ecdsa_p384_verify, gsec_ecdsa_p384_verify_digest},
+      gsec_ecdsa_p384_sign_digest, gsec_ecdsa_p384_verify, gsec_ecdsa_p384_verify_digest,
+      gsec_ecdh_p384},
   {GCERT_X509_P521, 66, gsec_ecdsa_p521_public, gsec_ecdsa_p521_sign,
-      gsec_ecdsa_p521_sign_digest, gsec_ecdsa_p521_verify, gsec_ecdsa_p521_verify_digest},
+      gsec_ecdsa_p521_sign_digest, gsec_ecdsa_p521_verify, gsec_ecdsa_p521_verify_digest,
+      gsec_ecdh_p521},
   {GCERT_X509_BRAINPOOLP256R1, 32, gsec_ecdsa_brainpoolp256r1_public,
       gsec_ecdsa_brainpoolp256r1_sign, gsec_ecdsa_brainpoolp256r1_sign_digest,
       gsec_ecdsa_brainpoolp256r1_verify,
-      gsec_ecdsa_brainpoolp256r1_verify_digest},
+      gsec_ecdsa_brainpoolp256r1_verify_digest,
+      gsec_ecdh_brainpoolp256r1},
   {GCERT_X509_BRAINPOOLP384R1, 48, gsec_ecdsa_brainpoolp384r1_public,
       gsec_ecdsa_brainpoolp384r1_sign, gsec_ecdsa_brainpoolp384r1_sign_digest,
       gsec_ecdsa_brainpoolp384r1_verify,
-      gsec_ecdsa_brainpoolp384r1_verify_digest},
+      gsec_ecdsa_brainpoolp384r1_verify_digest,
+      gsec_ecdh_brainpoolp384r1},
   {GCERT_X509_BRAINPOOLP512R1, 64, gsec_ecdsa_brainpoolp512r1_public,
       gsec_ecdsa_brainpoolp512r1_sign, gsec_ecdsa_brainpoolp512r1_sign_digest,
       gsec_ecdsa_brainpoolp512r1_verify,
-      gsec_ecdsa_brainpoolp512r1_verify_digest},
+      gsec_ecdsa_brainpoolp512r1_verify_digest,
+      gsec_ecdh_brainpoolp512r1},
 };
 
 static const Curve * curve_of(uint32_t kind) {
@@ -1642,14 +1652,10 @@ GCERT_Result gcert_key_ecdh(const GCERT_Key * key, const void * peer,
   const Curve * c = curve_of(key->kind);
   GSEC_Result made;
 
-  if (c == NULL || !is_nist(key->kind) || peer_len != 2u * c->width) {
+  if (c == NULL || peer_len != 2u * c->width) {
     return GCERT_ERR_MISMATCH;
   }
-  made = key->kind == GCERT_X509_P256
-      ? gsec_ecdh_p256(key->scalar, peer, shared)
-      : key->kind == GCERT_X509_P384
-          ? gsec_ecdh_p384(key->scalar, peer, shared)
-          : gsec_ecdh_p521(key->scalar, peer, shared);
+  made = c->derive(key->scalar, peer, shared);
   if (made != GSEC_OK) {
     return made == GSEC_ERR_IO || made == GSEC_ERR_OOM
         ? gcert_from_gsec(made) : GCERT_ERR_MISMATCH;

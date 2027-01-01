@@ -44,7 +44,6 @@
 #include <ghoti.io/security/rc2.h>
 #include <ghoti.io/security/rc4.h>
 #include <ghoti.io/security/secret.h>
-#include <ghoti.io/security/x25519.h>
 
 #include <string.h>
 
@@ -253,11 +252,10 @@ static int key_length_fits(const Content * c, size_t n) {
 
 /* The private key of RFC 8410 and RFC 9935 inside a PKCS #8 structure. */
 typedef struct {
-  const unsigned char * oid;
-  size_t oid_len;
-  const unsigned char * key; /* the raw X25519 scalar or ML-KEM dk */
+  const unsigned char * key; /* the raw X25519 or X448 scalar, or ML-KEM dk */
   size_t key_len;
-  const GCERT_CmsKem * kem;  /* NULL for X25519 */
+  const GCERT_CmsCurve * curve; /* X25519 or X448, or NULL */
+  const GCERT_CmsKem * kem;     /* ML-KEM, or NULL */
 } Private;
 
 static int der_octets(const unsigned char * p, size_t n, GCERT_Der * out) {
@@ -297,12 +295,10 @@ static GCERT_Result private_read(const void * der, size_t len, Private * out) {
       !gcert_der_is(&oid, GCERT_DER_UNIVERSAL, 0, OID) || n != 0) {
     return GCERT_ERR_UNSUPPORTED; /* parameters: not a key of these kinds */
   }
-  out->oid = oid.value;
-  out->oid_len = oid.value_len;
-  if (gcert_der_eq(oid.value, oid.value_len, gcert_cms_oid_x25519.p,
-          gcert_cms_oid_x25519.len)) {
+  out->curve = gcert_cms_env_montgomery(oid.value, oid.value_len);
+  if (out->curve != NULL) {
     if (!der_octets(key.value, key.value_len, &v) ||
-        v.value_len != GSEC_X25519_LEN) {
+        v.value_len != out->curve->width) {
       return GCERT_ERR_CORRUPT;
     }
     out->key = v.value;
@@ -358,7 +354,7 @@ static int fits(const GCERT_CmsRecipient * r,
     return private_key->kem != NULL
         ? r->kind == GCERT_CMS_RECIPIENT_KEM
         : r->kind == GCERT_CMS_RECIPIENT_KEY_AGREEMENT &&
-            names(&r->originator_algorithm, gcert_cms_oid_x25519);
+            names(&r->originator_algorithm, private_key->curve->oid);
   }
   if (gcert_key_kind(input->key) == GCERT_X509_RSA) {
     return r->kind == GCERT_CMS_RECIPIENT_KEY_TRANSPORT;
@@ -581,7 +577,7 @@ static GCERT_Result key_agreement(const GCERT_Allocator * a,
     const GCERT_CmsRecipient * r, unsigned char * cek, size_t * cek_len) {
   const GCERT_CmsWrapInfo * w;
   const Kdf * kdf;
-  unsigned char z[66];
+  unsigned char z[GCERT_CMS_CURVE_MAX];
   unsigned char kek[32];
   unsigned char * info = NULL;
   size_t info_len = 0;
@@ -597,11 +593,11 @@ static GCERT_Result key_agreement(const GCERT_Allocator * a,
   }
   if (input->private_key != NULL) {
     GSEC_Result made;
-    if (r->originator_key_len != GSEC_X25519_LEN) {
+    if (r->originator_key_len != private_key->curve->width) {
       return GCERT_ERR_CORRUPT;
     }
-    made = gsec_x25519(private_key->key, r->originator_key, z);
-    z_len = GSEC_X25519_LEN;
+    made = private_key->curve->derive(private_key->key, r->originator_key, z);
+    z_len = private_key->curve->width;
     result = made == GSEC_OK ? GCERT_OK : GCERT_ERR_MISMATCH;
   } else {
     if (r->originator_key_len == 0) {
@@ -814,7 +810,10 @@ GCERT_Result gcert_cms_decrypt(const GCERT_Allocator * allocator,
   } else if (input->key != NULL) {
     uint32_t kind = gcert_key_kind(input->key);
     if (kind != GCERT_X509_RSA && kind != GCERT_X509_P256 &&
-        kind != GCERT_X509_P384 && kind != GCERT_X509_P521) {
+        kind != GCERT_X509_P384 && kind != GCERT_X509_P521 &&
+        kind != GCERT_X509_BRAINPOOLP256R1 &&
+        kind != GCERT_X509_BRAINPOOLP384R1 &&
+        kind != GCERT_X509_BRAINPOOLP512R1) {
       return GCERT_ERR_INVALID;
     }
   }

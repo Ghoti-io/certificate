@@ -1747,7 +1747,8 @@ is: certificates and paths, CRLs, OCSP responses, CMS SignedData and
 time-stamp tokens. Their private keys are read from PKCS#8 (and, for
 Brainpool, SEC1) and PKCS#12, written to PKCS#8, and sign CMS messages and
 issued certificates. `gcert_key_sign` and its siblings refuse them, since they
-name a TLS scheme and none is one of these; they are not CMS recipients.
+name a TLS scheme and none is one of these. Brainpool keys are also CMS
+recipients (see "CMS encrypted messages"); Ed448 keys only sign.
 
 - A Brainpool key is an uncompressed point under id-ecPublicKey. Its
   signatures use the same ECDSA identifiers as the NIST curves, and any hash
@@ -2137,7 +2138,7 @@ message's.
 | Part | Decrypted | Encrypted |
 | --- | --- | --- |
 | RSA key transport | PKCS #1 v1.5; OAEP with any SHA-1 or SHA-2 digest, mask digest and label | OAEP (SHA-256 by default) or v1.5 |
-| Key agreement | ECDH P-256, P-384, P-521 with the X9.63 derivations, standard and cofactor (RFC 5753); X25519 with those or HKDF (RFC 8418) | ECDH and X25519, ephemeral-static, X9.63 with SHA-256, -384 or -512 |
+| Key agreement | ECDH P-256, P-384, P-521 and brainpoolP256r1, P384r1, P512r1 with the X9.63 derivations, standard and cofactor (RFC 5753); X25519 and X448 with those or HKDF (RFC 8418) | ECDH, X25519 and X448, ephemeral-static, X9.63 with SHA-256 (256-bit curves and X25519), SHA-384 (384-bit) or SHA-512 (P-521, brainpoolP512r1, X448) |
 | Shared key | AES key wrap; Triple DES key wrap | AES key wrap |
 | KEM (RFC 9629) | ML-KEM-512, -768, -1024 with HKDF-SHA256, -384, -512 and AES wrap (RFC 9936) | HKDF-SHA256 and AES-256 wrap |
 | Content | AES-CBC, AES-GCM, Triple DES, DES, RC2, RC4 | AES-CBC, AES-GCM |
@@ -2177,16 +2178,16 @@ EnvelopedData around the same wrapped key.
 
 **The recipient's certificate is read, not validated**, both when encrypting to
 it and when it only picks a recipient. The reader takes the issuer, serial,
-subject key identifier and public key, so it reads certificates with X25519
-and ML-KEM keys, which `gcert_x509_parse` refuses; a path to such a
+subject key identifier and public key, so it reads certificates with X25519,
+X448 and ML-KEM keys, which `gcert_x509_parse` refuses; a path to such a
 certificate cannot be checked by this library.
 
 **The originator key.** An ECDH message names the recipient's curve in the
 `originatorKey`'s algorithm. RFC 5753 section 3.1.1 permits that or no
 parameters, and some readers open only the first; a message of either form is
-opened. For X25519 there are none (RFC 8418 section 3.1).
+opened. For X25519 and X448 there are none (RFC 8418 section 3.2).
 
-**Private keys.** RSA and elliptic-curve keys are `GCERT_Key`. X25519 and
+**Private keys.** RSA and elliptic-curve keys are `GCERT_Key`. X25519, X448 and
 ML-KEM keys are given as unencrypted PKCS #8 in DER (RFC 8410, RFC 9935). An
 ML-KEM key must hold the expanded decapsulation key: the seed-only form needs
 ML-KEM key generation from a seed, which security does not offer, and is
@@ -2197,9 +2198,13 @@ compared.
 **Not done.** Password recipients are listed and not opened. An originator
 named by certificate (static-static ECDH) is not opened. AES-CCM and
 ChaCha20-Poly1305 content are not done, nor is writing a detached message.
-OpenSSL 3.5 neither encrypts nor decrypts for X25519 or ML-KEM recipients, so
-those two have no outside judge here beyond the ML-KEM-512 example of
-RFC 9936 appendix C.
+OpenSSL 3.5's `cms` neither encrypts nor decrypts for X25519, X448 or ML-KEM
+recipients. X25519 and X448 are compared with messages composed and taken apart
+with OpenSSL's `pkeyutl`, `kdf` and `enc` commands
+(`tools/oracle/montgomery_cms.py`), which judges the key agreement, the
+derivation and the shared information but not another implementation's reading
+of the structure. ML-KEM has no outside judge here beyond the ML-KEM-512
+example of RFC 9936 appendix C.
 
 ## 3. The stack an embedder has to have
 

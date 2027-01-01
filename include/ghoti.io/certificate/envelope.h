@@ -26,8 +26,9 @@
  * built.
  *
  * **What the recipient types are.** Key transport with RSA, PKCS #1 v1.5 and
- * OAEP (RFC 3370, RFC 3560); key agreement with ECDH on P-256, P-384 and
- * P-521 (RFC 5753) and with X25519 (RFC 8418); a symmetric key-encryption key
+ * OAEP (RFC 3370, RFC 3560); key agreement with ECDH on P-256, P-384, P-521
+ * and brainpoolP256r1, P384r1 and P512r1 (RFC 5753) and with X25519 and X448
+ * (RFC 8418); a symmetric key-encryption key
  * the two sides already share (KEKRecipientInfo); and ML-KEM (RFC 9629,
  * RFC 9936). A password recipient is listed and not opened.
  *
@@ -196,8 +197,8 @@ GCERT_API void gcert_cms_envelope_free(GCERT_CmsEnvelope * envelope);
  * `private_key` and `kek`, and what else applies.
  */
 typedef struct GCERT_CmsDecryptInput {
-  const GCERT_Key * key;       ///< An RSA key (not id-RSASSA-PSS) or a P-256, P-384 or P-521 key.
-  const void * private_key;    ///< An X25519 or ML-KEM private key, unencrypted PKCS #8 in DER. An ML-KEM key must carry the expanded form; a seed alone is ::GCERT_ERR_UNSUPPORTED.
+  const GCERT_Key * key;       ///< An RSA key (not id-RSASSA-PSS), or a P-256, P-384, P-521 or brainpool r1 key.
+  const void * private_key;    ///< An X25519, X448 or ML-KEM private key, unencrypted PKCS #8 in DER. An ML-KEM key must carry the expanded form; a seed alone is ::GCERT_ERR_UNSUPPORTED.
   size_t private_key_len;      ///< Length of `private_key`.
   const void * kek;            ///< A shared key-encryption key.
   size_t kek_len;              ///< 16, 24 or 32 for AES; 24 for Triple DES.
@@ -262,8 +263,8 @@ typedef enum GCERT_CmsCipher {
  * `certificate` or `kek` with `kek_id`.
  *
  * The certificate's key says what is done: RSA key transport (OAEP with
- * SHA-256 unless said otherwise), ECDH or X25519 key agreement with a fresh
- * ephemeral key, the X9.63 derivation and AES key wrap, or ML-KEM with
+ * SHA-256 unless said otherwise), ECDH, X25519 or X448 key agreement with a
+ * fresh ephemeral key, the X9.63 derivation and AES key wrap, or ML-KEM with
  * HKDF-SHA256 and AES key wrap. **The certificate is not validated**: whether
  * it is to be trusted, is in its validity period and permits this use is the
  * caller's to check.

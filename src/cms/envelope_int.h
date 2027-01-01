@@ -130,7 +130,6 @@ extern const GCERT_CmsOid gcert_cms_oid_rsa;
 extern const GCERT_CmsOid gcert_cms_oid_rsa_oaep;
 extern const GCERT_CmsOid gcert_cms_oid_mgf1;
 extern const GCERT_CmsOid gcert_cms_oid_ec_public_key;
-extern const GCERT_CmsOid gcert_cms_oid_x25519;
 extern const GCERT_CmsOid gcert_cms_oid_hkdf_sha256;
 
 /** One of ML-KEM's three parameter sets. */
@@ -147,10 +146,28 @@ typedef struct GCERT_CmsKem {
 /** NULL for an identifier that names none of them. */
 const GCERT_CmsKem * gcert_cms_env_mlkem(const unsigned char * oid, size_t len);
 
-/** The curve of a namedCurve identifier: its width, or 0; @p kind receives the
- * ::GCERT_X509_P256 or other constant. */
-size_t gcert_cms_env_curve(const unsigned char * oid, size_t len,
-    uint32_t * kind);
+/** A curve that keys are agreed on: a short Weierstrass curve, named by a
+ * namedCurve parameter of id-ecPublicKey (RFC 5753), or X25519 or X448, each
+ * named by an algorithm identifier of its own (RFC 8418). */
+typedef struct GCERT_CmsCurve {
+  GCERT_CmsOid oid;  /**< The namedCurve, or the Montgomery key algorithm. */
+  uint32_t kind;     /**< The ::GCERT_X509_P256 or other key constant; 0 for X25519 and X448. */
+  size_t width;      /**< Octets of a coordinate, and of the shared secret. */
+  GSEC_Result (*keygen)(void * scalar, void * public_out);
+  /** Takes the peer's x then y, or its u-coordinate. */
+  GSEC_Result (*derive)(const void * scalar, const void * peer, void * out);
+} GCERT_CmsCurve;
+
+/** The widest of them: P-521's. */
+#define GCERT_CMS_CURVE_MAX 66u
+
+/** The curve of a namedCurve identifier; NULL for one not agreed on here. */
+const GCERT_CmsCurve * gcert_cms_env_curve(const unsigned char * oid,
+    size_t len);
+
+/** X25519 or X448, of a key's algorithm identifier; NULL for neither. */
+const GCERT_CmsCurve * gcert_cms_env_montgomery(const unsigned char * oid,
+    size_t len);
 
 /** The GSEC_HMAC_* id of a digest, for HKDF; 0 for one that has none here. */
 uint32_t gcert_cms_env_hmac(uint32_t hash);

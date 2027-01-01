@@ -206,7 +206,7 @@ const GCERT_CmsCipher kCiphers[] = {GCERT_CMS_AES_128_CBC,
 bool gcm(GCERT_CmsCipher c) { return c >= GCERT_CMS_AES_128_GCM; }
 
 const char * const kNames[] = {"rsa", "p256", "p384", "p521", "x25519",
-    "mlkem512", "mlkem768", "mlkem1024"};
+    "mlkem512", "mlkem768", "mlkem1024", "bp256", "bp384", "bp512", "x448"};
 
 TEST(Envelope, OpensWhatOpensslEncrypted) {
   const Bytes message = load("message");
@@ -219,7 +219,11 @@ TEST(Envelope, OpensWhatOpensslEncrypted) {
       {"p256-aes128", "p256"}, {"p256-sha256", "p256"}, {"p256-des3", "p256"},
       {"p384-gcm", "p384"}, {"p521", "p521"}, {"des3", "rsa"}, {"des", "rsa"},
       {"rc2-40", "rsa"}, {"rc2-64", "rsa"}, {"rc2-128", "rsa"},
-      {"rc4", "rsa"}, {"streamed", "rsa"}};
+      {"rc4", "rsa"}, {"streamed", "rsa"}, {"bp256-sha1", "bp256"},
+      {"bp256", "bp256"}, {"bp384", "bp384"}, {"bp512", "bp512"},
+      /* Composed from OpenSSL's primitives: its cms encrypts to neither. */
+      {"x25519-x963", "x25519"}, {"x25519-hkdf", "x25519"},
+      {"x448-x963", "x448"}, {"x448-hkdf", "x448"}};
   for (const auto & c : cases) {
     Who who(c.who);
     const Bytes m = load(std::string("to-") + c.file +
@@ -415,16 +419,87 @@ TEST(Envelope, ARecipientKeyDeclaringUnusedBitsIsRefused) {
   EXPECT_EQ(open(m, in).result, GCERT_ERR_CORRUPT);
 }
 
+/* The identifiers RFC 5753, RFC 5639 and RFC 8418 give for what is written,
+ * and the failures that belong to key agreement alone. */
+TEST(Envelope, KeyAgreementOnBrainpoolAndMontgomeryCurves) {
+  const Bytes content(48, 0x3c);
+  /* dhSinglePass-stdDH-sha256kdf, -sha384kdf and -sha512kdf. */
+  const struct {
+    const char * name;
+    unsigned char scheme;
+    size_t originator;
+    size_t wrapped_with; /* the last arc of the AES key wrap */
+  } cases[] = {{"bp256", 1, 65, 5}, {"bp384", 2, 97, 45}, {"bp512", 3, 129, 45},
+      {"x25519", 1, 32, 5}, {"x448", 3, 56, 45}};
+  for (const auto & c : cases) {
+    Who who(c.name);
+    const Bytes m = build(content, GCERT_CMS_AES_128_GCM, {who.to()});
+    View v(m);
+    const GCERT_CmsRecipient & r = v.d->recipients[0];
+    ASSERT_EQ(r.kind, GCERT_CMS_RECIPIENT_KEY_AGREEMENT) << c.name;
+    ASSERT_EQ(r.algorithm.oid_len, 6u) << c.name;
+    EXPECT_EQ(r.algorithm.oid[5], c.scheme) << c.name;
+    ASSERT_NE(r.wrap.oid, nullptr);
+    EXPECT_EQ(r.wrap.oid[r.wrap.oid_len - 1u], c.wrapped_with) << c.name;
+    EXPECT_EQ(r.originator_key_len, c.originator) << c.name;
+    EXPECT_EQ(open(m, who.input()).content, content) << c.name;
+    /* An originator key that is no point, or is of small order. */
+    Bytes bad = m;
+    const size_t at = offset_of(m, r.originator_key, r.originator_key_len);
+    if (c.name[0] == 'x') {
+      std::fill(bad.begin() + at, bad.begin() + at + r.originator_key_len, 0);
+    } else {
+      bad[at + r.originator_key_len - 1u] ^= 1u;
+    }
+    EXPECT_EQ(open(bad, who.input()).result, GCERT_ERR_MISMATCH) << c.name;
+  }
+  /* A key of one curve does not open, and is not picked for, another's. */
+  Who x("x25519"), x448("x448"), bp256("bp256"), p256("p256");
+  const Bytes to_x = build(content, GCERT_CMS_AES_128_CBC, {x.to()});
+  GCERT_CmsDecryptInput in = x448.input();
+  in.certificate = nullptr;
+  in.certificate_len = 0;
+  EXPECT_EQ(open(to_x, in).result, GCERT_ERR_FORMAT);
+  EXPECT_EQ(open(to_x, in, 0).result, GCERT_ERR_FORMAT);
+  /* Two curves of one width: the point of one is not on the other. */
+  const Bytes to_p = build(content, GCERT_CMS_AES_128_CBC, {p256.to()});
+  in = bp256.input();
+  in.certificate = nullptr;
+  in.certificate_len = 0;
+  EXPECT_EQ(open(to_p, in).result, GCERT_ERR_MISMATCH);
+  /* A certificate whose key is the zero point encrypts to nobody. */
+  Bytes cert = x448.cert;
+  const unsigned char head[] = {0x30, 0x42, 0x30, 0x05, 0x06, 0x03, 0x2b,
+      0x65, 0x6f, 0x03, 0x39, 0x00};
+  auto found = std::search(cert.begin(), cert.end(), std::begin(head),
+      std::end(head));
+  ASSERT_NE(found, cert.end());
+  std::fill(found + sizeof head, found + sizeof head + 56, 0);
+  GCERT_CmsNewRecipient r = x448.to();
+  r.certificate = cert.data();
+  GCERT_CmsNewEnvelope n;
+  std::memset(&n, 0, sizeof n);
+  n.cipher = GCERT_CMS_AES_128_CBC;
+  n.recipients = &r;
+  n.recipient_count = 1;
+  unsigned char * out = nullptr;
+  size_t len = 0;
+  EXPECT_EQ(gcert_cms_encrypt(nullptr, &n, &out, &len), GCERT_ERR_CORRUPT);
+  EXPECT_EQ(out, nullptr);
+}
+
 /* Every failure that depends on a secret is one result with nothing given. */
 TEST(Envelope, FailuresThatDependOnASecretAreOneResult) {
   const Bytes content(64, 0x66);
   const Bytes kek(32, 0x33), wrong_kek(32, 0x34);
   Who rsa("rsa"), other("other"), p256("p256"), x("x25519"), kem("mlkem768");
+  Who bp256("bp256"), bp384("bp384"), bp512("bp512"), x448("x448");
   struct Case {
     const Who * who;
     unsigned flags;
   } cases[] = {{&rsa, 0}, {&rsa, GCERT_CMS_ENCRYPT_PKCS1_V15}, {&p256, 0},
-      {&x, 0}, {&kem, 0}, {nullptr, 0}};
+      {&x, 0}, {&kem, 0}, {&bp256, 0}, {&bp384, 0}, {&bp512, 0}, {&x448, 0},
+      {nullptr, 0}};
   for (const Case & c : cases) {
     const Bytes m = build(content, GCERT_CMS_AES_128_GCM,
         {c.who != nullptr ? c.who->to(c.flags) : kek_to(kek)});
