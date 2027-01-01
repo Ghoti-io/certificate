@@ -661,6 +661,18 @@ TEST(CmsSign, ArgumentsThatAreRefused) {
   m.content.detached = 1;
   s.hash = GSEC_RSA_SHA512;
   EXPECT_EQ(build(m, &out), GCERT_ERR_INVALID);
+  /* Only the digest's own length is taken: one longer than any digest would
+   * overrun what it is copied into. */
+  s.hash = 0;
+  const unsigned char longer[80] = {};
+  m.content.digest = longer;
+  for (size_t len : {31u, 33u, 65u, 80u}) {
+    m.content.digest_len = len;
+    EXPECT_EQ(build(m, &out), GCERT_ERR_INVALID) << len;
+  }
+  m.content.digest = digest;
+  m.content.digest_len = 32;
+  EXPECT_EQ(build(m, &out), GCERT_OK);
   s = signer_of(ed);
   m.content.digest_hash = GSEC_RSA_SHA256;
   EXPECT_EQ(build(m, &out), GCERT_ERR_UNSUPPORTED);

@@ -427,10 +427,11 @@ static void put_signature_algorithm(Buf * b, const Signer * s) {
   wrap(b, from, TAG_SEQUENCE);
 }
 
-/* The signed attributes (RFC 5652 11, RFC 5035 3, RFC 6211 2). */
+/* The signed attributes (RFC 5652 11, RFC 5035 3, RFC 6211 2).
+ * @p content_digest_len is the length of the signer's digest. */
 static GCERT_Result build_attributes(const GCERT_CmsNewContent * content,
     const GCERT_CmsNewSigner * in, const unsigned char * content_digest,
-    Signer * s) {
+    size_t content_digest_len, Signer * s) {
   Buf * set = &s->signed_set;
   Buf value;
   GCERT_CmsOid type = gcert_cms_oid_data;
@@ -447,8 +448,7 @@ static GCERT_Result build_attributes(const GCERT_CmsNewContent * content,
       gcert_cms_oid_content_type.len, value.p, value.len);
 
   value.len = 0;
-  put_value(&value, TAG_OCTET_STRING, content_digest,
-      gcert_cms_hash_len(s->hash));
+  put_value(&value, TAG_OCTET_STRING, content_digest, content_digest_len);
   put_attribute(set, gcert_cms_oid_message_digest.p,
       gcert_cms_oid_message_digest.len, value.p, value.len);
 
@@ -518,6 +518,7 @@ static GCERT_Result prepare(const GCERT_Allocator * allocator,
     const GCERT_CmsNewContent * content, const GCERT_CmsNewSigner * in,
     Signer * s) {
   unsigned char content_digest[GCERT_CMS_DIGEST_MAX];
+  size_t digest_len;
   int attributes = (in->flags & GCERT_CMS_SIGN_NO_ATTRIBUTES) == 0;
   GCERT_Result result;
 
@@ -548,6 +549,12 @@ static GCERT_Result prepare(const GCERT_Allocator * allocator,
   result = choose_hash(content, in, s);
   if (result != GCERT_OK) {
     return result;
+  }
+  /* No digest is longer than the buffers here. Saying so where they are read
+   * and written lets a compiler that cannot see the table know it too. */
+  digest_len = gcert_cms_hash_len(s->hash);
+  if (digest_len > sizeof content_digest) {
+    return GCERT_ERR_INTERNAL;
   }
   result = new_attributes(allocator, in->signed_attributes,
       in->signed_attribute_count, 1);
@@ -602,9 +609,10 @@ static GCERT_Result prepare(const GCERT_Allocator * allocator,
       return result;
     }
   } else {
-    memcpy(content_digest, content->digest, content->digest_len);
+    /* content_ok and choose_hash have matched the caller's length to this. */
+    memcpy(content_digest, content->digest, digest_len);
   }
-  return build_attributes(content, in, content_digest, s);
+  return build_attributes(content, in, content_digest, digest_len, s);
 }
 
 /* The longest signature a key of this certificate makes. */
@@ -664,9 +672,13 @@ static GCERT_Result sign_one(const GCERT_Allocator * allocator,
   GCERT_Result result;
   size_t from;
   size_t i;
+  size_t digest_len = gcert_cms_hash_len(s->hash);
 
   if (sources != 1) {
     return GCERT_ERR_INVALID;
+  }
+  if (digest_len > sizeof digest) {
+    return GCERT_ERR_INTERNAL; /* as in prepare */
   }
   if (signature == NULL) {
     size_t room = signature_room(&s->cert);
@@ -685,10 +697,10 @@ static GCERT_Result sign_one(const GCERT_Allocator * allocator,
         return result;
       }
     } else {
-      memcpy(digest, content->digest, content->digest_len);
+      memcpy(digest, content->digest, digest_len);
     }
     request.digest = digest;
-    request.digest_len = gcert_cms_hash_len(s->hash);
+    request.digest_len = digest_len;
     made = (unsigned char *)gcert_wiped_calloc(allocator, room, 1);
     if (made == NULL) {
       return GCERT_ERR_OOM;
