@@ -24,7 +24,7 @@ library that happens to hold a parser.
 | A malformed encoding is refused, not guessed | The parsers reject an indefinite length, a non-minimal length or tag, a truncated value, and a critical extension they do not understand. `tests/unit/test_negative.cpp` mutates good inputs at every position and requires a refusal or a specific, explained acceptance. |
 | A wrong signature is a failure | A signature check returns `GCERT_ERR_MISMATCH`, never a boolean. `src/core/sec_result.h` is where the primitives' `GSEC_ERR_MISMATCH` becomes this library's, and `test_core.cpp` plants a conversion that maps it to success and requires the tests to notice. |
 | The two result enums do not drift | `GCERT_Result` and `GSEC_Result` have the same members in the same order, and C converts between enums silently. The conversion is a switch, and a test checks that the counts agree, that every member maps to the member of the same name and number, and that a value in neither enum is `GCERT_ERR_INTERNAL`. |
-| A file cannot ask for unbounded work | `GCERT_Limits::max_pbe_iterations` caps the password-based derivation a PKCS#8 or PKCS#12 file names, default 10,000,000 (about nine seconds). The count is in the file, so it is an attacker's number when the file is. A PKCS#12 archive names one derivation for each encrypted part, so `max_pkcs12_decryptions` caps the parts, default 9 (the eight certificates `GCERT_Pkcs12` holds, each apart, and the key); the MAC, checked first, is one more. `max_policy_nodes` caps the valid-policy tree a path's certificates ask for, default 1,024: each policyMappings entry can double it, so a chain of a few kilobytes can ask for millions of nodes. Passing a cap is `GCERT_ERR_LIMIT`, never a truncated answer. |
+| A file cannot ask for unbounded work | `GCERT_Limits::max_pbe_iterations` caps the password-based derivation a PKCS#8 or PKCS#12 file or a CMS password recipient names, default 10,000,000 (eight to ten seconds of CPU with HMAC-SHA-256 and one block, up to about 25 where the file names a slower digest that needs two). The count is in the file, so it is an attacker's number when the file is. A PKCS#12 archive names one derivation for each encrypted part, so `max_pkcs12_decryptions` caps the parts, default 9 (the eight certificates `GCERT_Pkcs12` holds, each apart, and the key); the MAC, checked first, is one more. `max_policy_nodes` caps the valid-policy tree a path's certificates ask for, default 1,024: each policyMappings entry can double it, so a chain of a few kilobytes can ask for millions of nodes. Passing a cap is `GCERT_ERR_LIMIT`, never a truncated answer. |
 | Nothing in the library prints a secret | `gcert_result_string` returns one of a fixed table of static strings. There is no `_dump` for a key. |
 | Secret bytes are not compared with `memcmp` | `tools/check-secret.py` scans `src/`, including comments, and rejects `memcmp`, `bcmp`, `timingsafe_bcmp`, cutil's Mersenne Twister, a userspace device node, `RAND_bytes`, and the `printf` family. The scanner is run against a plant of its own. |
 | The exploit mitigations are on | `check-harden`, as in `security`. |
@@ -2178,11 +2178,17 @@ EnvelopedData around the same wrapped key.
 `GCERT_Limits::max_pbe_iterations` as given to the parse, before anything is
 derived; one call derives once, for one recipient, because a message whose
 password recipients cannot be told apart needs the caller to say which. The
-default ceiling is the one PKCS #8 and PKCS #12 use and is seconds of CPU. A
+default ceiling is the one PKCS #8 and PKCS #12 use, up to about 25 seconds of
+CPU for one call; trying a password on every recipient in turn pays it for each,
+so a program that opens what others send wants it much lower. A
 PasswordRecipientInfo's own check is three octets of the content key's
 complement and its length: not authentication, so a changed wrapped key or a
 wrong password is caught there or, rarely, at the content, and either is
-`GCERT_ERR_MISMATCH`. A KEK cipher other than AES-CBC and Triple DES, a key
+`GCERT_ERR_MISMATCH`. Nor does the wrap protect its IV, which travels beside
+it: changing the IV changes the content key that comes out, octet for octet, and
+can be done so that the check still passes (RFC 3211 as it is). Only the
+content's authentication then stands, which AES-CBC content has none of. A KEK
+cipher other than AES-CBC and Triple DES, a key
 derivation other than PBKDF2, a salt taken from elsewhere and a recipient that
 names no derivation are `GCERT_ERR_UNSUPPORTED`. Writing takes 16 random
 octets of salt, 600,000 iterations unless told otherwise and no more than the

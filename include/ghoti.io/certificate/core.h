@@ -148,9 +148,17 @@ typedef struct GCERT_Limits {
    * ::GCERT_PBE_ITERATIONS_DEFAULT.
    *
    * The iteration count comes out of the file, so it is an attacker's
-   * number when the file is. One PBKDF2-HMAC-SHA256 iteration is about
-   * 0.9 microseconds here, so the default ceiling is around nine seconds
-   * of CPU for one call. A caller that opens files it did not create -
+   * number when the file is. One PBKDF2-HMAC-SHA256 iteration is a little
+   * under a microsecond on a current x86-64 core, so the default ceiling is
+   * eight to ten seconds of CPU for one derivation of one block. The file
+   * also picks the digest and, through the key's length, the number of
+   * blocks: HMAC-SHA-1 and HMAC-SHA3-224 need two for a 32-octet key, and
+   * the slowest of them takes about 25 seconds at the ceiling. An encrypted
+   * message's password recipients (::gcert_cms_decrypt, which takes the
+   * ceiling given to the parse) are held to it one recipient at a time: a
+   * caller that tries a password on each in turn pays it once for each, and
+   * a message holds up to @p max_cms_entries of them. A caller that opens
+   * files it did not create -
    * a server, anything unattended - wants this much lower; a few hundred
    * thousand covers every file a tool in this decade writes.
    */

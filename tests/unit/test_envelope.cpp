@@ -1758,7 +1758,8 @@ TEST(Envelope, BoundsAndRefusesPasswordRecipients) {
     p.wrapped.resize(len, 0x5c);
     EXPECT_EQ(result(p), GCERT_ERR_CORRUPT) << len;
   }
-  /* Any octet of the wrapped key changed is a wrong password. */
+  /* Any octet of the wrapped key changed is a wrong password. The IV is not
+   * covered so: see design.md. */
   for (size_t at = 0; at < Pwri().wrapped.size(); at++) {
     p = Pwri();
     p.wrapped[at] ^= 1u;

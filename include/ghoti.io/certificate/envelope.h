@@ -228,7 +228,7 @@ typedef struct GCERT_CmsDecryptInput {
  *
  * A password recipient costs one PBKDF2 derivation, of as many iterations as
  * the message asks, up to the GCERT_Limits::max_pbe_iterations it was parsed
- * with (::GCERT_PBE_ITERATIONS_DEFAULT, which is seconds of CPU; a program
+ * with (::GCERT_PBE_ITERATIONS_DEFAULT, which can be tens of seconds of CPU; a program
  * that opens what others send wants it lower). Its check is a few octets, so
  * a wrong password may, about once in 2^32, unwrap to a wrong key and fail at
  * the content, with the same result.
