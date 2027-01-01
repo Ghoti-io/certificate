@@ -41,7 +41,6 @@
 #include <ghoti.io/security/ecdsa_brainpoolp384r1.h>
 #include <ghoti.io/security/ecdsa_brainpoolp512r1.h>
 #include <ghoti.io/security/hkdf.h>
-#include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/random.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/secret.h>
@@ -81,7 +80,6 @@ struct GCERT_Key {
   unsigned char d[RSA_MAX];   /* kept only for an RSA key without CRT values */
   size_t d_len;
   GSEC_RsaPrivateKey * rsa;   /* the CRT key object, or NULL; never changed */
-  unsigned char reject[GSEC_SHA256_DIGEST_LEN]; /* for implicit rejection */
   unsigned char scalar[66];   /* EC scalar, or the Ed25519 or ML-DSA seed */
   size_t scalar_len;
   unsigned char pub[GSEC_MLDSA87_PK_LEN];  /* x then y, or the Ed25519, ML-DSA or SLH-DSA public key */
@@ -384,23 +382,6 @@ static GCERT_Result rsa_roundtrip(const GCERT_Key * k) {
   return result;
 }
 
-/* The secret an RSA key makes its PKCS #1 v1.5 substitutes from, taken from d
- * without leading zeros, so that every encoding of one set of numbers gives the
- * same one. It has to be made before d is wiped. */
-static GCERT_Result reject_secret(GCERT_Key * k, const unsigned char * d,
-    size_t d_len) {
-  static const unsigned char kLabel[] = "gcert v1.5 rejection secret";
-  unsigned char digest[GSEC_SHA256_DIGEST_LEN];
-  GSEC_Result made = gsec_sha256(d, d_len, digest);
-
-  if (made == GSEC_OK) {
-    made = gsec_hmac(GSEC_HMAC_SHA256, digest, sizeof digest, kLabel,
-        sizeof kLabel - 1u, k->reject);
-  }
-  (void)gsec_wipe(digest, sizeof digest);
-  return gcert_from_gsec(made);
-}
-
 /* The key object for a key with CRT values, which signs several times faster
  * than d alone. Making it checks that the values, d among them, are one key
  * with n and e: e undoes dP and dQ, and d is dP modulo p-1 and dQ modulo
@@ -490,10 +471,6 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
       k->e_len = el;
       memcpy(k->d, d, dl);
       k->d_len = dl;
-      result = reject_secret(k, d, dl);
-      if (result != GCERT_OK) {
-        break;
-      }
       /* d is checked whether or not it will sign: a file damaged in it is
        * damaged. */
       if (v->p == NULL) {
@@ -1619,22 +1596,40 @@ GCERT_Result gcert_x509_verify_signature_tls12(const GCERT_X509 * cert,
   return verify_by(cert, scheme, 1, msg, msg_len, sig, sig_len);
 }
 
-/* What security's decryption of a fixed length keeps when the padding is bad
- * is what it was handed, so it is handed a substitute that only the key's
- * holder can compute and that is the same every time for the same ciphertext:
- * HKDF of the key's own secret, salted with the ciphertext. A fresh random
- * substitute would not do, because the answer to one ciphertext would then
- * vary only when its padding is bad. */
-GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
-    const void * cipher, size_t cipher_len, void * msg, size_t msg_len) {
-  static const unsigned char kLabel[] = "gcert v1.5 substitute";
-  GSEC_Result made;
+/* Content keys shorter than this, in octets, can be searched for: DES and
+ * the short keys of RC2 and RC4. */
+#define RSA_V15_SHORT_KEY 16u
 
-  if (key->kind != GCERT_X509_RSA) {
-    return GCERT_ERR_MISMATCH;
+static GSEC_Result v15_implicit(const GCERT_Key * key, const void * cipher,
+    size_t cipher_len, void * msg, size_t msg_len) {
+  return key->rsa != NULL
+      ? gsec_rsa_private_key_pkcs1_v15_decrypt_implicit(key->rsa, cipher,
+            cipher_len, msg, msg_len)
+      : gsec_rsa_pkcs1_v15_decrypt_implicit(key->n, key->n_len, key->e,
+            key->e_len, key->d, key->d_len, cipher, cipher_len, msg, msg_len);
+}
+
+/* security's substitutes for one ciphertext at two lengths share their last
+ * octets, and a real message shares nothing with either. The sender chooses the
+ * content algorithm and so the length, and a short key can be found from what
+ * it decrypted, or from which altered contents have good padding: two of them
+ * compared would say whether the RSA padding was good. So a short key's
+ * substitute is derived again, for its own length, from the substitute of the
+ * longest length the modulus allows, which nothing else here ever returns. */
+static GSEC_Result v15_implicit_short(const GCERT_Key * key,
+    const void * cipher, size_t cipher_len, unsigned char * msg,
+    size_t msg_len) {
+  unsigned char info[] = "gcert v1.5 short key\0";
+  unsigned char seed[RSA_MAX];
+  size_t seed_len = key->n_len - 11u;
+  GSEC_Result made = v15_implicit(key, cipher, cipher_len, seed, seed_len);
+
+  if (made == GSEC_OK) {
+    info[sizeof info - 1u] = (unsigned char)msg_len;
+    made = gsec_hkdf(GSEC_HMAC_SHA256, NULL, 0, seed, seed_len, info,
+        sizeof info, msg, msg_len);
   }
-  made = gsec_hkdf(GSEC_HMAC_SHA256, cipher, cipher_len, key->reject,
-      sizeof key->reject, kLabel, sizeof kLabel - 1u, msg, msg_len);
+  /* The message, if its padding is good and its length is this one. */
   if (made == GSEC_OK && key->rsa != NULL) {
     made = gsec_rsa_private_key_pkcs1_v15_decrypt_fixed(key->rsa, cipher,
         cipher_len, msg, msg_len);
@@ -1642,6 +1637,20 @@ GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
     made = gsec_rsa_pkcs1_v15_decrypt_fixed(key->n, key->n_len, key->e,
         key->e_len, key->d, key->d_len, cipher, cipher_len, msg, msg_len);
   }
+  (void)gsec_wipe(seed, sizeof seed);
+  return made;
+}
+
+GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
+    const void * cipher, size_t cipher_len, void * msg, size_t msg_len) {
+  GSEC_Result made;
+
+  if (key->kind != GCERT_X509_RSA) {
+    return GCERT_ERR_MISMATCH;
+  }
+  made = msg_len < RSA_V15_SHORT_KEY
+      ? v15_implicit_short(key, cipher, cipher_len, msg, msg_len)
+      : v15_implicit(key, cipher, cipher_len, msg, msg_len);
   /* A ciphertext or a content key that does not fit the modulus is a public
    * fact about the message. */
   return made == GSEC_ERR_INVALID || made == GSEC_ERR_LIMIT

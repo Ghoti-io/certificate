@@ -42,6 +42,8 @@
 #include <ghoti.io/security/hkdf.h>
 #include <ghoti.io/security/hmac.h>
 #include <ghoti.io/security/rc2.h>
+#include <ghoti.io/security/rc4.h>
+#include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/sha256.h>
 #include <ghoti.io/security/x25519.h>
 
@@ -917,20 +919,57 @@ TEST(Envelope, AnAlteredRsaV15KeyIsNeverAKeyTheSenderKnows) {
   }
 }
 
+/* The numbers of an RSA key, and the same key loaded from n, e and d alone. */
+struct Numbers {
+  Bytes n, e, d;
+  std::unique_ptr<GCERT_Key, void (*)(GCERT_Key *)> d_key{nullptr,
+      gcert_key_free};
+  explicit Numbers(const Who & who) {
+    Bytes pk8(GCERT_PKCS8_DER_MAX);
+    size_t pk8_len = 0;
+    EXPECT_EQ(gcert_key_to_pkcs8(who.key, pk8.data(), pk8.size(), &pk8_len),
+        GCERT_OK);
+    pk8.resize(pk8_len);
+    /* PrivateKeyInfo's privateKey holds RSAPrivateKey; keep n, e and d. */
+    Node info = Node::parse(pk8);
+    Node numbers = Node::parse(info.kids[2].value);
+    n = numbers.kids[1].value;
+    e = numbers.kids[2].value;
+    d = numbers.kids[3].value;
+    numbers.kids.resize(4);
+    info.kids[2].value = numbers.der();
+    const Bytes plain = info.der();
+    GCERT_Key * loaded = nullptr;
+    EXPECT_EQ(gcert_key_from_pkcs8(nullptr, plain.data(), plain.size(),
+        &loaded), GCERT_OK);
+    d_key.reset(loaded);
+  }
+  /* What security makes of a ciphertext for a key of this length: for an
+   * altered one, the substitute that the key's holder computes. */
+  Bytes implicit(const Bytes & cipher, size_t len) const {
+    Bytes out(len);
+    EXPECT_EQ(gsec_rsa_pkcs1_v15_decrypt_implicit(n.data(), n.size(),
+        e.data(), e.size(), d.data(), d.size(), cipher.data(), cipher.size(),
+        out.data(), out.size()), GSEC_OK);
+    return out;
+  }
+};
+
 /* The substitute must hang on a secret for every ciphertext. Here the sender
- * guesses that it is made of the ciphertext alone, over a buffer of zeros, and
- * seals the content under that: one private-key decryption in a few hundred
- * gives a synthetic message of no octets, so enough ciphertexts find it. */
+ * seals content under keys it can make without one: zeros, which a buffer
+ * nobody writes would hold, and octets of the ciphertext or of its digest. One
+ * altered ciphertext in a few hundred decrypts, at whatever length it comes
+ * to, to no octets at all, so the population holds some of those. */
 TEST(Envelope, NoAlteredRsaV15KeyAcceptsForgedContent) {
   Who rsa("rsa");
+  const Numbers numbers(rsa);
   const Node m = Node::parse(build(Bytes(32, 1), GCERT_CMS_AES_128_GCM,
       {rsa.to(GCERT_CMS_ENCRYPT_PKCS1_V15)}));
   const GCERT_CmsDecryptInput in = rsa.input();
-  const Bytes zeros(512, 0);
-  const std::string label = "gcert v1.5 substitute";
   Node bad = m;
   Bytes & key = first_recipient(bad).kids.back().value;
   size_t accepted = 0;
+  size_t empty = 0;
   for (uint32_t i = 0; i < 3000; i++) {
     /* A ciphertext below the modulus, the same in every run. */
     for (size_t at = 0; at < key.size(); at += 32) {
@@ -941,14 +980,72 @@ TEST(Envelope, NoAlteredRsaV15KeyAcceptsForgedContent) {
           std::min<size_t>(32, key.size() - at));
     }
     key[0] = 0;
-    Bytes guess(16);
-    ASSERT_EQ(gsec_hkdf(GSEC_HMAC_SHA256, key.data(), key.size(),
-        zeros.data(), zeros.size(), label.data(), label.size(), guess.data(),
-        guess.size()), GSEC_OK);
-    seal_gcm(bad, guess, Bytes(32, 'F'));
-    accepted += open(bad.der(), in).result == GCERT_OK ? 1u : 0u;
+    unsigned char digest[32];
+    ASSERT_EQ(gsec_sha256(key.data(), key.size(), digest), GSEC_OK);
+    for (const Bytes & guess : {Bytes(16, 0), Bytes(digest, digest + 16),
+             Bytes(key.end() - 16, key.end())}) {
+      seal_gcm(bad, guess, Bytes(32, 'F'));
+      accepted += open(bad.der(), in).result == GCERT_OK ? 1u : 0u;
+    }
+    Bytes plain(key.size());
+    size_t plain_len = 1;
+    ASSERT_EQ(gsec_rsa_pkcs1_v15_decrypt(numbers.n.data(), numbers.n.size(),
+        numbers.e.data(), numbers.e.size(), numbers.d.data(), numbers.d.size(),
+        key.data(), key.size(), plain.data(), plain.size(), &plain_len),
+        GSEC_OK);
+    empty += plain_len == 0 ? 1u : 0u;
   }
   EXPECT_EQ(accepted, 0u);
+  EXPECT_GT(empty, 0u);
+  /* Content sealed under the holder's substitute is accepted, so the guesses
+   * above were refused for being wrong. */
+  seal_gcm(bad, numbers.implicit(key, 16), Bytes(32, 'F'));
+  EXPECT_EQ(open(bad.der(), in).result, GCERT_OK);
+}
+
+/* security's substitutes for one ciphertext at two lengths share their tail,
+ * and the sender chooses the length. A short key can be searched for, so none
+ * may be part of the substitute at another length. RC4 shows which key was
+ * used. */
+TEST(Envelope, ShortRsaV15SubstituteKeysAreNotTailsOfEachOther) {
+  Who rsa("rsa");
+  const Numbers numbers(rsa);
+  Node m = Node::parse(load("to-rc4.der"));
+  const Bytes sealed = content_of(m).value;
+  const auto under = [&sealed](const Bytes & key) {
+    Bytes out(sealed.size());
+    EXPECT_EQ(gsec_rc4(key.data(), key.size(), sealed.data(), sealed.size(),
+        out.data()), GSEC_OK);
+    return out;
+  };
+  for (size_t i = 0; i < 4; i++) {
+    Node bad = m;
+    Bytes & cipher = first_recipient(bad).kids.back().value;
+    cipher[3 + i * 11] ^= 0x10u;
+    const Bytes message = bad.der();
+    /* The longest substitute security gives for this key. */
+    const Bytes longest = numbers.implicit(cipher,
+        numbers.n.size() - (numbers.n[0] == 0 ? 12u : 11u));
+    for (size_t len : {5u, 8u, 15u, 16u, 24u}) {
+      GCERT_CmsDecryptInput in = rsa.input();
+      in.content_key_len = len;
+      const Opened once = open(message, in);
+      ASSERT_EQ(once.result, GCERT_OK) << i << " " << len;
+      EXPECT_EQ(open(message, in).content, once.content) << i << " " << len;
+      in.key = numbers.d_key.get();
+      EXPECT_EQ(open(message, in).content, once.content) << i << " " << len;
+      const Bytes theirs = numbers.implicit(cipher, len);
+      const Bytes longer = numbers.implicit(cipher, 32);
+      ASSERT_EQ(Bytes(longer.end() - len, longer.end()), theirs);
+      if (len < 16) {
+        EXPECT_NE(once.content, under(theirs)) << i << " " << len;
+        EXPECT_NE(once.content, under(Bytes(longest.end() - len,
+            longest.end()))) << i << " " << len;
+      } else {
+        EXPECT_EQ(once.content, under(theirs)) << i << " " << len;
+      }
+    }
+  }
 }
 
 /* With RC4 the substitute key shows: it is another for every ciphertext, the
@@ -957,22 +1054,7 @@ TEST(Envelope, TheRsaV15SubstituteKeyComesFromTheCiphertext) {
   Who rsa("rsa");
   const Node m = Node::parse(load("to-rc4.der"));
   std::vector<Bytes> seen = {load("message")};
-  /* PrivateKeyInfo's privateKey holds RSAPrivateKey; keep n, e and d. */
-  Bytes pk8(GCERT_PKCS8_DER_MAX);
-  size_t pk8_len = 0;
-  ASSERT_EQ(gcert_key_to_pkcs8(rsa.key, pk8.data(), pk8.size(), &pk8_len),
-      GCERT_OK);
-  pk8.resize(pk8_len);
-  Node info = Node::parse(pk8);
-  Node numbers = Node::parse(info.kids[2].value);
-  numbers.kids.resize(4);
-  info.kids[2].value = numbers.der();
-  const Bytes plain = info.der();
-  GCERT_Key * loaded = nullptr;
-  ASSERT_EQ(gcert_key_from_pkcs8(nullptr, plain.data(), plain.size(), &loaded),
-      GCERT_OK);
-  const std::unique_ptr<GCERT_Key, void (*)(GCERT_Key *)> d_key(loaded,
-      gcert_key_free);
+  const Numbers numbers(rsa);
   for (size_t i = 0; i < 8; i++) {
     Node bad = m;
     first_recipient(bad).kids.back().value[3 + i * 11] ^= 0x10u;
@@ -982,7 +1064,7 @@ TEST(Envelope, TheRsaV15SubstituteKeyComesFromTheCiphertext) {
     ASSERT_EQ(once.result, GCERT_OK) << i;
     /* The numbers without the CRT values are the same key. */
     GCERT_CmsDecryptInput d_only = rsa.input();
-    d_only.key = d_key.get();
+    d_only.key = numbers.d_key.get();
     EXPECT_EQ(open(message, d_only).content, once.content) << i;
     EXPECT_EQ(once.content, again.content) << i;
     for (const Bytes & other : seen) {

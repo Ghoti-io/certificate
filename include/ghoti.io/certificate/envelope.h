@@ -40,9 +40,9 @@
  * secret, whether the key was wrong, the recipient's encrypted key was altered,
  * a key would not unwrap, a tag did not match or the padding was bad, is
  * ::GCERT_ERR_MISMATCH with no output. RSA PKCS #1 v1.5 never reports a bad
- * padding: a content key of the expected length, derived from the private key
- * and the ciphertext, takes its place (implicit rejection), and the content
- * then fails as under any wrong key.
+ * padding: a content key of the expected length that only the key's holder can
+ * compute, the same every time for the same ciphertext, takes its place
+ * (implicit rejection), and the content then fails as under any wrong key.
  *
  * **What that cannot do for EnvelopedData.** Its content is encrypted in CBC or
  * with a stream cipher and nothing authenticates it. Whether a message

@@ -2146,13 +2146,25 @@ message's.
 of a private or shared key on, a failure is `GCERT_ERR_MISMATCH` with no
 output: a wrong key, an altered encrypted key, a key that does not unwrap, a
 tag that does not match and a bad content padding cannot be told apart. RSA
-PKCS #1 v1.5 has no padding failure to report at all. security's decryption of
-a known length keeps the caller's octets on a bad padding, so this library
-first fills them with a substitute (implicit rejection): HKDF, salted with the
-ciphertext, of a secret the key holds. The secret is HMAC-SHA-256 under
-SHA-256 of d, made when the key is loaded, so the substitute is the same every
-time and only the key's holder can compute it. It owes nothing to what the
-decryption produced. The CBC padding check
+PKCS #1 v1.5 has no padding failure to report at all: it is decrypted with
+security's implicit rejection for a known length
+(`gsec_rsa_pkcs1_v15_decrypt_implicit`), which gives the message when the
+padding is good and the length is the content key's, and otherwise a substitute
+made from d and the ciphertext, the same every time and computable only by the
+key's holder.
+
+security's substitutes for one ciphertext at two lengths share their last
+octets, and a real message shares nothing with either. The sender chooses the
+content algorithm, and with it the length. A key of fewer than 16 octets (DES,
+and the short keys of RC2 and RC4) can be found by search from decrypted
+content, or from which altered contents pass the padding check, so comparing two
+such results, or one with part of a longer key, would say whether the RSA padding
+was good. For those lengths the substitute is therefore HKDF-SHA256, with the
+length in its info, of security's substitute for the longest length the modulus
+allows (the modulus less 11 octets), and the message, if good, replaces it. That
+is a second private-key operation, done only for those lengths, which are
+public. Longer substitutes are used as security makes them: their shared tail
+could be seen only by finding a key of 128 bits or more. The CBC padding check
 is the constant-time one the PKCS #8 reader uses. The recipient is chosen from
 public values only, and at most one private-key operation is done for a call.
 `tests/unit/test_envelope.cpp` alters each of these and requires the same

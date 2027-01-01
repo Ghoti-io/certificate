@@ -61,11 +61,12 @@ GCERT_Result gcert_key_same_numbers(const GCERT_Key * key,
 
 /**
  * RSAES-PKCS1-v1_5 decryption to exactly @p msg_len octets, with implicit
- * rejection: a bad padding or another length gives ::GCERT_OK and a message
- * derived, by HKDF, from a secret made of the private key when it was loaded
- * and from the ciphertext, the same every time. All
- * @p msg_len octets are written. An RSA key only; ::GCERT_ERR_MISMATCH for
- * another, and for a ciphertext that is not the modulus's length.
+ * rejection: a bad padding or another length gives ::GCERT_OK and a substitute
+ * that only the key's holder can compute, the same every time for the same
+ * ciphertext and @p msg_len. Substitutes for one ciphertext at two lengths, one
+ * of them under 16 octets, are unrelated. All @p msg_len octets are written. An
+ * RSA key only; ::GCERT_ERR_MISMATCH for another, and for a ciphertext that is
+ * not the modulus's length.
  */
 GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
     const void * cipher, size_t cipher_len, void * msg, size_t msg_len);
