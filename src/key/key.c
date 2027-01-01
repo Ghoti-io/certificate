@@ -519,7 +519,8 @@ GCERT_Result gcert_key_from_pkcs8_view(const GCERT_Allocator * allocator,
           : v->kind == GCERT_PKCS8_BRAINPOOLP256R1 ? GCERT_X509_BRAINPOOLP256R1
           : v->kind == GCERT_PKCS8_BRAINPOOLP384R1 ? GCERT_X509_BRAINPOOLP384R1
           : GCERT_X509_BRAINPOOLP512R1);
-      if (v->scalar_len != c->width) {
+      /* Each kind above has a row, which -fanalyzer cannot see. */
+      if (c == NULL || v->scalar_len != c->width) {
         result = GCERT_ERR_CORRUPT;
         break;
       }
