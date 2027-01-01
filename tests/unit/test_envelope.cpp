@@ -52,6 +52,9 @@
 #include <ghoti.io/security/x25519.h>
 
 #include "../ber_build.h"
+extern "C" {
+#include "../../src/cms/envelope_int.h"
+}
 #include "../test_helpers.h"
 
 namespace {
@@ -1723,6 +1726,49 @@ TEST(Envelope, APasswordWrapThatIsWrongInsideIsAMismatch) {
   }
 }
 
+/* The count is the wrapped key's own octet, and the caller of the unwrap has
+ * room for GCERT_CMS_CEK_MAX. Each bound on it is reached here by a block that
+ * every other check passes, and at the unwrap itself, into more room than it
+ * is given elsewhere: a bound that is missing is then a wrong answer rather
+ * than an overrun, or a length that some later comparison hides. */
+TEST(Envelope, ThePasswordUnwrapBoundsItsCount) {
+  const Bytes kek(32, 0x27), iv(16, 0x13);
+  /* Wrap, as RFC 3211 2.3.1, a block of @p size with a count of @p count and
+   * the check octets right for it, and unwrap it. */
+  const auto unwrap = [&](size_t size, unsigned count, size_t * out_len) {
+    Bytes formatted(size, 0x5a), first(size), second(size);
+    formatted[0] = static_cast<unsigned char>(count);
+    for (size_t i = 0; i < 3; i++) {
+      formatted[1 + i] = static_cast<unsigned char>(~formatted[4 + i]);
+    }
+    EXPECT_EQ(gsec_aes_cbc_encrypt(kek.data(), kek.size(), iv.data(),
+        formatted.data(), size, first.data()), GSEC_OK);
+    EXPECT_EQ(gsec_aes_cbc_encrypt(kek.data(), kek.size(),
+        first.data() + size - 16u, first.data(), size, second.data()), GSEC_OK);
+    unsigned char out[512];
+    return gcert_cms_pwri_unwrap(kek.data(), kek.size(), 0, iv.data(),
+        second.data(), size, out, out_len);
+  };
+  size_t n = 0;
+  EXPECT_EQ(unwrap(144, GCERT_CMS_CEK_MAX, &n), GCERT_OK);
+  EXPECT_EQ(n, GCERT_CMS_CEK_MAX);
+  EXPECT_EQ(unwrap(32, 28, &n), GCERT_OK);
+  EXPECT_EQ(n, 28u);
+  /* Over the most, though the block holds that many. */
+  const struct {
+    size_t size;
+    unsigned count;
+  } over[] = {{144, 129}, {272, 129}, {272, 200}, {272, 255}};
+  for (const auto & c : over) {
+    EXPECT_EQ(unwrap(c.size, c.count, &n), GCERT_ERR_MISMATCH)
+        << c.size << " " << c.count;
+  }
+  /* Past the end of the block, though not over the most. */
+  for (unsigned count : {29u, 32u, 128u}) {
+    EXPECT_EQ(unwrap(32, count, &n), GCERT_ERR_MISMATCH) << count;
+  }
+}
+
 TEST(Envelope, RefusesToBuildAPasswordRecipientThatIsWrong) {
   const std::string password = "pw";
   const Bytes content(4, 2);
@@ -1819,7 +1865,7 @@ TEST(Envelope, ChaCha20Poly1305IsWhatRfc8103Says) {
       v.d->encrypted_content_len, plain.data(), v.d->mac), GSEC_OK);
   EXPECT_EQ(plain, content);
   EXPECT_EQ(open(m, kek_input(kek)).content, content);
-  /* A tag, a nonce, the content or an attribute changed. */
+  /* A tag, a nonce or the content changed. */
   const size_t spots[] = {
       offset_of(m, v.d->mac, v.d->mac_len),
       offset_of(m, v.d->content_algorithm.parameters, 14) + 2u,
@@ -1829,6 +1875,19 @@ TEST(Envelope, ChaCha20Poly1305IsWhatRfc8103Says) {
     bad[at] ^= 1u;
     EXPECT_EQ(open(bad, kek_input(kek)).result, GCERT_ERR_MISMATCH) << at;
   }
+  /* An authenticated attribute changed. The content type it names is the
+   * message's too, and the two must agree before anything is decrypted, so
+   * both are changed alike: only the tag can then tell. */
+  Bytes both = m;
+  size_t changed = 0;
+  for (size_t at = 0; at + type.size() <= both.size(); at++) {
+    if (std::equal(type.begin(), type.end(), both.begin() + at)) {
+      both[at + type.size() - 1u] ^= 1u;
+      changed++;
+    }
+  }
+  ASSERT_EQ(changed, 2u);
+  EXPECT_EQ(open(both, kek_input(kek)).result, GCERT_ERR_MISMATCH);
   /* A nonce of another length is not one. */
   Bytes bad = m;
   bad[offset_of(m, v.d->content_algorithm.parameters, 14)] = 0x05;
