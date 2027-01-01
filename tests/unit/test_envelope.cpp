@@ -434,6 +434,87 @@ TEST(Envelope, ARecipientKeyDeclaringUnusedBitsIsRefused) {
 
 /* The identifiers RFC 5753, RFC 5639 and RFC 8418 give for what is written,
  * and the failures that belong to key agreement alone. */
+/* The DER in @p der with every value that is @p was replaced by @p is, and the
+ * lengths around it written again. @p changed counts them. */
+Bytes rewritten(const Bytes & der, const Bytes & was, const Bytes & is,
+    size_t * changed) {
+  Bytes out;
+  size_t at = 0;
+  while (at < der.size()) {
+    size_t head = 2;
+    size_t length = der[at + 1];
+    if (length >= 0x80u) {
+      const size_t digits = length & 0x7fu;
+      length = 0;
+      for (size_t i = 0; i < digits; i++) {
+        length = (length << 8) | der[at + 2 + i];
+      }
+      head += digits;
+    }
+    const Bytes whole(der.begin() + at, der.begin() + at + head + length);
+    const Bytes value(whole.begin() + head, whole.end());
+    Bytes next = whole;
+    if (whole == was) {
+      next = is;
+      (*changed)++;
+    } else if ((der[at] & 0x20u) != 0) {
+      next = tlv(der[at], rewritten(value, was, is, changed));
+    }
+    out.insert(out.end(), next.begin(), next.end());
+    at += head + length;
+  }
+  return out;
+}
+
+/* RFC 5753 7.1.2: the originator's parameters are absent, NULL, or the
+ * recipient's curve, and no other. */
+TEST(Envelope, TheOriginatorsParametersNameTheRecipientsCurve) {
+  const Bytes kEcPublicKey = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
+  const Bytes p256 = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
+  const Bytes p384 = {0x2b, 0x81, 0x04, 0x00, 0x22};
+  const Bytes p521 = {0x2b, 0x81, 0x04, 0x00, 0x23};
+  const Bytes bp256 = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07};
+  const Bytes bp384 = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0b};
+  const Bytes bp512 = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0d};
+  const Bytes x25519 = {0x2b, 0x65, 0x6e};
+  const struct {
+    const char * name;
+    const Bytes * curve;
+  } own[] = {{"p256", &p256}, {"p384", &p384}, {"p521", &p521},
+      {"bp256", &bp256}, {"bp384", &bp384}, {"bp512", &bp512}};
+  const Bytes content(20, 0x44);
+  for (const auto & c : own) {
+    Who who(c.name);
+    const Bytes m = build(content, GCERT_CMS_AES_128_CBC, {who.to()});
+    const auto algorithm = [&](const Bytes & parameters) {
+      return tlv(0x30, cat({tlv(0x06, kEcPublicKey), parameters}));
+    };
+    const Bytes written = algorithm(tlv(0x06, *c.curve));
+    const auto with = [&](const Bytes & parameters) {
+      size_t changed = 0;
+      const Bytes out =
+          rewritten(m, written, algorithm(parameters), &changed);
+      EXPECT_EQ(changed, 1u) << c.name;
+      return open(out, who.input());
+    };
+    EXPECT_EQ(with(tlv(0x06, *c.curve)).content, content) << c.name;
+    EXPECT_EQ(with(Bytes()).content, content) << c.name;
+    EXPECT_EQ(with(Bytes{0x05, 0x00}).content, content) << c.name;
+    for (const auto & other : own) {
+      if (other.curve != c.curve) {
+        EXPECT_EQ(with(tlv(0x06, *other.curve)).result, GCERT_ERR_MISMATCH)
+            << c.name << " given " << other.name;
+      }
+    }
+    /* A curve agreed on otherwise and no curve at all are not this one's; a
+     * curve spelled out, or anything else, is not a parameter here. */
+    EXPECT_EQ(with(tlv(0x06, x25519)).result, GCERT_ERR_MISMATCH) << c.name;
+    EXPECT_EQ(with(tlv(0x06, kEcPublicKey)).result, GCERT_ERR_MISMATCH);
+    EXPECT_EQ(with(Bytes{0x30, 0x00}).result, GCERT_ERR_CORRUPT) << c.name;
+    EXPECT_EQ(with(Bytes{0x02, 0x01, 0x01}).result, GCERT_ERR_CORRUPT);
+  }
+}
+
 TEST(Envelope, KeyAgreementOnBrainpoolAndMontgomeryCurves) {
   const Bytes content(48, 0x3c);
   /* dhSinglePass-stdDH-sha256kdf, -sha384kdf and -sha512kdf. */

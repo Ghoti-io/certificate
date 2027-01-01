@@ -50,6 +50,9 @@
 
 #define RSA_CIPHER_MAX 512u
 
+/* The universal tag of NULL. */
+#define DER_NULL 5u
+
 /* What the content cipher and its parameters come to. */
 typedef struct {
   const GCERT_CmsCipherInfo * info;
@@ -593,6 +596,33 @@ static GCERT_Result key_transport(const GCERT_Key * key,
   return result;
 }
 
+/* RFC 5753 7.1.2: the parameters of the originator's id-ecPublicKey are
+ * absent, or name the recipient's curve; NULL is the older form (3.1.1).
+ * Another curve is a message that is not this key's; anything else is not a
+ * message at all. */
+static GCERT_Result originator_curve(const GCERT_CmsAlgorithm * algorithm,
+    const GCERT_Key * key) {
+  const GCERT_CmsCurve * curve;
+  GCERT_Der v;
+
+  if (algorithm->parameters == NULL) {
+    return GCERT_OK;
+  }
+  if (gcert_der_tlv(algorithm->parameters, algorithm->parameters_len, &v) !=
+      GCERT_OK) {
+    return GCERT_ERR_CORRUPT;
+  }
+  if (gcert_der_is(&v, GCERT_DER_UNIVERSAL, 0, DER_NULL)) {
+    return v.value_len == 0 ? GCERT_OK : GCERT_ERR_CORRUPT;
+  }
+  if (!gcert_der_is(&v, GCERT_DER_UNIVERSAL, 0, OID)) {
+    return GCERT_ERR_CORRUPT; /* a curve spelled out rather than named */
+  }
+  curve = gcert_cms_env_curve(v.value, v.value_len);
+  return curve != NULL && curve->kind == gcert_key_kind(key)
+      ? GCERT_OK : GCERT_ERR_MISMATCH;
+}
+
 static GCERT_Result key_agreement(const GCERT_Allocator * a,
     const GCERT_CmsDecryptInput * input, const Private * private_key,
     const GCERT_CmsRecipient * r, unsigned char * cek, size_t * cek_len) {
@@ -621,6 +651,10 @@ static GCERT_Result key_agreement(const GCERT_Allocator * a,
     z_len = private_key->curve->width;
     result = made == GSEC_OK ? GCERT_OK : GCERT_ERR_MISMATCH;
   } else {
+    result = originator_curve(&r->originator_algorithm, input->key);
+    if (result != GCERT_OK) {
+      return result;
+    }
     if (r->originator_key_len == 0) {
       return GCERT_ERR_CORRUPT;
     }

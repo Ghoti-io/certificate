@@ -2210,6 +2210,11 @@ ML-KEM key generation from a seed, which security does not offer, and is
 expanded one; only the half of the seed that the expanded key repeats is
 compared.
 
+**The originator's curve.** The parameters of an elliptic-curve originator key
+are absent, NULL as older senders wrote them, or the named curve, which must be
+the recipient's (RFC 5753 7.1.2); another curve is `GCERT_ERR_MISMATCH`, and
+anything that is neither NULL nor a name is `GCERT_ERR_CORRUPT`.
+
 **Not done.** An originator
 named by certificate (static-static ECDH) is not opened. AES-CCM content
 (RFC 5084) is `GCERT_ERR_UNSUPPORTED`, security having no CCM, and writing a
