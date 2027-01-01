@@ -193,7 +193,7 @@ static GCERT_Result parse_spki(const GCERT_Der * spki, GCERT_X509 * out) {
     if (result != GCERT_OK || left != 0) {
       return GCERT_ERR_CORRUPT;
     }
-    result = gcert_der_bit_payload(&field, &bits, &bits_len);
+    result = gcert_der_octet_payload(&field, &bits, &bits_len);
     if (result != GCERT_OK) {
       return result;
     }
@@ -979,7 +979,7 @@ GCERT_Result gcert_x509_parse(const void * der, size_t len, GCERT_X509 * out) {
   if (result != GCERT_OK || left != 0) {
     return GCERT_ERR_CORRUPT;
   }
-  result = gcert_der_signature_payload(&sig, &bits, &bits_len);
+  result = gcert_der_octet_payload(&sig, &bits, &bits_len);
   if (result != GCERT_OK) {
     return result;
   }

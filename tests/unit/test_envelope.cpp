@@ -377,6 +377,42 @@ TEST(Envelope, ManyRecipientsAndHowOneIsPicked) {
   EXPECT_EQ(open(m, in).result, GCERT_ERR_FORMAT);
 }
 
+/* A recipient's certificate is read for its key, which is whole octets. Its
+ * signature is not checked here, so the key's last bit can be cleared to leave
+ * one unused bit well-formed DER. */
+TEST(Envelope, ARecipientKeyDeclaringUnusedBitsIsRefused) {
+  Who x("x25519");
+  Bytes cert = x.cert;
+  /* An X25519 SubjectPublicKeyInfo, up to and with the unused-bits octet. */
+  const unsigned char head[] = {0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b,
+      0x65, 0x6e, 0x03, 0x21, 0x00};
+  auto at = std::search(cert.begin(), cert.end(), std::begin(head),
+      std::end(head));
+  ASSERT_NE(at, cert.end());
+  unsigned char * key = &*at + sizeof head;
+  key[31] &= 0xfeu;
+  const Bytes content(16, 0x5a);
+  GCERT_CmsNewRecipient r = x.to();
+  r.certificate = cert.data();
+  const Bytes m = build(content, GCERT_CMS_AES_128_CBC, {r});
+  GCERT_CmsDecryptInput in = x.input();
+  in.certificate = cert.data();
+  key[-1] = 1;
+
+  GCERT_CmsNewEnvelope n;
+  std::memset(&n, 0, sizeof n);
+  n.content = content.data();
+  n.content_len = content.size();
+  n.cipher = GCERT_CMS_AES_128_CBC;
+  n.recipients = &r;
+  n.recipient_count = 1;
+  unsigned char * out = nullptr;
+  size_t len = 0;
+  EXPECT_EQ(gcert_cms_encrypt(nullptr, &n, &out, &len), GCERT_ERR_CORRUPT);
+  gcert_cms_encoding_free(nullptr, out);
+  EXPECT_EQ(open(m, in).result, GCERT_ERR_CORRUPT);
+}
+
 /* Every failure that depends on a secret is one result with nothing given. */
 TEST(Envelope, FailuresThatDependOnASecretAreOneResult) {
   const Bytes content(64, 0x66);

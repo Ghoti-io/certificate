@@ -9,6 +9,7 @@
 #include "test_helpers.h"
 #include "pki.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -256,6 +257,26 @@ TEST(X509, ASignatureDeclaringUnusedBitsIsRefused) {
   ASSERT_EQ(der[der.size() - 65u], 0u);
   der[der.size() - 65u] = 1;
   EXPECT_EQ(gcert_x509_parse(der.data(), der.size(), &parsed), GCERT_ERR_CORRUPT);
+}
+
+/* A public key is whole octets too. The key's last bit is cleared first, so
+ * that one unused bit is well-formed DER over it; parsing does not check the
+ * signature that the edit breaks. */
+TEST(X509, ASubjectPublicKeyDeclaringUnusedBitsIsRefused) {
+  std::vector<unsigned char> der = pki::issue(pki::Spec{});
+  /* An Ed25519 SubjectPublicKeyInfo, up to and with the unused-bits octet. */
+  const unsigned char head[] = {0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b,
+      0x65, 0x70, 0x03, 0x21, 0x00};
+  auto at = std::search(der.begin(), der.end(), std::begin(head),
+      std::end(head));
+  ASSERT_NE(at, der.end());
+  unsigned char * key = &*at + sizeof head;
+  key[31] &= 0xfeu;
+  GCERT_X509 parsed;
+  ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &parsed), GCERT_OK);
+  key[-1] = 1;
+  EXPECT_EQ(gcert_x509_parse(der.data(), der.size(), &parsed),
+      GCERT_ERR_CORRUPT);
 }
 
 /* An Ed25519 signature is 64 bytes. A certificate whose signatureValue is any

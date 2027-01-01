@@ -68,12 +68,12 @@ GCERT_Result gcert_der_bit_payload(const GCERT_Der * v, const unsigned char ** b
     size_t * bits_len);
 
 /**
- * The octets of the BIT STRING that carries a signature: every algorithm read
- * here defines its signature as whole octets, so one that declares unused bits
- * is ::GCERT_ERR_CORRUPT, even when those bits are zero and the BIT STRING is
- * well-formed DER.
+ * The octets of a BIT STRING that carries a signature or a public key: every
+ * algorithm read here defines both as whole octets, so one that declares unused
+ * bits is ::GCERT_ERR_CORRUPT, even when those bits are zero and the BIT STRING
+ * is well-formed DER.
  */
-GCERT_Result gcert_der_signature_payload(const GCERT_Der * v,
+GCERT_Result gcert_der_octet_payload(const GCERT_Der * v,
     const unsigned char ** sig, size_t * sig_len);
 
 GCERT_Result gcert_der_oid_ok(const GCERT_Der * v);

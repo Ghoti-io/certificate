@@ -549,7 +549,7 @@ GCERT_Result gcert_cms_env_cert(const void * der, size_t len,
   n = v.value_len;
   if (gcert_der_next(&q, &n, &algorithm) != GCERT_OK ||
       !der_is(&algorithm, 16, 1) || gcert_der_next(&q, &n, &item) != GCERT_OK ||
-      gcert_der_bit_payload(&item, &out->key, &out->key_len) != GCERT_OK) {
+      gcert_der_octet_payload(&item, &out->key, &out->key_len) != GCERT_OK) {
     return GCERT_ERR_CORRUPT;
   }
   q = algorithm.value;
