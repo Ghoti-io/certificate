@@ -450,7 +450,7 @@ GCERT_Result gcert_ocsp_parse(const void * der, size_t len, GCERT_Ocsp * out) {
   if (result != GCERT_OK) {
     return result;
   }
-  result = gcert_der_bit_payload(&sig, &bits, &bits_len);
+  result = gcert_der_signature_payload(&sig, &bits, &bits_len);
   if (result != GCERT_OK) {
     return result;
   }

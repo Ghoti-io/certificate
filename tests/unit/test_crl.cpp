@@ -522,6 +522,26 @@ const Bytes kUnknownOid{0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x01};
 
 }  // namespace
 
+/* As for a certificate: one unused bit over a signature that ends in a 0 bit
+ * is well-formed DER, and is not a signature. */
+TEST(CrlParse, ASignatureDeclaringUnusedBitsIsRefused) {
+  Bytes der;
+  for (unsigned serial = 1; serial < 64; serial++) {
+    der = list_with_entries(pki::tlv(0x30,
+        pki::cat({crlb::integer(serial), this_update()})));
+    if ((der.back() & 1u) == 0) {
+      break;
+    }
+  }
+  ASSERT_EQ(der.back() & 1u, 0u);
+  GCERT_Crl crl;
+  ASSERT_EQ(gcert_crl_parse(der.data(), der.size(), nullptr, &crl), GCERT_OK);
+  ASSERT_EQ(der[der.size() - 65u], 0u);
+  der[der.size() - 65u] = 1;
+  EXPECT_EQ(gcert_crl_parse(der.data(), der.size(), nullptr, &crl),
+      GCERT_ERR_CORRUPT);
+}
+
 TEST(CrlParse, Arguments) {
   Bytes der = crlb::build(ca_list());
   GCERT_Crl crl;

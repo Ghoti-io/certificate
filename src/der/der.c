@@ -291,6 +291,15 @@ GCERT_Result gcert_der_bit_payload(const GCERT_Der * v, const unsigned char ** b
   return GCERT_OK;
 }
 
+GCERT_Result gcert_der_signature_payload(const GCERT_Der * v,
+    const unsigned char ** sig, size_t * sig_len) {
+  GCERT_Result result = gcert_der_bit_payload(v, sig, sig_len);
+  if (result != GCERT_OK) {
+    return result;
+  }
+  return v->value[0] != 0 ? GCERT_ERR_CORRUPT : GCERT_OK;
+}
+
 GCERT_Result gcert_der_oid_ok(const GCERT_Der * v) {
   size_t i;
 

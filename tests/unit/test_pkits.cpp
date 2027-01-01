@@ -272,10 +272,12 @@ const std::vector<CrlRow> & crl_rows() {
         "InvalidRevokedEETest3EE.crt",
         {"GoodCACRL.crl", "TrustAnchorRootCRL.crl"},
         {}, "revoked 2"},
+    /* PKITS made this CRL's signature bad in part by declaring one unused bit
+     * in its BIT STRING, so it is refused before it is verified. */
     {"4.4.4", false, {"BadCRLSignatureCACert.crt"},
         "InvalidBadCRLSignatureTest4EE.crt",
         {"BadCRLSignatureCACRL.crl", "TrustAnchorRootCRL.crl"},
-        {}, "unusable bad-signature 2"},
+        {}, "parse BadCRLSignatureCACRL.crl Corrupt input"},
     {"4.4.5", false, {"BadCRLIssuerNameCACert.crt"},
         "InvalidBadCRLIssuerNameTest5EE.crt",
         {"BadCRLIssuerNameCACRL.crl", "TrustAnchorRootCRL.crl"},

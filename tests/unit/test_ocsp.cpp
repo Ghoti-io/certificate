@@ -227,6 +227,32 @@ TEST(Ocsp, ArgumentsAreChecked) {
   EXPECT_EQ(gcert_ocsp_signed_by(nullptr, &ca), GCERT_ERR_INVALID);
 }
 
+/* A signature is whole octets. One unused bit over a signature that ends in a
+ * 0 bit is well-formed DER of the same bytes, and is refused. */
+TEST(Ocsp, ASignatureDeclaringUnusedBitsIsRefused) {
+  ocspb::Response r;
+  r.responder_id = ocspb::by_name(pki::name("ca"));
+  ocspb::Single s;
+  s.name_hash = pki::Bytes(20, 0x11);
+  s.key_hash = pki::Bytes(20, 0x22);
+  s.serial = pki::Bytes{0x01};
+  r.singles = {s};
+  pki::Bytes der;
+  for (int tries = 0; tries < 64; tries++, r.produced_at--) {
+    der = ocspb::build(r);
+    if ((der.back() & 1u) == 0) {
+      break;
+    }
+  }
+  ASSERT_EQ(der.back() & 1u, 0u);
+  GCERT_Ocsp ocsp;
+  ASSERT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_OK);
+  /* No `certs`, so the signature's 64 octets end the response. */
+  ASSERT_EQ(der[der.size() - 65u], 0u);
+  der[der.size() - 65u] = 1;
+  EXPECT_EQ(gcert_ocsp_parse(der.data(), der.size(), &ocsp), GCERT_ERR_CORRUPT);
+}
+
 TEST(Ocsp, TruncationIsRefused) {
   auto base = load("leaf.ocsp");
   for (size_t n = 1; n < base.size(); n += 11) {

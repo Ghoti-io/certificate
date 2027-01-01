@@ -7,6 +7,7 @@
  */
 
 #include "test_helpers.h"
+#include "pki.h"
 
 #include <cstdint>
 #include <cstring>
@@ -234,6 +235,27 @@ TEST(X509, ARootWhoseHashIsNotItsCurvesVerifies) {
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+/* A signature is whole octets. Each certificate here has a signature whose
+ * last bit is 0, so declaring one unused bit leaves a well-formed DER BIT
+ * STRING of the same bytes, which would verify if it were read. */
+TEST(X509, ASignatureDeclaringUnusedBitsIsRefused) {
+  pki::Spec spec;
+  std::vector<unsigned char> der;
+  for (spec.serial = 1; spec.serial < 64; spec.serial++) {
+    der = pki::issue(spec);
+    if ((der.back() & 1u) == 0) {
+      break;
+    }
+  }
+  ASSERT_EQ(der.back() & 1u, 0u);
+  GCERT_X509 parsed;
+  ASSERT_EQ(gcert_x509_parse(der.data(), der.size(), &parsed), GCERT_OK);
+  /* The unused-bits octet comes before the 64 of an Ed25519 signature. */
+  ASSERT_EQ(der[der.size() - 65u], 0u);
+  der[der.size() - 65u] = 1;
+  EXPECT_EQ(gcert_x509_parse(der.data(), der.size(), &parsed), GCERT_ERR_CORRUPT);
 }
 
 /* An Ed25519 signature is 64 bytes. A certificate whose signatureValue is any

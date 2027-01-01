@@ -519,7 +519,7 @@ GCERT_Result gcert_crl_parse(const void * der, size_t len, const GCERT_Limits * 
           !gcert_der_eq(outer_alg, alg.total_len, inner_alg, inner_alg_len))) {
     return result != GCERT_OK ? result : GCERT_ERR_CORRUPT;
   }
-  result = gcert_der_bit_payload(&sig, &bits, &bits_len);
+  result = gcert_der_signature_payload(&sig, &bits, &bits_len);
   if (result != GCERT_OK) {
     return result;
   }
