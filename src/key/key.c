@@ -40,7 +40,6 @@
 #include <ghoti.io/security/ecdsa_brainpoolp256r1.h>
 #include <ghoti.io/security/ecdsa_brainpoolp384r1.h>
 #include <ghoti.io/security/ecdsa_brainpoolp512r1.h>
-#include <ghoti.io/security/hkdf.h>
 #include <ghoti.io/security/random.h>
 #include <ghoti.io/security/rsa.h>
 #include <ghoti.io/security/secret.h>
@@ -1596,51 +1595,9 @@ GCERT_Result gcert_x509_verify_signature_tls12(const GCERT_X509 * cert,
   return verify_by(cert, scheme, 1, msg, msg_len, sig, sig_len);
 }
 
-/* Content keys shorter than this, in octets, can be searched for: DES and
- * the short keys of RC2 and RC4. */
-#define RSA_V15_SHORT_KEY 16u
-
-static GSEC_Result v15_implicit(const GCERT_Key * key, const void * cipher,
-    size_t cipher_len, void * msg, size_t msg_len) {
-  return key->rsa != NULL
-      ? gsec_rsa_private_key_pkcs1_v15_decrypt_implicit(key->rsa, cipher,
-            cipher_len, msg, msg_len)
-      : gsec_rsa_pkcs1_v15_decrypt_implicit(key->n, key->n_len, key->e,
-            key->e_len, key->d, key->d_len, cipher, cipher_len, msg, msg_len);
-}
-
-/* security's substitutes for one ciphertext at two lengths share their last
- * octets, and a real message shares nothing with either. The sender chooses the
- * content algorithm and so the length, and a short key can be found from what
- * it decrypted, or from which altered contents have good padding: two of them
- * compared would say whether the RSA padding was good. So a short key's
- * substitute is derived again, for its own length, from the substitute of the
- * longest length the modulus allows, which nothing else here ever returns. */
-static GSEC_Result v15_implicit_short(const GCERT_Key * key,
-    const void * cipher, size_t cipher_len, unsigned char * msg,
-    size_t msg_len) {
-  unsigned char info[] = "gcert v1.5 short key\0";
-  unsigned char seed[RSA_MAX];
-  size_t seed_len = key->n_len - 11u;
-  GSEC_Result made = v15_implicit(key, cipher, cipher_len, seed, seed_len);
-
-  if (made == GSEC_OK) {
-    info[sizeof info - 1u] = (unsigned char)msg_len;
-    made = gsec_hkdf(GSEC_HMAC_SHA256, NULL, 0, seed, seed_len, info,
-        sizeof info, msg, msg_len);
-  }
-  /* The message, if its padding is good and its length is this one. */
-  if (made == GSEC_OK && key->rsa != NULL) {
-    made = gsec_rsa_private_key_pkcs1_v15_decrypt_fixed(key->rsa, cipher,
-        cipher_len, msg, msg_len);
-  } else if (made == GSEC_OK) {
-    made = gsec_rsa_pkcs1_v15_decrypt_fixed(key->n, key->n_len, key->e,
-        key->e_len, key->d, key->d_len, cipher, cipher_len, msg, msg_len);
-  }
-  (void)gsec_wipe(seed, sizeof seed);
-  return made;
-}
-
+/* security's substitute for a bad padding is bound to the length asked for,
+ * which the sender chooses with the content algorithm: substitutes for one
+ * ciphertext at two lengths are unrelated. */
 GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
     const void * cipher, size_t cipher_len, void * msg, size_t msg_len) {
   GSEC_Result made;
@@ -1648,9 +1605,11 @@ GCERT_Result gcert_key_rsa_decrypt_v15(const GCERT_Key * key,
   if (key->kind != GCERT_X509_RSA) {
     return GCERT_ERR_MISMATCH;
   }
-  made = msg_len < RSA_V15_SHORT_KEY
-      ? v15_implicit_short(key, cipher, cipher_len, msg, msg_len)
-      : v15_implicit(key, cipher, cipher_len, msg, msg_len);
+  made = key->rsa != NULL
+      ? gsec_rsa_private_key_pkcs1_v15_decrypt_implicit(key->rsa, cipher,
+            cipher_len, msg, msg_len)
+      : gsec_rsa_pkcs1_v15_decrypt_implicit(key->n, key->n_len, key->e,
+            key->e_len, key->d, key->d_len, cipher, cipher_len, msg, msg_len);
   /* A ciphertext or a content key that does not fit the modulus is a public
    * fact about the message. */
   return made == GSEC_ERR_INVALID || made == GSEC_ERR_LIMIT

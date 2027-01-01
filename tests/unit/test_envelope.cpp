@@ -944,16 +944,38 @@ struct Numbers {
         &loaded), GCERT_OK);
     d_key.reset(loaded);
   }
-  /* What security makes of a ciphertext for a key of this length: for an
-   * altered one, the substitute that the key's holder computes. */
-  Bytes implicit(const Bytes & cipher, size_t len) const {
-    Bytes out(len);
-    EXPECT_EQ(gsec_rsa_pkcs1_v15_decrypt_implicit(n.data(), n.size(),
-        e.data(), e.size(), d.data(), d.size(), cipher.data(), cipher.size(),
-        out.data(), out.size()), GSEC_OK);
-    return out;
-  }
 };
+
+/* The content key that stands for a bad padding, written again here from its
+ * definition: the key derivation key of draft-irtf-cfrg-rsa-guidance (HMAC,
+ * under the SHA-256 of d at the modulus's length, of the ciphertext), expanded
+ * to @p len octets by its PRF under the label security uses for a known
+ * length. */
+Bytes substitute_of(const Numbers & numbers, const Bytes & cipher, size_t len) {
+  Bytes d = numbers.d;
+  while (d.size() > cipher.size() && d[0] == 0) {
+    d.erase(d.begin());
+  }
+  d.insert(d.begin(), cipher.size() - d.size(), 0);
+  unsigned char hash[32];
+  unsigned char kdk[32];
+  EXPECT_EQ(gsec_sha256(d.data(), d.size(), hash), GSEC_OK);
+  EXPECT_EQ(gsec_hmac(GSEC_HMAC_SHA256, hash, sizeof hash, cipher.data(),
+      cipher.size(), kdk), GSEC_OK);
+  Bytes out;
+  for (unsigned i = 0; out.size() < len; i++) {
+    const Bytes in = {static_cast<unsigned char>(i >> 8),
+        static_cast<unsigned char>(i), 'f', 'i', 'x', 'e', 'd', ' ', 'l', 'e',
+        'n', 'g', 't', 'h', static_cast<unsigned char>((len * 8u) >> 8),
+        static_cast<unsigned char>(len * 8u)};
+    unsigned char block[32];
+    EXPECT_EQ(gsec_hmac(GSEC_HMAC_SHA256, kdk, sizeof kdk, in.data(),
+        in.size(), block), GSEC_OK);
+    out.insert(out.end(), block, block + sizeof block);
+  }
+  out.resize(len);
+  return out;
+}
 
 /* The substitute must hang on a secret for every ciphertext. Here the sender
  * seals content under keys it can make without one: zeros, which a buffer
@@ -999,51 +1021,35 @@ TEST(Envelope, NoAlteredRsaV15KeyAcceptsForgedContent) {
   EXPECT_GT(empty, 0u);
   /* Content sealed under the holder's substitute is accepted, so the guesses
    * above were refused for being wrong. */
-  seal_gcm(bad, numbers.implicit(key, 16), Bytes(32, 'F'));
+  seal_gcm(bad, substitute_of(numbers, key, 16), Bytes(32, 'F'));
   EXPECT_EQ(open(bad.der(), in).result, GCERT_OK);
 }
 
-/* security's substitutes for one ciphertext at two lengths share their tail,
- * and the sender chooses the length. A short key can be searched for, so none
- * may be part of the substitute at another length. RC4 shows which key was
- * used. */
-TEST(Envelope, ShortRsaV15SubstituteKeysAreNotTailsOfEachOther) {
+/* The sender chooses the content key's length, so the substitute has to
+ * depend on it: here it is pinned, octet for octet, at short lengths and at 16
+ * and more. RC4 shows which key was used. */
+TEST(Envelope, TheRsaV15SubstituteKeyIsBoundToItsLength) {
   Who rsa("rsa");
   const Numbers numbers(rsa);
   Node m = Node::parse(load("to-rc4.der"));
   const Bytes sealed = content_of(m).value;
-  const auto under = [&sealed](const Bytes & key) {
-    Bytes out(sealed.size());
-    EXPECT_EQ(gsec_rc4(key.data(), key.size(), sealed.data(), sealed.size(),
-        out.data()), GSEC_OK);
-    return out;
-  };
   for (size_t i = 0; i < 4; i++) {
     Node bad = m;
     Bytes & cipher = first_recipient(bad).kids.back().value;
     cipher[3 + i * 11] ^= 0x10u;
     const Bytes message = bad.der();
-    /* The longest substitute security gives for this key. */
-    const Bytes longest = numbers.implicit(cipher,
-        numbers.n.size() - (numbers.n[0] == 0 ? 12u : 11u));
-    for (size_t len : {5u, 8u, 15u, 16u, 24u}) {
+    for (size_t len : {5u, 8u, 15u, 16u, 24u, 32u, 40u}) {
+      const Bytes key = substitute_of(numbers, cipher, len);
+      Bytes want(sealed.size());
+      ASSERT_EQ(gsec_rc4(key.data(), key.size(), sealed.data(), sealed.size(),
+          want.data()), GSEC_OK);
       GCERT_CmsDecryptInput in = rsa.input();
       in.content_key_len = len;
-      const Opened once = open(message, in);
-      ASSERT_EQ(once.result, GCERT_OK) << i << " " << len;
-      EXPECT_EQ(open(message, in).content, once.content) << i << " " << len;
+      const Opened opened = open(message, in);
+      ASSERT_EQ(opened.result, GCERT_OK) << i << " " << len;
+      EXPECT_EQ(opened.content, want) << i << " " << len;
       in.key = numbers.d_key.get();
-      EXPECT_EQ(open(message, in).content, once.content) << i << " " << len;
-      const Bytes theirs = numbers.implicit(cipher, len);
-      const Bytes longer = numbers.implicit(cipher, 32);
-      ASSERT_EQ(Bytes(longer.end() - len, longer.end()), theirs);
-      if (len < 16) {
-        EXPECT_NE(once.content, under(theirs)) << i << " " << len;
-        EXPECT_NE(once.content, under(Bytes(longest.end() - len,
-            longest.end()))) << i << " " << len;
-      } else {
-        EXPECT_EQ(once.content, under(theirs)) << i << " " << len;
-      }
+      EXPECT_EQ(open(message, in).content, want) << i << " " << len;
     }
   }
 }
