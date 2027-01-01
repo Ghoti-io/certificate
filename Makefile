@@ -734,7 +734,7 @@ check-depfiles: ## Fail if an object tree does not track its header dependencies
 #
 # `make analyze` is the slower sweep, GCC's -fanalyzer over the same sources.
 # It is not in TEST_GATES because it takes minutes rather than seconds.
-check-analyzer: ## Fail if cppcheck reports anything, or stops reporting a plant
+check-analyzer: $(LIBVER_GEN) ## Fail if cppcheck reports anything, or stops reporting a plant
 	@if ! command -v cppcheck >/dev/null 2>&1; then \
 		printf 'check-analyzer: no cppcheck, static analysis is not gated\n' >&2; \
 		exit 0; \
@@ -756,7 +756,7 @@ check-analyzer: ## Fail if cppcheck reports anything, or stops reporting a plant
 	fi; \
 	printf 'check-analyzer: cppcheck is clean, and still reports the plant\n'
 
-analyze: ## GCC's -fanalyzer over src/, slower than check-analyzer
+analyze: $(LIBVER_GEN) ## GCC's -fanalyzer over src/, slower than check-analyzer
 	@status=0; \
 	for f in $(SOURCES); do \
 		out=$$($(CC) -fanalyzer $(LIB_CFLAGS) $(INCLUDE) -c $$f -o /dev/null 2>&1); \
