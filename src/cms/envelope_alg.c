@@ -36,6 +36,7 @@
 
 #include <ghoti.io/security/aes.h>
 #include <ghoti.io/security/aes_cbc.h>
+#include <ghoti.io/security/aes_ccm.h>
 #include <ghoti.io/security/chacha20_poly1305.h>
 #include <ghoti.io/security/des.h>
 #include <ghoti.io/security/ecdh_brainpoolp256r1.h>
@@ -67,6 +68,13 @@ static const unsigned char kAes192Gcm[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x1a};
 static const unsigned char kAes256Gcm[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2e};
+/* id-aes*-CCM (RFC 5084). */
+static const unsigned char kAes128Ccm[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x07};
+static const unsigned char kAes192Ccm[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x1b};
+static const unsigned char kAes256Ccm[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2f};
 /* id-alg-AEADChaCha20Poly1305 (RFC 8103). */
 static const unsigned char kChaCha20Poly1305[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x03, 0x12};
@@ -105,6 +113,9 @@ static const GCERT_CmsCipherInfo kCiphers[] = {
     {ENTRY(kRc4), GCERT_CMS_MODE_RC4, 16},
     {ENTRY(kChaCha20Poly1305), GCERT_CMS_MODE_CHACHA20_POLY1305,
         GSEC_CHACHA20_KEY_LEN},
+    {ENTRY(kAes128Ccm), GCERT_CMS_MODE_AES_CCM, 16},
+    {ENTRY(kAes192Ccm), GCERT_CMS_MODE_AES_CCM, 24},
+    {ENTRY(kAes256Ccm), GCERT_CMS_MODE_AES_CCM, 32},
 };
 
 static const GCERT_CmsWrapInfo kWraps[] = {
@@ -124,6 +135,47 @@ const GCERT_CmsCipherInfo * gcert_cms_env_cipher(const unsigned char * oid,
     }
   }
   return NULL;
+}
+
+GCERT_Result gcert_cms_env_ccm_parameters(const GCERT_CmsAlgorithm * algorithm,
+    const unsigned char ** nonce, size_t * nonce_len, size_t * tag_len) {
+  GCERT_Der v;
+  GCERT_Der item;
+  const unsigned char * p;
+  const unsigned char * be = NULL;
+  size_t left;
+  size_t n = 0;
+
+  if (algorithm->parameters == NULL ||
+      gcert_der_tlv(algorithm->parameters, algorithm->parameters_len, &v) !=
+          GCERT_OK ||
+      !gcert_der_is(&v, GCERT_DER_UNIVERSAL, 1, 16)) {
+    return GCERT_ERR_CORRUPT;
+  }
+  p = v.value;
+  left = v.value_len;
+  if (gcert_der_next(&p, &left, &item) != GCERT_OK ||
+      !gcert_der_is(&item, GCERT_DER_UNIVERSAL, 0, 4) ||
+      item.value_len < GSEC_AES_CCM_NONCE_MIN ||
+      item.value_len > GSEC_AES_CCM_NONCE_MAX) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *nonce = item.value;
+  *nonce_len = item.value_len;
+  *tag_len = 12;
+  if (left == 0) {
+    return GCERT_OK;
+  }
+  /* gcert_der_unsigned refuses another type, a negative value and one that is
+   * not in its shortest form. */
+  if (gcert_der_next(&p, &left, &item) != GCERT_OK || left != 0 ||
+      gcert_der_unsigned(&item, &be, &n) != GCERT_OK || n != 1 ||
+      be[0] < GSEC_AES_CCM_TAG_MIN || be[0] > GSEC_AES_CCM_TAG_MAX ||
+      be[0] % 2u != 0) {
+    return GCERT_ERR_CORRUPT;
+  }
+  *tag_len = be[0];
+  return GCERT_OK;
 }
 
 const GCERT_CmsWrapInfo * gcert_cms_env_wrap(const unsigned char * oid,

@@ -40,6 +40,11 @@ DEBIAN_DIGEST = (
 OPENSSL_APT = "openssl=3.5.7-1~deb13u2"
 SNAPSHOT = "ARG SNAPSHOT=20260918T000000Z"
 IMAGE = "localhost/ghoti-certificate-oracle-openssl:3.5.7"
+BC_CONTAINERFILE = (
+    ROOT / "tools" / "oracle" / "containers" / "bouncycastle" / "Containerfile")
+BC_APT = ("openjdk-21-jdk-headless=21.0.12.1+1-1~deb13u1",
+    "libbcprov-java=1.80-3", "libbcpkix-java=1.80-3", "libbcutil-java=1.80-3")
+BC_IMAGE = "localhost/ghoti-certificate-oracle-bc:1.80"
 
 FOUNDATION = {
     "gcert_allocator_default",
@@ -310,9 +315,16 @@ def main():
             "trixie-security"):
         if needle not in text:
             fail("Containerfile does not pin %s" % needle)
+    text = BC_CONTAINERFILE.read_text(encoding="utf-8")
+    for needle in (DEBIAN_DIGEST, SNAPSHOT, "LANG=C.UTF-8",
+            "trixie-security") + BC_APT:
+        if needle not in text:
+            fail("the Bouncy Castle Containerfile does not pin %s" % needle)
     images = IMAGES.read_text(encoding="utf-8")
     if IMAGE not in images or "OpenSSL 3.5.7" not in images:
         fail("IMAGES does not name the openssl image and its version")
+    if BC_IMAGE not in images or "Bouncy Castle 1.80" not in images:
+        fail("IMAGES does not name the Bouncy Castle image and its version")
     print("check-foundation: registry, manifest, and oracle pins agree")
     return 0
 

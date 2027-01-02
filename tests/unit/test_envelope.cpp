@@ -22,8 +22,9 @@
  * @file
  *
  * CMS EnvelopedData and AuthEnvelopedData. The to-*.der messages were made by
- * openssl cms (tools/make-envelope-fixtures.sh) and rfc9936.der is the example
- * of RFC 9936 appendix C; the rest is what this library builds.
+ * openssl cms (tools/make-envelope-fixtures.sh), except the to-ccm-*.der, which
+ * are Bouncy Castle's (tools/make-envelope-ccm-fixtures.sh), and rfc9936.der is
+ * the example of RFC 9936 appendix C; the rest is what this library builds.
  */
 
 #include <cstdlib>
@@ -39,6 +40,7 @@
 #include <ghoti.io/certificate/envelope.h>
 #include <ghoti.io/security/aes.h>
 #include <ghoti.io/security/aes_cbc.h>
+#include <ghoti.io/security/aes_ccm.h>
 #include <ghoti.io/security/aes_kw.h>
 #include <ghoti.io/security/chacha20_poly1305.h>
 #include <ghoti.io/security/aes_gcm.h>
@@ -212,7 +214,8 @@ size_t offset_of(const Bytes & message, const unsigned char * part, size_t n) {
 const GCERT_CmsCipher kCiphers[] = {GCERT_CMS_AES_128_CBC,
     GCERT_CMS_AES_192_CBC, GCERT_CMS_AES_256_CBC, GCERT_CMS_AES_128_GCM,
     GCERT_CMS_AES_192_GCM, GCERT_CMS_AES_256_GCM,
-    GCERT_CMS_CHACHA20_POLY1305};
+    GCERT_CMS_CHACHA20_POLY1305, GCERT_CMS_AES_128_CCM,
+    GCERT_CMS_AES_192_CCM, GCERT_CMS_AES_256_CCM};
 
 /* Whether a cipher makes AuthEnvelopedData. */
 bool aead(GCERT_CmsCipher c) { return c >= GCERT_CMS_AES_128_GCM; }
@@ -313,7 +316,8 @@ TEST(Envelope, RoundTripsEveryRecipientAndCipher) {
         for (size_t len : {0u, 1u, 16u, 1000u}) {
           if (len != 1000u && cipher != GCERT_CMS_AES_128_CBC &&
               cipher != GCERT_CMS_AES_256_GCM &&
-              cipher != GCERT_CMS_CHACHA20_POLY1305) {
+              cipher != GCERT_CMS_CHACHA20_POLY1305 &&
+              cipher != GCERT_CMS_AES_256_CCM) {
             continue;
           }
           const Bytes content(len, 0x5a);
@@ -595,7 +599,9 @@ TEST(Envelope, FailuresThatDependOnASecretAreOneResult) {
       {&x, 0}, {&kem, 0}, {&bp256, 0}, {&bp384, 0}, {&bp512, 0}, {&x448, 0},
       {nullptr, 0}};
   for (const Case & c : cases) {
-    const Bytes m = build(content, GCERT_CMS_AES_128_GCM,
+    for (GCERT_CmsCipher cipher :
+        {GCERT_CMS_AES_128_GCM, GCERT_CMS_AES_128_CCM}) {
+    const Bytes m = build(content, cipher,
         {c.who != nullptr ? c.who->to(c.flags) : kek_to(kek)});
     GCERT_CmsDecryptInput in =
         c.who != nullptr ? c.who->input() : kek_input(kek);
@@ -617,6 +623,7 @@ TEST(Envelope, FailuresThatDependOnASecretAreOneResult) {
       Bytes bad = m;
       bad[offset_of(m, r.kem_ciphertext, r.kem_ciphertext_len)] ^= 1u;
       EXPECT_EQ(open(bad, in).result, GCERT_ERR_MISMATCH);
+    }
     }
   }
   /* The wrong key. */
@@ -770,7 +777,7 @@ TEST(Envelope, WhatEncryptingRefuses) {
   auto run = [&] { return gcert_cms_encrypt(nullptr, &n, &out, &len); };
   n.cipher = static_cast<GCERT_CmsCipher>(0);
   EXPECT_EQ(run(), GCERT_ERR_INVALID);
-  n.cipher = static_cast<GCERT_CmsCipher>(8);
+  n.cipher = static_cast<GCERT_CmsCipher>(GCERT_CMS_AES_256_CCM + 1);
   EXPECT_EQ(run(), GCERT_ERR_INVALID);
   n.cipher = GCERT_CMS_AES_128_CBC;
   n.recipient_count = 0;
@@ -895,7 +902,7 @@ TEST(Envelope, EveryAllocationFailureIsOutOfMemory) {
   const std::vector<GCERT_CmsNewRecipient> to = {rsa.to(), p256.to(), kem.to(),
       kek_to(kek)};
   for (GCERT_CmsCipher cipher : {GCERT_CMS_AES_128_CBC,
-           GCERT_CMS_AES_256_GCM}) {
+           GCERT_CMS_AES_256_GCM, GCERT_CMS_AES_256_CCM}) {
     GCERT_CmsNewEnvelope n;
     std::memset(&n, 0, sizeof n);
     n.content = content.data();
@@ -1010,6 +1017,7 @@ const Bytes kRc4 = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x04};
 const Bytes kRc2 = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x02};
 const Bytes kAes128Cbc = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02};
 const Bytes kAes128Gcm = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x06};
+const Bytes kAes128Ccm = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x07};
 
 /* Zeros, or another octet, where the stack below the caller has been. */
 __attribute__((noinline)) void paint(unsigned char with) {
@@ -1260,6 +1268,9 @@ TEST(Envelope, TheContentCipherMustSuitTheContentType) {
   Node plain = Node::parse(build(content, GCERT_CMS_AES_128_CBC, {rsa.to()}));
   content_algorithm(plain) = Node(0x30, {Node(0x06, kAes128Gcm),
       Node(0x30, {Node(0x04, Bytes(12, 0)), Node(0x02, {16})})});
+  EXPECT_EQ(open(plain.der(), rsa.input()).result, GCERT_ERR_CORRUPT);
+  content_algorithm(plain) = Node(0x30, {Node(0x06, kAes128Ccm),
+      Node(0x30, {Node(0x04, Bytes(7, 0))})});
   EXPECT_EQ(open(plain.der(), rsa.input()).result, GCERT_ERR_CORRUPT);
 }
 
@@ -1652,6 +1663,7 @@ TEST(Envelope, RoundTripsPasswordRecipients) {
     /* The key and its four octets to a whole block, two at least. */
     const bool wide = cipher == GCERT_CMS_AES_256_CBC ||
         cipher == GCERT_CMS_AES_256_GCM ||
+        cipher == GCERT_CMS_AES_256_CCM ||
         cipher == GCERT_CMS_CHACHA20_POLY1305;
     EXPECT_EQ(r.encrypted_key_len, wide ? 48u : 32u) << cipher;
     Opened o = open(m, password_input(password));
@@ -1976,18 +1988,222 @@ TEST(Envelope, ChaCha20Poly1305IsWhatRfc8103Says) {
   EXPECT_EQ(open(bad, kek_input(kek)).result, GCERT_ERR_CORRUPT);
 }
 
-/* AES-CCM (RFC 5084) is refused: security has no CCM. The identifiers differ
- * from GCM's in the last arc only. */
-TEST(Envelope, AesCcmIsUnsupported) {
-  const Bytes kek(32, 0x6b), content(10, 1);
-  Bytes m = build(content, GCERT_CMS_AES_128_GCM, {kek_to(kek)});
-  View v(m);
-  const size_t at = offset_of(m, v.d->content_algorithm.oid,
-      v.d->content_algorithm.oid_len) + v.d->content_algorithm.oid_len - 1u;
-  for (unsigned char arc : {0x07, 0x1b, 0x2f}) {
-    m[at] = arc;
-    EXPECT_EQ(open(m, kek_input(kek)).result, GCERT_ERR_UNSUPPORTED) << +arc;
+/* Bouncy Castle's AES-CCM messages: 12-octet nonces with the tag length left
+ * to its DEFAULT of 12, and one with a 13-octet nonce, a 4-octet tag and an
+ * authenticated content type. */
+TEST(Envelope, OpensWhatBouncyCastleEncryptedWithAesCcm) {
+  const Bytes message = load("message");
+  const Bytes kek = load("kek");
+  Who rsa("rsa"), p256("p256"), kem("mlkem512");
+  GCERT_CmsDecryptInput password;
+  std::memset(&password, 0, sizeof password);
+  password.password = "a test password";
+  password.password_len = 15;
+  const struct {
+    const char * file;
+    GCERT_CmsDecryptInput in;
+    unsigned weaknesses;
+  } cases[] = {{"rsa", rsa.input(), 0}, {"p256", p256.input(), 0},
+      {"kek", kek_input(kek), 0}, {"pwri", password, 0},
+      {"mlkem512", kem.input(), 0},
+      {"short-tag", kek_input(kek), GCERT_CMS_ENVELOPE_WEAK_TAG}};
+  for (const auto & c : cases) {
+    const Bytes m = load(std::string("to-ccm-") + c.file + ".der");
+    const Opened o = open(m, c.in);
+    EXPECT_EQ(o.result, GCERT_OK) << c.file;
+    EXPECT_EQ(o.content, message) << c.file;
+    View v(m);
+    ASSERT_NE(v.d, nullptr);
+    EXPECT_EQ(v.d->authenticated, 1) << c.file;
+    EXPECT_EQ(v.d->weaknesses, c.weaknesses) << c.file;
   }
+}
+
+/* What is built is RFC 5084's: the parameters a 7-octet nonce and a 16-octet
+ * tag, the authenticated attributes, as a SET OF, the other data. */
+TEST(Envelope, AesCcmIsWhatRfc5084Says) {
+  const Bytes kek(32, 0x6b), content(100, 0x2e);
+  const Bytes type = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10,
+      0x01, 0x04}; /* id-ct-TSTInfo: any type that is not id-data */
+  const GCERT_CmsNewRecipient to = kek_to(kek);
+  const struct {
+    GCERT_CmsCipher cipher;
+    size_t key_len;
+    unsigned char arc;
+  } ciphers[] = {{GCERT_CMS_AES_128_CCM, 16, 0x07},
+      {GCERT_CMS_AES_192_CCM, 24, 0x1b}, {GCERT_CMS_AES_256_CCM, 32, 0x2f}};
+  for (const auto & c : ciphers) {
+    GCERT_CmsNewEnvelope n;
+    std::memset(&n, 0, sizeof n);
+    n.content = content.data();
+    n.content_len = content.size();
+    n.content_type = type.data();
+    n.content_type_len = type.size();
+    n.cipher = c.cipher;
+    n.recipients = &to;
+    n.recipient_count = 1;
+    unsigned char * out = nullptr;
+    size_t len = 0;
+    ASSERT_EQ(gcert_cms_encrypt(nullptr, &n, &out, &len), GCERT_OK);
+    const Bytes m(out, out + len);
+    gcert_cms_encoding_free(nullptr, out);
+    View v(m);
+    ASSERT_NE(v.d, nullptr);
+    EXPECT_EQ(v.d->authenticated, 1);
+    EXPECT_EQ(v.d->version, 0u);
+    EXPECT_EQ(v.d->weaknesses, 0u);
+    Bytes oid = kAes128Ccm;
+    oid.back() = c.arc;
+    EXPECT_EQ(Bytes(v.d->content_algorithm.oid,
+        v.d->content_algorithm.oid + v.d->content_algorithm.oid_len), oid);
+    const Bytes parameters(v.d->content_algorithm.parameters,
+        v.d->content_algorithm.parameters +
+            v.d->content_algorithm.parameters_len);
+    ASSERT_EQ(parameters.size(), 14u);
+    const Bytes nonce(parameters.begin() + 4, parameters.begin() + 11);
+    EXPECT_EQ(parameters, Node(0x30, {Node(0x04, nonce),
+        Node(0x02, {16})}).der());
+    ASSERT_EQ(v.d->mac_len, 16u);
+    ASSERT_NE(v.d->auth_attributes, nullptr);
+    const GCERT_CmsRecipient & r = v.d->recipients[0];
+    Bytes cek(c.key_len);
+    ASSERT_EQ(r.encrypted_key_len, c.key_len + 8u);
+    ASSERT_EQ(gsec_aes_kw_unwrap(kek.data(), kek.size(), r.encrypted_key,
+        r.encrypted_key_len, cek.data(), cek.size()), GSEC_OK);
+    Bytes plain(v.d->encrypted_content_len);
+    ASSERT_EQ(gsec_aes_ccm_decrypt(cek.data(), cek.size(), nonce.data(),
+        nonce.size(), v.d->auth_attributes, v.d->auth_attributes_len,
+        v.d->encrypted_content, v.d->encrypted_content_len, plain.data(),
+        v.d->mac, v.d->mac_len), GSEC_OK);
+    EXPECT_EQ(plain, content);
+    EXPECT_EQ(open(m, kek_input(kek)).content, content);
+    /* The content type named twice and changed alike: only the tag tells. */
+    Bytes both = m;
+    size_t changed = 0;
+    for (size_t at = 0; at + type.size() <= both.size(); at++) {
+      if (std::equal(type.begin(), type.end(), both.begin() + at)) {
+        both[at + type.size() - 1u] ^= 1u;
+        changed++;
+      }
+    }
+    ASSERT_EQ(changed, 2u);
+    EXPECT_EQ(open(both, kek_input(kek)).result, GCERT_ERR_MISMATCH);
+  }
+}
+
+/* The message's content sealed again with this nonce and tag length, and
+ * these parameters put on it, under the content key @p cek. */
+Bytes seal_ccm(const Node & original, const Bytes & cek, const Bytes & text,
+    const Bytes & nonce, size_t tag_len, const Node & parameters) {
+  Node m = original;
+  Bytes ct(text.size()), tag(tag_len);
+  EXPECT_EQ(gsec_aes_ccm_encrypt(cek.data(), cek.size(), nonce.data(),
+      nonce.size(), nullptr, 0, text.data(), text.size(), ct.data(),
+      tag.data(), tag.size()), GSEC_OK);
+  content_algorithm(m).kids[1] = parameters;
+  content_of(m).value = ct;
+  body(m).kids.back().value = tag;
+  return m.der();
+}
+
+/* A message for a shared key, with its content key taken out. */
+struct CcmMessage {
+  Bytes kek = Bytes(32, 0x6b);
+  Bytes cek = Bytes(16);
+  Node node;
+  CcmMessage() {
+    const Bytes m = build(Bytes(4, 0), GCERT_CMS_AES_128_CCM, {kek_to(kek)});
+    View v(m);
+    EXPECT_EQ(gsec_aes_kw_unwrap(kek.data(), kek.size(),
+        v.d->recipients[0].encrypted_key,
+        v.d->recipients[0].encrypted_key_len, cek.data(), cek.size()),
+        GSEC_OK);
+    node = Node::parse(m);
+  }
+};
+
+TEST(Envelope, AesCcmReadsEveryNonceAndTagLength) {
+  const CcmMessage c;
+  const Bytes text(40, 0x5c);
+  for (size_t n = 7; n <= 13; n++) {
+    const Bytes nonce(n, static_cast<unsigned char>(n));
+    for (unsigned char tag : {4, 6, 8, 10, 12, 14, 16}) {
+      /* DEFAULT 12: absent, and stated as BER allows. */
+      std::vector<Node> forms = {
+          Node(0x30, {Node(0x04, nonce), Node(0x02, {tag})})};
+      if (tag == 12) {
+        forms.push_back(Node(0x30, {Node(0x04, nonce)}));
+      }
+      for (const Node & parameters : forms) {
+        const Bytes m = seal_ccm(c.node, c.cek, text, nonce, tag, parameters);
+        const Opened o = open(m, kek_input(c.kek));
+        EXPECT_EQ(o.result, GCERT_OK) << n << " " << (int)tag;
+        EXPECT_EQ(o.content, text) << n << " " << (int)tag;
+        View v(m);
+        EXPECT_EQ(v.d->weaknesses,
+            tag < 8 ? GCERT_CMS_ENVELOPE_WEAK_TAG : 0u) << (int)tag;
+      }
+    }
+  }
+}
+
+TEST(Envelope, AesCcmParametersAreStrict) {
+  const CcmMessage c;
+  const Bytes text(40, 0x5c), nonce(12, 9);
+  const Node octets(0x04, nonce);
+  const auto with = [&](const Node & icv) {
+    return Node(0x30, {octets, icv});
+  };
+  const std::pair<const char *, Node> cases[] = {
+      {"nonce of 6", Node(0x30, {Node(0x04, Bytes(6, 9))})},
+      {"nonce of 14", Node(0x30, {Node(0x04, Bytes(14, 9))})},
+      {"empty nonce", Node(0x30, {Node(0x04, Bytes())})},
+      {"no nonce", Node(0x30, {Node(0x02, {12})})},
+      {"empty sequence", Node(0x30, std::initializer_list<Node>{})},
+      {"not a sequence", octets},
+      {"a set", Node(0x31, {octets})},
+      {"nonce of another type", Node(0x30, {Node(0x0c, nonce)})},
+      {"ICV 0", with(Node(0x02, {0}))}, {"ICV 2", with(Node(0x02, {2}))},
+      {"ICV 3", with(Node(0x02, {3}))}, {"ICV 5", with(Node(0x02, {5}))},
+      {"ICV 13", with(Node(0x02, {13}))}, {"ICV 15", with(Node(0x02, {15}))},
+      {"ICV 17", with(Node(0x02, {17}))}, {"ICV 18", with(Node(0x02, {18}))},
+      {"ICV negative", with(Node(0x02, {0xf0}))},
+      {"ICV with a leading zero", with(Node(0x02, {0x00, 0x0c}))},
+      {"ICV 268", with(Node(0x02, {0x01, 0x0c}))},
+      {"ICV empty", with(Node(0x02, Bytes()))},
+      {"ICV enumerated", with(Node(0x0a, {12}))},
+      {"a third member", Node(0x30, {octets, Node(0x02, {12}),
+          Node(0x02, {12})})}};
+  /* Sealed as a lax reader would take it, with a 12-octet tag. */
+  for (const auto & one : cases) {
+    const Bytes m = seal_ccm(c.node, c.cek, text, nonce, 12, one.second);
+    EXPECT_EQ(open(m, kek_input(c.kek)).result, GCERT_ERR_CORRUPT)
+        << one.first;
+  }
+  Node m = Node::parse(seal_ccm(c.node, c.cek, text, nonce, 12,
+      Node(0x30, {octets})));
+  content_algorithm(m).kids.pop_back();
+  EXPECT_EQ(open(m.der(), kek_input(c.kek)).result, GCERT_ERR_CORRUPT);
+  /* A tag of another length than the parameters say. */
+  for (size_t given : {0u, 10u, 11u, 13u, 16u}) {
+    Node changed = Node::parse(seal_ccm(c.node, c.cek, text, nonce, 12,
+        Node(0x30, {octets})));
+    body(changed).kids.back().value.resize(given, 0);
+    EXPECT_EQ(open(changed.der(), kek_input(c.kek)).result,
+        GCERT_ERR_CORRUPT) << given;
+  }
+}
+
+/* A 13-octet nonce leaves a 2-octet length field: 65535 octets, no more. */
+TEST(Envelope, AesCcmContentFitsItsNoncesLengthField) {
+  const CcmMessage c;
+  const Bytes nonce(13, 1), text(65535, 0x11);
+  const Node parameters(0x30, {Node(0x04, nonce)});
+  const Bytes m = seal_ccm(c.node, c.cek, text, nonce, 12, parameters);
+  EXPECT_EQ(open(m, kek_input(c.kek)).content, text);
+  Node longer = Node::parse(m);
+  content_of(longer).value.push_back(0);
+  EXPECT_EQ(open(longer.der(), kek_input(c.kek)).result, GCERT_ERR_CORRUPT);
 }
 
 }  // namespace

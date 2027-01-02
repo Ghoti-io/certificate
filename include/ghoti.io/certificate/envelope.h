@@ -22,9 +22,8 @@
  * @file envelope.h
  *
  * CMS encrypted messages: EnvelopedData (RFC 5652 section 6) and
- * AuthEnvelopedData (RFC 5083) with AES-GCM (RFC 5084) and with
- * ChaCha20-Poly1305 (RFC 8103), read, decrypted and built. AES-CCM, which
- * RFC 5084 also defines, is not done: it is ::GCERT_ERR_UNSUPPORTED.
+ * AuthEnvelopedData (RFC 5083) with AES-GCM and AES-CCM (RFC 5084) and with
+ * ChaCha20-Poly1305 (RFC 8103), read, decrypted and built.
  *
  * **What the recipient types are.** Key transport with RSA, PKCS #1 v1.5 and
  * OAEP (RFC 3370, RFC 3560); key agreement with ECDH on P-256, P-384, P-521
@@ -62,6 +61,15 @@
  * meaningless octets that pass the padding check about once in 256 times, and
  * always with a stream cipher, so ::GCERT_OK from unauthenticated content is
  * not proof that the content is right.
+ *
+ * **AES-CCM's tag length** is the sender's, or that of anyone who can alter the
+ * message: RFC 5084 allows 4 to 16 octets, and all of them are opened. A
+ * forgery against a tag of n octets is accepted once in 2^(8n) tries, so one
+ * under 8 octets (NIST SP 800-38C appendix B) is reported in the `weaknesses`
+ * bits, ::GCERT_CMS_ENVELOPE_WEAK_TAG. An altered message may name a shorter
+ * tag than the sender wrote, so a program that lets others submit messages and
+ * see the outcome should refuse one so marked before decrypting it. What is
+ * built here has 16.
  *
  * **Old algorithms.** Triple DES, DES, RC2 and RC4 content, and the Triple DES
  * key wrap, are decrypted, because old documents use them, and are reported in
@@ -108,6 +116,8 @@ typedef enum GCERT_CmsRecipientKind {
 #define GCERT_CMS_ENVELOPE_UNAUTHENTICATED 0x02u
 /** RSA PKCS #1 v1.5 key transport, or the Triple DES key wrap. */
 #define GCERT_CMS_ENVELOPE_WEAK_KEY_MANAGEMENT 0x04u
+/** An AES-CCM tag shorter than 8 octets (see the file comment). */
+#define GCERT_CMS_ENVELOPE_WEAK_TAG 0x08u
 
 /** One recipient. Members that its kind has not are zero. */
 typedef struct GCERT_CmsRecipient {
@@ -245,8 +255,7 @@ typedef struct GCERT_CmsDecryptInput {
  *   secret (see the file comment); ::GCERT_ERR_FORMAT when no recipient fits;
  *   ::GCERT_ERR_INVALID for arguments that do not go together, including
  *   several recipients that fit and nothing to choose among them;
- *   ::GCERT_ERR_UNSUPPORTED for an algorithm not done here, AES-CCM among
- *   them;
+ *   ::GCERT_ERR_UNSUPPORTED for an algorithm not done here;
  *   ::GCERT_ERR_CORRUPT for parameters or lengths that are wrong as anyone
  *   can see; ::GCERT_ERR_LIMIT, including an iteration count above the limit,
  *   before anything is derived; ::GCERT_ERR_IO or ::GCERT_ERR_OOM.
@@ -265,7 +274,10 @@ typedef enum GCERT_CmsCipher {
   GCERT_CMS_AES_128_GCM,     ///< AuthEnvelopedData.
   GCERT_CMS_AES_192_GCM,     ///< AuthEnvelopedData.
   GCERT_CMS_AES_256_GCM,     ///< AuthEnvelopedData.
-  GCERT_CMS_CHACHA20_POLY1305 ///< AuthEnvelopedData (RFC 8103).
+  GCERT_CMS_CHACHA20_POLY1305, ///< AuthEnvelopedData (RFC 8103).
+  GCERT_CMS_AES_128_CCM,     ///< AuthEnvelopedData.
+  GCERT_CMS_AES_192_CCM,     ///< AuthEnvelopedData.
+  GCERT_CMS_AES_256_CCM      ///< AuthEnvelopedData.
 } GCERT_CmsCipher;
 
 /** RSA: PKCS #1 v1.5 rather than OAEP, for old readers. */

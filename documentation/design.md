@@ -2131,7 +2131,7 @@ certificates that were not asked for gets a note.
 
 `gcert_cms_envelope_parse`, `gcert_cms_decrypt` and `gcert_cms_encrypt`
 (`envelope.h`) read, decrypt and build EnvelopedData and AuthEnvelopedData with
-AES-GCM or ChaCha20-Poly1305. It is what mail encryption uses and what the
+AES-GCM, AES-CCM or ChaCha20-Poly1305. It is what mail encryption uses and what the
 public-key security handler of a PDF file stores. The reader and its bounds are
 the signed message's.
 
@@ -2142,7 +2142,7 @@ the signed message's.
 | Shared key | AES key wrap; Triple DES key wrap | AES key wrap |
 | Password (RFC 3211) | PBKDF2 with HMAC-SHA-1, SHA-2 or SHA-3; id-alg-PWRI-KEK with AES-CBC or Triple DES | PBKDF2 with HMAC-SHA-256 (or another SHA-2), id-alg-PWRI-KEK with AES-256-CBC |
 | KEM (RFC 9629) | ML-KEM-512, -768, -1024 with HKDF-SHA256, -384, -512 and AES wrap (RFC 9936) | HKDF-SHA256 and AES-256 wrap |
-| Content | AES-CBC, AES-GCM, ChaCha20-Poly1305 (RFC 8103), Triple DES, DES, RC2, RC4 | AES-CBC, AES-GCM, ChaCha20-Poly1305 |
+| Content | AES-CBC, AES-GCM, AES-CCM (RFC 5084), ChaCha20-Poly1305 (RFC 8103), Triple DES, DES, RC2, RC4 | AES-CBC, AES-GCM, AES-CCM, ChaCha20-Poly1305 |
 
 **One answer for every failure that depends on a secret.** From the first use
 of a private or shared key on, a failure is `GCERT_ERR_MISMATCH` with no
@@ -2194,6 +2194,21 @@ names no derivation are `GCERT_ERR_UNSUPPORTED`. Writing takes 16 random
 octets of salt, 600,000 iterations unless told otherwise and no more than the
 default ceiling. A password is the caller's octets, with no conversion.
 
+**AES-CCM.** What is written has a 7-octet nonce, which RFC 5084 3.1
+recommends for a key that encrypts one content (a 15 - 7 = 8-octet length
+field, so no content is too long), and a 16-octet tag, stated in the
+parameters, as for AES-GCM; RFC 5084 recommends 12, and a longer tag is only
+harder to forge. Every nonce length from 7 to 13 and every tag length the RFC
+names, 4 to 16 in steps of two, is read, and 12 when the parameters name none.
+Parameters of any other shape, a content too long for its nonce's length field,
+and a tag of another length than the parameters say are `GCERT_ERR_CORRUPT`,
+before any key is used. An explicit 12, which DER would leave out, is taken, as
+for AES-GCM: the message may be BER. A tag under 8 octets sets
+`GCERT_CMS_ENVELOPE_WEAK_TAG`, and nothing refuses it for the caller. The tag
+length is not protected by anything but the tag: CCM authenticates it, so a
+tag cut short does not verify, but one who may submit altered messages can name
+4 octets and need 2^32 tries rather than 2^128.
+
 **Old algorithms** are decrypted because old files hold them, reported in the
 `weaknesses` bits, and never written.
 
@@ -2222,8 +2237,7 @@ the recipient's (RFC 5753 7.1.2); another curve is `GCERT_ERR_MISMATCH`, and
 anything that is neither NULL nor a name is `GCERT_ERR_CORRUPT`.
 
 **Not done.** An originator
-named by certificate (static-static ECDH) is not opened. AES-CCM content
-(RFC 5084) is `GCERT_ERR_UNSUPPORTED`, security having no CCM, and writing a
+named by certificate (static-static ECDH) is not opened, and writing a
 detached message is not done. No outside judge reads ChaCha20-Poly1305:
 OpenSSL 3.5's `cms` does not do it and RFC 8103 gives no example, so a test
 takes what is written apart with security's own primitives.
@@ -2232,8 +2246,10 @@ recipients. X25519 and X448 are compared with messages composed and taken apart
 with OpenSSL's `pkeyutl`, `kdf` and `enc` commands
 (`tools/oracle/montgomery_cms.py`), which judges the key agreement, the
 derivation and the shared information but not another implementation's reading
-of the structure. ML-KEM has no outside judge here beyond the ML-KEM-512
-example of RFC 9936 appendix C.
+of the structure. With AES-CCM content Bouncy Castle judges ML-KEM, structure
+included (`oracles.md`), though not X25519 or X448, which it does not do; for
+other content ML-KEM has no outside judge here beyond the ML-KEM-512 example
+of RFC 9936 appendix C.
 
 ## 3. The stack an embedder has to have
 

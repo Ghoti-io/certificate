@@ -130,6 +130,7 @@
 #define gcert_cms_env_shared_info GHOTIIO_CERTIFICATE(gcert_cms_env_shared_info)
 #define gcert_cms_env_kem_info GHOTIIO_CERTIFICATE(gcert_cms_env_kem_info)
 #define gcert_cms_env_cipher GHOTIIO_CERTIFICATE(gcert_cms_env_cipher)
+#define gcert_cms_env_ccm_parameters GHOTIIO_CERTIFICATE(gcert_cms_env_ccm_parameters)
 #define gcert_cms_env_wrap GHOTIIO_CERTIFICATE(gcert_cms_env_wrap)
 #define gcert_cms_env_cert GHOTIIO_CERTIFICATE(gcert_cms_env_cert)
 #define gcert_cms_free GHOTIIO_CERTIFICATE(gcert_cms_free)

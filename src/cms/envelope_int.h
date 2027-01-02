@@ -56,7 +56,8 @@ typedef enum GCERT_CmsMode {
   GCERT_CMS_MODE_DES,
   GCERT_CMS_MODE_RC2,
   GCERT_CMS_MODE_RC4,
-  GCERT_CMS_MODE_CHACHA20_POLY1305
+  GCERT_CMS_MODE_CHACHA20_POLY1305,
+  GCERT_CMS_MODE_AES_CCM
 } GCERT_CmsMode;
 
 typedef struct GCERT_CmsCipherInfo {
@@ -69,6 +70,14 @@ typedef struct GCERT_CmsCipherInfo {
 /** NULL for a content cipher that is not decrypted here. */
 const GCERT_CmsCipherInfo * gcert_cms_env_cipher(const unsigned char * oid,
     size_t len);
+
+/**
+ * CCMParameters (RFC 5084 3.1), from the DER the parse made of them: a nonce of
+ * 7 to 13 octets and aes-ICVlen, DEFAULT 12, one of 4, 6, 8, 10, 12, 14 and
+ * 16. @p nonce points into the parameters. ::GCERT_ERR_CORRUPT otherwise.
+ */
+GCERT_Result gcert_cms_env_ccm_parameters(const GCERT_CmsAlgorithm * algorithm,
+    const unsigned char ** nonce, size_t * nonce_len, size_t * tag_len);
 
 typedef struct GCERT_CmsWrapInfo {
   const unsigned char * oid;

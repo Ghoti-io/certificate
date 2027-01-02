@@ -626,8 +626,20 @@ static GCERT_Result content_read(Parse * p, GCERT_CmsEnvelope * e,
       data->content_algorithm.oid_len);
   if (cipher != NULL && cipher->mode != GCERT_CMS_MODE_AES_CBC &&
       cipher->mode != GCERT_CMS_MODE_AES_GCM &&
+      cipher->mode != GCERT_CMS_MODE_AES_CCM &&
       cipher->mode != GCERT_CMS_MODE_CHACHA20_POLY1305) {
     data->weaknesses |= GCERT_CMS_ENVELOPE_WEAK_CIPHER;
+  }
+  if (cipher != NULL && cipher->mode == GCERT_CMS_MODE_AES_CCM) {
+    const unsigned char * nonce;
+    size_t nonce_len;
+    size_t tag_len;
+    /* Parameters that are wrong are reported by the decryption. */
+    if (gcert_cms_env_ccm_parameters(&data->content_algorithm, &nonce,
+            &nonce_len, &tag_len) == GCERT_OK &&
+        tag_len < 8u) {
+      data->weaknesses |= GCERT_CMS_ENVELOPE_WEAK_TAG;
+    }
   }
   return GCERT_OK;
 }

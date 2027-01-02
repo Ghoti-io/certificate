@@ -1157,11 +1157,14 @@ ORACLE_RUN := python3 $(ORACLE)/oracle_run.py
 # The container engine oracle-build uses.
 ORACLE_ENGINE ?= $(or $(GHOTI_CONTAINER_ENGINE),docker)
 
-oracle-build: ## Build the pinned openssl image
+oracle-build: ## Build the pinned oracle images
 	$(ORACLE_ENGINE) build -t localhost/ghoti-certificate-oracle-openssl:3.5.7 		-f $(ORACLE)/containers/openssl/Containerfile 		$(ORACLE)/containers/openssl
+	$(ORACLE_ENGINE) build -t localhost/ghoti-certificate-oracle-bc:1.80 \
+		-f $(ORACLE)/containers/bouncycastle/Containerfile \
+		$(ORACLE)/containers/bouncycastle
 
 oracle-version: ## Print which reference would answer, and fail if none would
-	@GHOTI_ORACLE_REQUIRED=1 $(ORACLE_RUN) openssl -- true
+	@GHOTI_ORACLE_REQUIRED=1 $(ORACLE_RUN) openssl,bouncycastle -- true
 
 check-oracle: $(APP_DIR)/examples/cms$(EXE_EXTENSION) $(APP_DIR)/examples/x509$(EXE_EXTENSION) 		$(APP_DIR)/examples/pem$(EXE_EXTENSION) 		$(APP_DIR)/examples/pkcs8$(EXE_EXTENSION) 		$(APP_DIR)/examples/pkcs12$(EXE_EXTENSION) 		$(APP_DIR)/examples/crl$(EXE_EXTENSION) 		$(APP_DIR)/examples/ocsp$(EXE_EXTENSION) 		$(APP_DIR)/examples/der$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/names$(EXE_EXTENSION) \
@@ -1171,7 +1174,7 @@ check-oracle: $(APP_DIR)/examples/cms$(EXE_EXTENSION) $(APP_DIR)/examples/x509$(
 		$(APP_DIR)/examples/revoke$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/envelope$(EXE_EXTENSION) \
 		$(APP_DIR)/examples/timestamp$(EXE_EXTENSION) \
-		$(APP_DIR)/testCrl$(EXE_EXTENSION) ## Fail if OpenSSL and this library disagree
+		$(APP_DIR)/testCrl$(EXE_EXTENSION) ## Fail if a reference and this library disagree
 	@GHOTI_ORACLE_REQUIRED=1 	GCERT_CMS_BIN="$(APP_DIR)/examples/cms$(EXE_EXTENSION)" \
 		GCERT_ENVELOPE_BIN="$(APP_DIR)/examples/envelope$(EXE_EXTENSION)" \
 		GCERT_TSP_BIN="$(APP_DIR)/examples/timestamp$(EXE_EXTENSION)" 		GCERT_X509_BIN="$(APP_DIR)/examples/x509$(EXE_EXTENSION)" 		GCERT_PEM_BIN="$(APP_DIR)/examples/pem$(EXE_EXTENSION)" 		GCERT_PKCS8_BIN="$(APP_DIR)/examples/pkcs8$(EXE_EXTENSION)" 		GCERT_PKCS12_BIN="$(APP_DIR)/examples/pkcs12$(EXE_EXTENSION)" 		GCERT_CRL_BIN="$(APP_DIR)/examples/crl$(EXE_EXTENSION)" 		GCERT_OCSP_BIN="$(APP_DIR)/examples/ocsp$(EXE_EXTENSION)" 		GCERT_DER_BIN="$(APP_DIR)/examples/der$(EXE_EXTENSION)" \
@@ -1181,7 +1184,7 @@ check-oracle: $(APP_DIR)/examples/cms$(EXE_EXTENSION) $(APP_DIR)/examples/x509$(
 		GCERT_ISSUE_BIN="$(APP_DIR)/examples/issue$(EXE_EXTENSION)" \
 		GCERT_REVOKE_BIN="$(APP_DIR)/examples/revoke$(EXE_EXTENSION)" \
 		GCERT_CRL_POPULATION_BIN="$(APP_DIR)/testCrl$(EXE_EXTENSION)" \
-				$(ORACLE_RUN) openssl -- python3 $(ORACLE)/openssl_kat.py
+				$(ORACLE_RUN) openssl,bouncycastle -- python3 $(ORACLE)/openssl_kat.py
 
 
 ####################################################################

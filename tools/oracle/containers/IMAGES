@@ -2,7 +2,7 @@
 #
 # One line per reference, tab-separated: <name> <image> <version> <what it answers>.
 #
-# This image is built here, so the tag is not a digest of the finished image.
+# These images are built here, so a tag is not a digest of the finished image.
 # What is pinned instead is everything the build reads - the Debian base by
 # digest and the openssl package by full apt version - and the run-time check
 # is the guarantee. oracle_env.check_pin() therefore runs in both modes.
@@ -16,7 +16,10 @@
 # here is the part of security's that this library needs; Wycheproof and the
 # helper programs for the ciphers are security's.
 #
-# Building it:
+# Bouncy Castle judges what OpenSSL's cms does not do, CMS with AES-CCM.
+#
+# Building them:
 #   make oracle-build
 
 openssl	localhost/ghoti-certificate-oracle-openssl:3.5.7	OpenSSL 3.5.7	SHA-256 of a published input, and the openssl CLI for certificate, key, CRL and OCSP differentials
+bouncycastle	localhost/ghoti-certificate-oracle-bc:1.80	Bouncy Castle 1.80	CMS AuthEnvelopedData with AES-CCM, through tools/oracle/BcCms.java

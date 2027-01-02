@@ -1,0 +1,14 @@
+#!/bin/sh
+# Print the pinned Bouncy Castle identity, or what is there and a failure.
+set -eu
+for package in libbcprov-java libbcpkix-java libbcutil-java; do
+  got=$(dpkg-query -W -f '${Version}' "$package")
+  case $got in
+    1.80-3) ;;
+    *)
+      printf '%s %s\n' "$package" "$got" >&2
+      exit 1
+      ;;
+  esac
+done
+printf '%s\n' 'Bouncy Castle 1.80'

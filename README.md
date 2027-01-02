@@ -275,7 +275,7 @@ free any of them while another thread is using it.
 
 - [Design](documentation/design.md): what each function promises, how names,
   policies and revocation are handled, and what is missing
-- [Oracles](documentation/oracles.md): what is compared with OpenSSL, and every
+- [Oracles](documentation/oracles.md): what is compared with OpenSSL and Bouncy Castle, and every
   known difference in the answers
 - [Security policy](SECURITY.md): behavior that is deliberate, and how to report
   a problem
@@ -321,7 +321,7 @@ make -C libs/certificate test PREFIX="$PWD/.local"
 | `make test-asan` | Runs them with memory and undefined-behavior checks |
 | `make test-valgrind` | Runs them under Valgrind |
 | `make test-tsan` | Runs the threading tests with a data-race checker |
-| `make check-oracle` | Compares results with OpenSSL (needs a container; run `make oracle-build` first) |
+| `make check-oracle` | Compares results with OpenSSL and, for AES-CCM messages, Bouncy Castle (needs a container; run `make oracle-build` first) |
 | `make fuzz` | Builds and runs the fuzzers (needs Clang) |
 | `make help` | Lists everything else |
 

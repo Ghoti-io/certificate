@@ -37,6 +37,7 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compare
+import bc_cms
 import montgomery_cms
 import oracle_env
 
@@ -608,7 +609,8 @@ def diff_envelope():
                                "composed %s %s" % (name, scheme))
                     checked += 1
     print("cms envelopes: %d agree" % checked)
-    return 0
+    return bc_cms.diff(binary, lambda args, scratch: must(
+        ossl(args, scratch), "openssl " + args[0]))
 
 
 def diff_cms():

@@ -35,6 +35,7 @@
 
 #include <ghoti.io/certificate/pkcs8.h>
 #include <ghoti.io/security/aes_cbc.h>
+#include <ghoti.io/security/aes_ccm.h>
 #include <ghoti.io/security/aes_gcm.h>
 #include <ghoti.io/security/chacha20_poly1305.h>
 #include <ghoti.io/security/hkdf.h>
@@ -76,7 +77,7 @@ static const unsigned char kPwriKek[] = {
 /* id-alg-AEADChaCha20Poly1305 (RFC 8103). */
 static const unsigned char kChaCha20Poly1305[] = {
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x03, 0x12};
-/* The content ciphers of AES: CBC and GCM at each key size. */
+/* The content ciphers of AES: CBC, GCM and CCM at each key size. */
 static const unsigned char kAes128Cbc[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02};
 static const unsigned char kAes192Cbc[] = {
@@ -89,6 +90,18 @@ static const unsigned char kAes192Gcm[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x1a};
 static const unsigned char kAes256Gcm[] = {
     0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2e};
+
+static const unsigned char kAes128Ccm[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x07};
+static const unsigned char kAes192Ccm[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x1b};
+static const unsigned char kAes256Ccm[] = {
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2f};
+
+/* The nonce written with AES-CCM: 15 - L octets at L = 8, which RFC 5084 3.1
+ * recommends for a key that encrypts one content, and under which no content
+ * is too long. */
+#define CCM_NONCE_LEN 7u
 
 /* The content cipher of a GCERT_CmsCipher. */
 typedef struct {
@@ -110,6 +123,9 @@ static const Cipher kCiphers[] = {
     [GCERT_CMS_AES_256_GCM] = CIPHER(kAes256Gcm, 32, GCERT_CMS_MODE_AES_GCM),
     [GCERT_CMS_CHACHA20_POLY1305] = CIPHER(kChaCha20Poly1305,
         GSEC_CHACHA20_KEY_LEN, GCERT_CMS_MODE_CHACHA20_POLY1305),
+    [GCERT_CMS_AES_128_CCM] = CIPHER(kAes128Ccm, 16, GCERT_CMS_MODE_AES_CCM),
+    [GCERT_CMS_AES_192_CCM] = CIPHER(kAes192Ccm, 24, GCERT_CMS_MODE_AES_CCM),
+    [GCERT_CMS_AES_256_CCM] = CIPHER(kAes256Ccm, 32, GCERT_CMS_MODE_AES_CCM),
 };
 
 static GCERT_CmsOid wrap_oid(size_t key_len) {
@@ -620,6 +636,7 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
   const Cipher * cipher;
   int aead;
   int chacha;
+  int ccm;
   unsigned char cek[32];
   unsigned char iv[16];
   unsigned char tag[16];
@@ -647,7 +664,7 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
       (envelope->content == NULL && envelope->content_len != 0) ||
       (envelope->content_type != NULL && envelope->content_type_len == 0) ||
       (unsigned)envelope->cipher < GCERT_CMS_AES_128_CBC ||
-      (unsigned)envelope->cipher > GCERT_CMS_CHACHA20_POLY1305) {
+      (unsigned)envelope->cipher > GCERT_CMS_AES_256_CCM) {
     return GCERT_ERR_INVALID;
   }
   if (envelope->content_len > CONTENT_MAX ||
@@ -659,7 +676,8 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
   }
   cipher = &kCiphers[envelope->cipher];
   chacha = cipher->mode == GCERT_CMS_MODE_CHACHA20_POLY1305;
-  aead = chacha || cipher->mode == GCERT_CMS_MODE_AES_GCM;
+  ccm = cipher->mode == GCERT_CMS_MODE_AES_CCM;
+  aead = chacha || ccm || cipher->mode == GCERT_CMS_MODE_AES_GCM;
   type = gcert_cms_oid_data;
   if (envelope->content_type != NULL) {
     GCERT_Der v;
@@ -673,7 +691,7 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
     type.p = v.value;
     type.len = v.value_len;
   }
-  iv_len = aead ? 12 : 16;
+  iv_len = ccm ? CCM_NONCE_LEN : aead ? 12 : 16;
   len = envelope->content_len;
   sealed_len = aead ? len : (len / 16u + 1u) * 16u;
 
@@ -722,6 +740,10 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
     if (chacha) {
       result = gcert_from_gsec(gsec_chacha20_poly1305_encrypt(cek, iv,
           attributes.p, attributes.len, padded, len, sealed, tag));
+    } else if (ccm) {
+      result = gcert_from_gsec(gsec_aes_ccm_encrypt(cek, cipher->key_len, iv,
+          iv_len, attributes.p, attributes.len, padded, len, sealed, tag,
+          sizeof tag));
     } else if (aead) {
       result = gcert_from_gsec(gsec_aes_gcm_encrypt(cek, cipher->key_len, iv,
           iv_len, attributes.p, attributes.len, padded, len, sealed, tag,
@@ -747,7 +769,8 @@ GCERT_Result gcert_cms_encrypt(const GCERT_Allocator * allocator,
     put_oid(&b, type);
     algorithm = b.len;
     put_oid(&b, (GCERT_CmsOid){cipher->oid, cipher->oid_len});
-    if (cipher->mode == GCERT_CMS_MODE_AES_GCM) {
+    if (cipher->mode == GCERT_CMS_MODE_AES_GCM || ccm) {
+      /* GCMParameters and CCMParameters are written alike. */
       size_t parameters = b.len;
       unsigned char icv = sizeof tag;
       put_value(&b, TAG_OCTET_STRING, iv, iv_len);

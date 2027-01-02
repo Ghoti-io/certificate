@@ -18,7 +18,8 @@ if its stdout happens to contain the expected text. A cryptography oracle that
 accepts a crashed probe because the banner looked right is not a pin.
 
 `command("openssl")` returns the argv prefix that runs the reference, which is
-`docker run` into the image built by `containers/openssl/Containerfile`.
+`docker run` into the image built by `containers/openssl/Containerfile`, and
+`command("bouncycastle")` into that of `containers/bouncycastle`.
 
 Modes, from GHOTI_ORACLE_MODE:
 
@@ -55,6 +56,7 @@ class OracleUnavailable(Exception):
 # puts a quoting layer between the check and the fact it checks.
 PROBE = {
     "openssl": (["openssl-version"], "OpenSSL 3.5.7"),
+    "bouncycastle": (["bouncycastle-version"], "Bouncy Castle 1.80"),
 }
 
 _pins = None
