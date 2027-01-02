@@ -23,7 +23,7 @@
 // <params> is "-" for Bouncy Castle's own, or the DER of CCMParameters in hex.
 // <type> is "-" for id-data, or an object identifier, which is then also an
 // authenticated attribute. <recipient> is one of
-//   rsa <certificate> v15|sha1|sha256
+//   rsa <certificate> v15|sha1|sha256|v15-kid
 //   agree <certificate> <scheme-oid>
 //   kek <file> <identifier>
 //   password <file>
@@ -55,6 +55,7 @@ import javax.crypto.spec.PSource;
 import javax.crypto.spec.SecretKeySpec;
 
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
+import org.bouncycastle.asn1.ASN1OctetString;
 import org.bouncycastle.asn1.DERSet;
 import org.bouncycastle.asn1.cms.Attribute;
 import org.bouncycastle.asn1.cms.AttributeTable;
@@ -153,6 +154,13 @@ public class BcCms {
       if (w[8].equals("v15")) {
         generator.addRecipientInfoGenerator(
             new JceKeyTransRecipientInfoGenerator(to).setProvider(BC));
+      } else if (w[8].equals("v15-kid")) {
+        byte[] extension = to.getExtensionValue("2.5.29.14");
+        byte[] id = ASN1OctetString.getInstance(
+            ASN1OctetString.getInstance(extension).getOctets()).getOctets();
+        generator.addRecipientInfoGenerator(
+            new JceKeyTransRecipientInfoGenerator(id, to.getPublicKey())
+                .setProvider(BC));
       } else {
         String digest = w[8].equals("sha1") ? "SHA-1" : "SHA-256";
         JceAsymmetricKeyWrapper wrapper = new JceAsymmetricKeyWrapper(

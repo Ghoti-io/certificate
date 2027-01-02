@@ -136,8 +136,12 @@ GCERT_API const char * gcert_result_string(GCERT_Result result);
 /** Default for ::GCERT_Limits::max_cms_entries. */
 #define GCERT_CMS_ENTRIES_DEFAULT 16384u
 
+/** Default for ::GCERT_Limits::min_cms_tag_len. */
+#define GCERT_CMS_MIN_TAG_LEN_DEFAULT 8u
+
 /**
- * @brief Caps on quantities a file can ask the library to spend.
+ * @brief Caps on quantities a file can ask the library to spend, and the floor
+ * under what it may ask to be trusted with.
  *
  * NULL at a call means these defaults.
  */
@@ -310,6 +314,16 @@ typedef struct GCERT_Limits {
    * GCERT_RevocationCheck::max_revocation_checks.
    */
   uint32_t max_crl_weak_work;
+  /**
+   * Shortest content tag, in octets, ::gcert_cms_decrypt accepts of an
+   * AuthEnvelopedData, taken from the limits given to the parse. Default
+   * ::GCERT_CMS_MIN_TAG_LEN_DEFAULT; 0 means the default. A shorter one is
+   * ::GCERT_ERR_LIMIT, before any key is used. RFC 5084 allows AES-CCM tags of
+   * 4 and 6 octets; set 4 to open them, and see "The content algorithm is not
+   * authenticated" in envelope.h before doing so. A larger value holds the
+   * sender to more: 16 takes only full tags.
+   */
+  uint32_t min_cms_tag_len;
 } GCERT_Limits;
 
 /**

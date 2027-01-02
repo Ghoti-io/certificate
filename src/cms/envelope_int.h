@@ -44,6 +44,7 @@ struct GCERT_CmsEnvelope {
   GCERT_CmsArena arena; /* the first member, as a message's must be */
   GCERT_CmsEnvelopedData data;
   uint32_t max_iterations; /* GCERT_Limits::max_pbe_iterations at the parse */
+  uint32_t min_tag_len;    /* GCERT_Limits::min_cms_tag_len, 0 resolved */
 };
 
 /** The longest content key taken: RC4's here, longer than any AES key. */

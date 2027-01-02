@@ -932,6 +932,11 @@ GCERT_Result gcert_cms_decrypt(const GCERT_Allocator * allocator,
   if (data->authenticated && data->mac_len != c.tag_len) {
     return GCERT_ERR_CORRUPT;
   }
+  /* The content algorithm, and with it the tag's length, is not authenticated,
+   * so this holds for every AuthEnvelopedData, whatever its sender used. */
+  if (data->authenticated && c.tag_len < envelope->min_tag_len) {
+    return GCERT_ERR_LIMIT;
+  }
   cek_len = input->content_key_len != 0 ? input->content_key_len : c.key_len;
   if (!key_length_fits(&c, cek_len)) {
     return GCERT_ERR_INVALID;

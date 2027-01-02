@@ -2203,11 +2203,25 @@ names, 4 to 16 in steps of two, is read, and 12 when the parameters name none.
 Parameters of any other shape, a content too long for its nonce's length field,
 and a tag of another length than the parameters say are `GCERT_ERR_CORRUPT`,
 before any key is used. An explicit 12, which DER would leave out, is taken, as
-for AES-GCM: the message may be BER. A tag under 8 octets sets
-`GCERT_CMS_ENVELOPE_WEAK_TAG`, and nothing refuses it for the caller. The tag
-length is not protected by anything but the tag: CCM authenticates it, so a
-tag cut short does not verify, but one who may submit altered messages can name
-4 octets and need 2^32 tries rather than 2^128.
+for AES-GCM: the message may be BER.
+
+**The content algorithm is not authenticated**, and this matters for every
+AuthEnvelopedData, not only those sent with AES-CCM. The tag covers the
+content and the authenticated attributes; the content encryption algorithm and
+its parameters are outside it. An altered AES-GCM or ChaCha20-Poly1305 message
+can therefore name AES-CCM of the same key length and a 4-octet tag, the
+recipient's key unwraps as before, and each random pair of ciphertext and tag
+is accepted with probability 2^-32, even under
+`GCERT_CMS_DECRYPT_AUTHENTICATED_ONLY`. The content is garbage to its forger,
+but it is reported as authenticated. So `gcert_cms_decrypt` refuses a tag
+shorter than `GCERT_Limits::min_cms_tag_len`, 8 octets by default, with
+`GCERT_ERR_LIMIT` and before any key is used, as it refuses an iteration count
+above `max_pbe_iterations`. At the default a forger needs 2^64 tries; that is
+still less than a GCM sender's 96 or 128 bits, and a caller that will not lose
+them sets 12 or 16. RFC 5084's 4- and 6-octet tags are opened only by lowering
+the limit. A tag under 8 octets sets `GCERT_CMS_ENVELOPE_WEAK_TAG` either way.
+A tag cut short does not verify as it stands, because CCM authenticates its own
+length.
 
 **Old algorithms** are decrypted because old files hold them, reported in the
 `weaknesses` bits, and never written.

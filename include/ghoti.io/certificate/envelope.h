@@ -62,14 +62,22 @@
  * always with a stream cipher, so ::GCERT_OK from unauthenticated content is
  * not proof that the content is right.
  *
- * **AES-CCM's tag length** is the sender's, or that of anyone who can alter the
- * message: RFC 5084 allows 4 to 16 octets, and all of them are opened. A
- * forgery against a tag of n octets is accepted once in 2^(8n) tries, so one
- * under 8 octets (NIST SP 800-38C appendix B) is reported in the `weaknesses`
- * bits, ::GCERT_CMS_ENVELOPE_WEAK_TAG. An altered message may name a shorter
- * tag than the sender wrote, so a program that lets others submit messages and
- * see the outcome should refuse one so marked before decrypting it. What is
- * built here has 16.
+ * **The content algorithm is not authenticated.** Only the authenticated
+ * attributes enter the tag's computation, so anyone who can alter an
+ * AuthEnvelopedData can name another content algorithm over the same wrapped
+ * key: an AES-GCM or ChaCha20-Poly1305 message can be relabeled as AES-CCM of
+ * the same key length with a tag of 4 octets. The content that then comes out
+ * is not the sender's and is not of the forger's choosing, but it is reported
+ * as authenticated once in 2^32 tries. ::gcert_cms_decrypt therefore refuses
+ * a tag shorter than GCERT_Limits::min_cms_tag_len, 8 octets by default, with
+ * ::GCERT_ERR_LIMIT. The default keeps a forgery at one in 2^64 tries or
+ * better, which is still less than the 12 or 16 octets the sender may have
+ * used; set 12 or 16 to allow no such loss. RFC 5084 allows CCM tags of 4 and
+ * 6 octets: a caller that must open them lowers the limit, and then a program
+ * that lets others submit messages and see the outcome should bound the
+ * number of failures (NIST SP 800-38C appendix B). A tag under 8 octets is
+ * reported in the `weaknesses` bits, ::GCERT_CMS_ENVELOPE_WEAK_TAG, whether or
+ * not it is accepted. What is built here has 16.
  *
  * **Old algorithms.** Triple DES, DES, RC2 and RC4 content, and the Triple DES
  * key wrap, are decrypted, because old documents use them, and are reported in
@@ -116,7 +124,8 @@ typedef enum GCERT_CmsRecipientKind {
 #define GCERT_CMS_ENVELOPE_UNAUTHENTICATED 0x02u
 /** RSA PKCS #1 v1.5 key transport, or the Triple DES key wrap. */
 #define GCERT_CMS_ENVELOPE_WEAK_KEY_MANAGEMENT 0x04u
-/** An AES-CCM tag shorter than 8 octets (see the file comment). */
+/** A content tag shorter than 8 octets, which only AES-CCM parameters can name
+ * (see "The content algorithm is not authenticated" above). */
 #define GCERT_CMS_ENVELOPE_WEAK_TAG 0x08u
 
 /** One recipient. Members that its kind has not are zero. */
@@ -172,8 +181,9 @@ typedef struct GCERT_CmsEnvelopedData {
  *
  * The bounds, the flags and the handling of BER are ::gcert_cms_parse's; each
  * recipient counts against GCERT_Limits::max_cms_entries.
- * GCERT_Limits::max_pbe_iterations is kept with the message, for
- * ::gcert_cms_decrypt to hold a password recipient's count to.
+ * GCERT_Limits::max_pbe_iterations and GCERT_Limits::min_cms_tag_len are kept
+ * with the message, for ::gcert_cms_decrypt to hold a password recipient's
+ * count and the content's tag to.
  *
  * @param allocator NULL for the default.
  * @param data The message.
@@ -258,7 +268,8 @@ typedef struct GCERT_CmsDecryptInput {
  *   ::GCERT_ERR_UNSUPPORTED for an algorithm not done here;
  *   ::GCERT_ERR_CORRUPT for parameters or lengths that are wrong as anyone
  *   can see; ::GCERT_ERR_LIMIT, including an iteration count above the limit,
- *   before anything is derived; ::GCERT_ERR_IO or ::GCERT_ERR_OOM.
+ *   before anything is derived, and a content tag shorter than the limit,
+ *   before any key is used; ::GCERT_ERR_IO or ::GCERT_ERR_OOM.
  */
 GCERT_API GCERT_Result gcert_cms_decrypt(const GCERT_Allocator * allocator,
     const GCERT_CmsEnvelope * envelope, size_t recipient,

@@ -26,7 +26,7 @@
  *
  *   envelope show <file>
  *   envelope decrypt <file> <out> <key> [--certificate <der>]
- *            [--content <file>] [--authenticated-only]
+ *            [--content <file>] [--authenticated-only] [--min-tag <octets>]
  *       where <key> is one of
  *            --key <pem>           an RSA or elliptic-curve private key
  *            --private-key <der>   an X25519, X448 or ML-KEM key, PKCS #8 in DER
@@ -148,6 +148,7 @@ static int fail(GCERT_Result result) {
 
 static int decrypt(int argc, char ** argv) {
   GCERT_CmsDecryptInput input;
+  GCERT_Limits limits;
   GCERT_CmsEnvelope * envelope = NULL;
   GCERT_Key * key = NULL;
   unsigned char * message;
@@ -163,6 +164,7 @@ static int decrypt(int argc, char ** argv) {
   int i;
 
   memset(&input, 0, sizeof input);
+  gcert_limits_default(&limits);
   message = slurp(argv[0], &message_len);
   for (i = 2; i < argc; i++) {
     if (word(argv[i], "--authenticated-only")) {
@@ -188,6 +190,8 @@ static int decrypt(int argc, char ** argv) {
     } else if (word(argv[i], "--password")) {
       key_bytes = slurp(argv[++i], &input.password_len);
       input.password = key_bytes;
+    } else if (word(argv[i], "--min-tag")) {
+      limits.min_cms_tag_len = (uint32_t)strtoul(argv[++i], NULL, 10);
     } else if (word(argv[i], "--kek-id")) {
       input.kek_id = argv[++i];
       input.kek_id_len = strlen(argv[i]);
@@ -205,7 +209,7 @@ static int decrypt(int argc, char ** argv) {
     goto done;
   }
   result = gcert_cms_envelope_parse(NULL, message, message_len,
-      GCERT_CMS_ZERO_PADDED, NULL, &envelope);
+      GCERT_CMS_ZERO_PADDED, &limits, &envelope);
   if (result == GCERT_OK) {
     result = gcert_cms_decrypt(NULL, envelope, GCERT_CMS_ANY_RECIPIENT, &input,
         &out, &out_len);

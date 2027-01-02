@@ -805,6 +805,8 @@ GCERT_Result gcert_cms_envelope_parse(const GCERT_Allocator * allocator,
   e->data.encoded_len = root.total_len;
   e->max_iterations = limits != NULL ? limits->max_pbe_iterations
       : GCERT_PBE_ITERATIONS_DEFAULT;
+  e->min_tag_len = limits != NULL && limits->min_cms_tag_len != 0
+      ? limits->min_cms_tag_len : GCERT_CMS_MIN_TAG_LEN_DEFAULT;
   result = gcert_cms_message_keep(&p, &e->arena, &root);
   if (result == GCERT_OK) {
     result = content_info_read(&p, e, &root);

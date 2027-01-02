@@ -85,4 +85,5 @@ void gcert_limits_default(GCERT_Limits * limits) {
   limits->max_cms_elements = GCERT_CMS_ELEMENTS_DEFAULT;
   limits->max_cms_entries = GCERT_CMS_ENTRIES_DEFAULT;
   limits->max_crl_weak_work = GCERT_CRL_WEAK_WORK_DEFAULT;
+  limits->min_cms_tag_len = GCERT_CMS_MIN_TAG_LEN_DEFAULT;
 }

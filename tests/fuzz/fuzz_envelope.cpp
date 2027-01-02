@@ -105,6 +105,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   GCERT_Limits limits;
   gcert_limits_default(&limits);
   limits.max_pbe_iterations = 4096;
+  limits.min_cms_tag_len = 4; /* every length the parameters can name */
   if (gcert_cms_envelope_parse(nullptr, data, size, GCERT_CMS_ZERO_PADDED,
           &limits, &e) != GCERT_OK) {
     REQUIRE(e == nullptr);

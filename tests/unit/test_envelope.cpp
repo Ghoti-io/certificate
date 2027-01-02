@@ -146,11 +146,12 @@ struct Opened {
 
 Opened open(const Bytes & message, const GCERT_CmsDecryptInput & in,
     size_t recipient = GCERT_CMS_ANY_RECIPIENT,
-    const GCERT_Allocator * a = nullptr) {
+    const GCERT_Allocator * a = nullptr,
+    const GCERT_Limits * limits = nullptr) {
   GCERT_CmsEnvelope * e = nullptr;
   Opened o;
   o.result = gcert_cms_envelope_parse(a, message.data(), message.size(), 0,
-      nullptr, &e);
+      limits, &e);
   if (o.result != GCERT_OK) {
     EXPECT_EQ(e, nullptr);
     return o;
@@ -167,6 +168,15 @@ Opened open(const Bytes & message, const GCERT_CmsDecryptInput & in,
   }
   gcert_cms_envelope_free(e);
   return o;
+}
+
+/* open() with this as the shortest content tag accepted. */
+Opened open_tag(const Bytes & message, const GCERT_CmsDecryptInput & in,
+    uint32_t shortest) {
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  limits.min_cms_tag_len = shortest;
+  return open(message, in, GCERT_CMS_ANY_RECIPIENT, nullptr, &limits);
 }
 
 Bytes build(const Bytes & content, GCERT_CmsCipher cipher,
@@ -2009,8 +2019,10 @@ TEST(Envelope, OpensWhatBouncyCastleEncryptedWithAesCcm) {
       {"short-tag", kek_input(kek), GCERT_CMS_ENVELOPE_WEAK_TAG}};
   for (const auto & c : cases) {
     const Bytes m = load(std::string("to-ccm-") + c.file + ".der");
-    const Opened o = open(m, c.in);
+    const Opened o = open_tag(m, c.in, c.weaknesses != 0 ? 4 : 0);
     EXPECT_EQ(o.result, GCERT_OK) << c.file;
+    EXPECT_EQ(open(m, c.in).result,
+        c.weaknesses != 0 ? GCERT_ERR_LIMIT : GCERT_OK) << c.file;
     EXPECT_EQ(o.content, message) << c.file;
     View v(m);
     ASSERT_NE(v.d, nullptr);
@@ -2136,7 +2148,9 @@ TEST(Envelope, AesCcmReadsEveryNonceAndTagLength) {
       }
       for (const Node & parameters : forms) {
         const Bytes m = seal_ccm(c.node, c.cek, text, nonce, tag, parameters);
-        const Opened o = open(m, kek_input(c.kek));
+        EXPECT_EQ(open(m, kek_input(c.kek)).result,
+            tag < 8 ? GCERT_ERR_LIMIT : GCERT_OK) << n << " " << (int)tag;
+        const Opened o = open_tag(m, kek_input(c.kek), 4);
         EXPECT_EQ(o.result, GCERT_OK) << n << " " << (int)tag;
         EXPECT_EQ(o.content, text) << n << " " << (int)tag;
         View v(m);
@@ -2163,22 +2177,34 @@ TEST(Envelope, AesCcmParametersAreStrict) {
       {"not a sequence", octets},
       {"a set", Node(0x31, {octets})},
       {"nonce of another type", Node(0x30, {Node(0x0c, nonce)})},
-      {"ICV 0", with(Node(0x02, {0}))}, {"ICV 2", with(Node(0x02, {2}))},
-      {"ICV 3", with(Node(0x02, {3}))}, {"ICV 5", with(Node(0x02, {5}))},
-      {"ICV 13", with(Node(0x02, {13}))}, {"ICV 15", with(Node(0x02, {15}))},
-      {"ICV 17", with(Node(0x02, {17}))}, {"ICV 18", with(Node(0x02, {18}))},
       {"ICV negative", with(Node(0x02, {0xf0}))},
       {"ICV with a leading zero", with(Node(0x02, {0x00, 0x0c}))},
-      {"ICV 268", with(Node(0x02, {0x01, 0x0c}))},
       {"ICV empty", with(Node(0x02, Bytes()))},
       {"ICV enumerated", with(Node(0x0a, {12}))},
       {"a third member", Node(0x30, {octets, Node(0x02, {12}),
           Node(0x02, {12})})}};
-  /* Sealed as a lax reader would take it, with a 12-octet tag. */
+  /* Sealed as a lax reader would take it, with a 12-octet tag. The limit on
+   * short tags is out of the way, so that only the parameters can refuse. */
   for (const auto & one : cases) {
     const Bytes m = seal_ccm(c.node, c.cek, text, nonce, 12, one.second);
-    EXPECT_EQ(open(m, kek_input(c.kek)).result, GCERT_ERR_CORRUPT)
+    EXPECT_EQ(open_tag(m, kek_input(c.kek), 1).result, GCERT_ERR_CORRUPT)
         << one.first;
+  }
+  /* A length RFC 5084 does not name, with a tag of just that length, so that
+   * no later check of the tag's length can be what refuses it. 268 is given
+   * both its own length and that of its first octet. */
+  const struct {
+    Bytes icv;
+    size_t mac;
+  } lengths[] = {{{0}, 0}, {{1}, 1}, {{2}, 2}, {{3}, 3}, {{5}, 5}, {{7}, 7},
+      {{9}, 9}, {{11}, 11}, {{13}, 13}, {{15}, 15}, {{17}, 17}, {{18}, 18},
+      {{0x01, 0x0c}, 268}, {{0x01, 0x0c}, 1}, {{0x01, 0x0c}, 12}};
+  for (const auto & one : lengths) {
+    Node changed = Node::parse(seal_ccm(c.node, c.cek, text, nonce, 12,
+        with(Node(0x02, one.icv))));
+    body(changed).kids.back().value.resize(one.mac, 0);
+    EXPECT_EQ(open_tag(changed.der(), kek_input(c.kek), 1).result,
+        GCERT_ERR_CORRUPT) << (int)one.icv.back() << " " << one.mac;
   }
   Node m = Node::parse(seal_ccm(c.node, c.cek, text, nonce, 12,
       Node(0x30, {octets})));
@@ -2192,6 +2218,67 @@ TEST(Envelope, AesCcmParametersAreStrict) {
     EXPECT_EQ(open(changed.der(), kek_input(c.kek)).result,
         GCERT_ERR_CORRUPT) << given;
   }
+}
+
+/* The content algorithm is not authenticated, so a message sent with a 16-octet
+ * GCM tag can be made to ask for a CCM tag of 4: the least accepted is what
+ * stands against that. */
+TEST(Envelope, ARelabeledGcmMessageIsHeldToTheShortestTag) {
+  const Bytes kek(32, 0x6b), content(40, 0x2e);
+  Node m = Node::parse(build(content, GCERT_CMS_AES_128_GCM, {kek_to(kek)}));
+  const Bytes nonce = content_algorithm(m).kids[1].kids[0].value;
+  content_algorithm(m).kids[0].value = kAes128Ccm;
+  for (unsigned char tag : {4, 6, 8}) {
+    Node changed = m;
+    content_algorithm(changed).kids[1] = Node(0x30,
+        {Node(0x04, nonce), Node(0x02, {tag})});
+    body(changed).kids.back().value.resize(tag);
+    const Bytes relabeled = changed.der();
+    View v(relabeled);
+    ASSERT_NE(v.d, nullptr);
+    EXPECT_EQ(v.d->weaknesses,
+        tag < 8 ? GCERT_CMS_ENVELOPE_WEAK_TAG : 0u) << (int)tag;
+    GCERT_CmsDecryptInput in = kek_input(kek);
+    in.flags = GCERT_CMS_DECRYPT_AUTHENTICATED_ONLY;
+    /* Refused for its length by default; let through, it fails as any forgery
+     * does. */
+    EXPECT_EQ(open(relabeled, in).result,
+        tag < 8 ? GCERT_ERR_LIMIT : GCERT_ERR_MISMATCH) << (int)tag;
+    EXPECT_EQ(open_tag(relabeled, in, 4).result, GCERT_ERR_MISMATCH)
+        << (int)tag;
+  }
+}
+
+/* The least tag accepted is the caller's: 0 is the default of 8, and it may be
+ * raised above what RFC 5084 recommends. */
+TEST(Envelope, TheShortestContentTagAccepted) {
+  GCERT_Limits limits;
+  gcert_limits_default(&limits);
+  EXPECT_EQ(limits.min_cms_tag_len, 8u);
+  const CcmMessage c;
+  const Bytes text(40, 0x5c), nonce(12, 9);
+  const auto sealed = [&](unsigned char tag) {
+    return seal_ccm(c.node, c.cek, text, nonce, tag,
+        Node(0x30, {Node(0x04, nonce), Node(0x02, {tag})}));
+  };
+  const GCERT_CmsDecryptInput in = kek_input(c.kek);
+  EXPECT_EQ(open_tag(sealed(6), in, 0).result, GCERT_ERR_LIMIT);
+  EXPECT_EQ(open_tag(sealed(8), in, 0).result, GCERT_OK);
+  EXPECT_EQ(open_tag(sealed(4), in, 6).result, GCERT_ERR_LIMIT);
+  EXPECT_EQ(open_tag(sealed(6), in, 6).result, GCERT_OK);
+  EXPECT_EQ(open_tag(sealed(12), in, 16).result, GCERT_ERR_LIMIT);
+  EXPECT_EQ(open_tag(sealed(16), in, 16).result, GCERT_OK);
+  EXPECT_EQ(open_tag(sealed(16), in, 17).result, GCERT_ERR_LIMIT);
+  /* The other AEAD ciphers are held to it alike. */
+  for (GCERT_CmsCipher cipher :
+      {GCERT_CMS_AES_256_GCM, GCERT_CMS_CHACHA20_POLY1305}) {
+    const Bytes m = build(text, cipher, {kek_to(c.kek)});
+    EXPECT_EQ(open_tag(m, in, 16).result, GCERT_OK);
+    EXPECT_EQ(open_tag(m, in, 17).result, GCERT_ERR_LIMIT);
+  }
+  /* EnvelopedData has no tag to measure. */
+  EXPECT_EQ(open_tag(build(text, GCERT_CMS_AES_256_CBC, {kek_to(c.kek)}), in,
+      16).result, GCERT_OK);
 }
 
 /* A 13-octet nonce leaves a 2-octet length field: 65535 octets, no more. */

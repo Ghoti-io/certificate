@@ -153,7 +153,15 @@ def diff(binary, openssl):
             if done.returncode != 0:
                 raise SystemExit("ccm encrypt %s: %s" % (to, done.stderr))
 
-        def ours_opens(args, what):
+        def ours_opens(args, what, min_tag=None):
+            if min_tag is not None:
+                # Refused by default, opened when the caller says so.
+                done = ours(["decrypt", path("theirs.der"), path("opened")] +
+                            args)
+                if done.returncode != 1 or b"limit" not in done.stderr.lower():
+                    raise SystemExit("ccm: a short tag was not refused: " +
+                                     what)
+                args = args + ["--min-tag", str(min_tag)]
             done = ours(["decrypt", path("theirs.der"), path("opened")] + args +
                         ["--authenticated-only"])
             if done.returncode != 0:
@@ -167,7 +175,7 @@ def diff(binary, openssl):
             ["--to", path("rsa.der")], ["--v15", "--to", path("rsa.der")],
             ["--key-id", "--to", path("rsa.der")]], [
             ["rsa", path("rsa.der"), style]
-            for style in ("v15", "sha1", "sha256")],
+            for style in ("v15", "sha1", "sha256", "v15-kid")],
             ["--key", path("rsa.key"), "--certificate", path("rsa.der")],
             ["rsa", path("rsa.key"), path("rsa.der")]))
         for name in EC:
@@ -218,7 +226,7 @@ def diff(binary, openssl):
                 raise SystemExit("ccm: bouncycastle did not use %d/%d"
                                  % (nonce, tag))
             ours_opens(["--kek", path("kek")], "nonce %d tag %d %s"
-                       % (nonce, tag, kind))
+                       % (nonce, tag, kind), 4 if tag < 8 else None)
             checked += 1
 
         # Both must refuse an altered tag, or "opens" above means nothing.
